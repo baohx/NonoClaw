@@ -15,3 +15,4 @@
 - [x] F6. Run 成本预算控制（按模型定价估算累计花费，超预算自动终止）
 - [x] F7. SWE-bench 评测（单任务 runner 与批量跑批）
 - [x] F8. Prompt cache 命中率基准测试
+- [x] F9. Windows 免安装便携桌面包（可搬移目录、自带 Node/Python/Git 等运行时，不含外部 MCP、插件或 Rust 工具链）
