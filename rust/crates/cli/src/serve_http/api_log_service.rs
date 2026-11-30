@@ -379,6 +379,29 @@ fn empty_list(enabled: bool, dir: &FsPath) -> Response {
 }
 
 /// `GET /api/logs/raw` — list raw API log entries (newest first).
+/// Windows keeps this optional endpoint fail-closed: the directory and file
+/// operations below require the Unix descriptor-relative backend.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub async fn list_raw_logs(
+    State(state): State<Arc<AppState>>,
+    _headers: HeaderMap,
+    Query(_query): Query<ListQuery>,
+) -> Response {
+    let enabled = false;
+    let dir = state.cwd().join(".nonoclaw/logs/api").display().to_string();
+    (
+        StatusCode::OK,
+        Json(RawLogList {
+            enabled,
+            dir,
+            truncated: false,
+            entries: Vec::new(),
+        }),
+    )
+        .into_response()
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub async fn list_raw_logs(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
