@@ -4,6 +4,7 @@ import { useStore } from "./store";
 import { useWebSocket } from "./websocket";
 import ChatView from "./components/ChatView";
 import ApiLogDrawer from "./components/ApiLogDrawer";
+import VmScreenDrawer from "./components/VmScreenDrawer";
 import CommitDialog from "./components/CommitDialog";
 import FileTree from "./components/FileTree";
 import GitPane from "./components/GitPane";
@@ -33,7 +34,9 @@ export default function App() {
   const showSessionPicker = useStore((s) => s.showSessionPicker);
   const setShowSessionPicker = useStore((s) => s.setShowSessionPicker);
   const showApiLog = useStore((s) => s.showApiLog);
+  const showVmScreen = useStore((s) => s.showVmScreen);
   const setShowApiLog = useStore((s) => s.setShowApiLog);
+  const setShowVmScreen = useStore((s) => s.setShowVmScreen);
   const showGovernance = useStore((s) => s.showGovernance);
   const setShowGovernance = useStore((s) => s.setShowGovernance);
   const showVideoStudio = useStore((s) => s.showVideoStudio);
@@ -398,6 +401,7 @@ export default function App() {
           onToggleLeftRail={toggleLeftRail}
           onToggleInsight={toggleInsight}
           onToggleApiLog={() => setShowApiLog(true)}
+          onToggleVmScreen={() => setShowVmScreen(true)}
           onToggleGovernance={() => setShowGovernance(true)}
           onOpenVideoStudio={() => setShowVideoStudio(true)}
           onShowQr={() => setShowQr(true)}
@@ -522,6 +526,7 @@ export default function App() {
       )}
       {showQr && <QrDialog onClose={() => setShowQr(false)} />}
       {showApiLog && <ApiLogDrawer onClose={() => setShowApiLog(false)} />}
+      {showVmScreen && <VmScreenDrawer onClose={() => setShowVmScreen(false)} />}
       {showGovernance && <TrajectoryGovernance onClose={() => setShowGovernance(false)} />}
       {showVideoStudio && <VideoStudio onClose={() => setShowVideoStudio(false)} />}
     </>

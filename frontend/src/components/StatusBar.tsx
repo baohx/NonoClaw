@@ -12,6 +12,7 @@ interface Props {
   onToggleLeftRail: () => void;
   onToggleInsight: () => void;
   onToggleApiLog: () => void;
+  onToggleVmScreen: () => void;
   onOpenVideoStudio: () => void;
   onToggleGovernance: () => void;
 }
@@ -27,6 +28,7 @@ export default function StatusBar({
   onToggleLeftRail,
   onToggleInsight,
   onToggleApiLog,
+  onToggleVmScreen,
   onOpenVideoStudio,
   onToggleGovernance,
   onShowQr,
@@ -128,6 +130,16 @@ export default function StatusBar({
         >
           <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.4" aria-hidden="true">
             <path d="m7 5-4 5 4 5m6-10 4 5-4 5M11 3l-2 14" />
+          </svg>
+        </button>
+        <button
+          className="iconbtn"
+          onClick={onToggleVmScreen}
+          title="VM screen viewer"
+          aria-label="Open VM screen viewer"
+        >
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.4" aria-hidden="true">
+            <rect x="2.5" y="4" width="15" height="11" rx="1.5" /><path d="M7 18h6M10 15v3" />
           </svg>
         </button>
         <button
