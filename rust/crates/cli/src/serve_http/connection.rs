@@ -79,7 +79,7 @@ const LOCAL_AUTH_COOKIE: &str = "nonoclaw_local_ticket";
 const LOCAL_BOOTSTRAP_HEADER: &str = "x-nonoclaw-bootstrap";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum WebSocketAuthKind {
+pub(super) enum WebSocketAuthKind {
     /// A same-origin browser on the machine running NonoClaw. The local
     /// ticket is HttpOnly and is never exposed to JavaScript.
     LocalTicket,
@@ -232,7 +232,7 @@ impl AppState {
         tracing::info!(count = metas.len(), "loaded persisted pending permissions");
     }
 
-    fn websocket_authorization(
+    pub(super) fn websocket_authorization(
         &self,
         supplied_token: Option<&str>,
         peer_ip: IpAddr,
@@ -944,6 +944,14 @@ pub async fn serve(
         .route(
             "/api/logs/raw/:file",
             axum::routing::get(super::api_log_service::get_raw_log),
+        )
+        .route(
+            "/api/vm/screen",
+            axum::routing::get(super::vm_screen_service::list_vm_screens),
+        )
+        .route(
+            "/api/vm/screen/ws",
+            axum::routing::get(super::vm_screen_service::vm_screen_ws),
         )
         .route("/manifest.json", get(super::static_service::serve_manifest))
         .route("/sw.js", get(super::static_service::serve_sw))
