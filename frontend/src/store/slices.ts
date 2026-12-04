@@ -247,6 +247,8 @@ export interface UiSlice {
   toolsHidden: boolean;
   /** Whether the raw API log viewer drawer is open. */
   showApiLog: boolean;
+  /** Whether the VM screen viewer drawer is open. */
+  showVmScreen: boolean;
   /** Whether the trajectory governance tab is open. */
   showGovernance: boolean;
   /** Whether the video generation studio dialog is open. */
@@ -258,6 +260,7 @@ export interface UiSlice {
   toggleLeftRail: () => void;
   toggleInsight: () => void;
   setShowApiLog: (show: boolean) => void;
+  setShowVmScreen: (show: boolean) => void;
   setShowGovernance: (show: boolean) => void;
   setPermissionMode: (mode: PermissionMode) => void;
   setLocatedMessage: (id: string | null) => void;
@@ -794,11 +797,13 @@ export const createUiSlice: Slice<UiSlice> = (set) => ({
   xrayBudget: null,
   toolsHidden: false,
   showApiLog: false,
+  showVmScreen: false,
   showGovernance: false,
   showVideoStudio: false,
   setXrayBudget: (event) => set({ xrayBudget: event }),
   setToolsHidden: (toolsHidden) => set({ toolsHidden }),
   setShowApiLog: (showApiLog) => set({ showApiLog }),
+  setShowVmScreen: (showVmScreen) => set({ showVmScreen }),
   setShowGovernance: (showGovernance) => set({ showGovernance }),
   setShowVideoStudio: (showVideoStudio) => set({ showVideoStudio }),
   setLeftRailCollapsed: (leftRailCollapsed) => set({ leftRailCollapsed }),
