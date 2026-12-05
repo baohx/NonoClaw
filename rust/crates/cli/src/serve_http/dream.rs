@@ -239,8 +239,12 @@ fn bench_validate_facts(workspace_root: &Path, project_dir: &Path) {
 const DEFAULT_IDLE_MINUTES: u64 = 10;
 /// How often the watcher loop re-evaluates trigger conditions.
 const TICK: Duration = Duration::from_secs(60);
-/// Turn cap for the dream run — it summarizes, it does not work.
-const DREAM_MAX_TURNS: u32 = 32;
+/// Turn cap for the dream run — it summarizes, it does not work. 32 was the
+/// old cap; multi-window evidence (9-23 / 9-26 / 10-19 / 10-21 / 11-17)
+/// showed turn_limit truncations with undiminished magnitude — completed
+/// dreams were landing at 30-32 turns (zero headroom), and truncated ones
+/// lost phase-4 writes. 48 restores a completion margin.
+const DREAM_MAX_TURNS: u32 = 48;
 
 /// How far back the reward brief looks for run_outcome labels (24h). Long
 /// enough to always cover the gap between dreams; short enough to keep the
