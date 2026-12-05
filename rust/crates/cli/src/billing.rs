@@ -67,7 +67,14 @@ pub struct ModelProviderMapping {
 /// Query balances for all configured providers concurrently.
 /// Silent on failure — problems are surfaced via `ok: false` in the result.
 pub async fn query_balances(entries: &[(String, ProviderBillingEntry)]) -> Vec<ProviderBalance> {
-    let client = reqwest::Client::new();
+    // Bounded: "silent on failure" requires the failure to actually happen —
+    // a hung billing endpoint would otherwise park the balance request (and
+    // every UI surface awaiting it) forever.
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
     let mut futures = Vec::new();
 
     for (provider, entry) in entries {

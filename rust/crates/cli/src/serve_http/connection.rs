@@ -1845,7 +1845,13 @@ async fn handle_ws(
                 }
                 // Auxiliary services share the same probe: the docModel OCR
                 // provider and every configured video model.
-                let http = reqwest::Client::new();
+                // Bounded: a hung OCR/video endpoint must not park the
+                // startup probe task forever (bead 5d7827fa).
+                let http = reqwest::Client::builder()
+                    .connect_timeout(std::time::Duration::from_secs(10))
+                    .timeout(std::time::Duration::from_secs(30))
+                    .build()
+                    .unwrap_or_else(|_| reqwest::Client::new());
                 if let Some(doc) = config
                     .doc_model()
                     .filter(|d| d.provider == "baidu_unlimited")
