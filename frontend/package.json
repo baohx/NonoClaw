@@ -15,6 +15,7 @@
     "test:ledger": "node --experimental-strip-types --loader ./src/ts-extension-loader.mjs src/ledger/ledger.test.ts",
     "test:thinking": "node --experimental-strip-types --loader ./src/ts-extension-loader.mjs src/store/thinking.test.ts",
     "test:export": "node --experimental-strip-types src/export.test.ts",
+    "test:format": "node --experimental-strip-types src/format.test.ts",
     "preview": "vite preview",
     "desktop": "electron .",
     "desktop:pack": "npm run build && electron-builder --dir",

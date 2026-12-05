@@ -3,6 +3,7 @@ import type { ChatMessage, ClientMsg, SubagentRun, SubagentTool } from "../types
 import { useStore } from "../store";
 import Markdown from "./Markdown";
 import { createRenderedExportArtifact, type ExportFormat } from "../export";
+import { formatToolInput } from "../format";
 
 /** F3 Message Fork: branch the session before this user message via the
  * REST fork endpoint, then switch to the new session. */
@@ -336,7 +337,9 @@ function ThinkingPanel({ text, streaming }: { text: string; streaming: boolean }
         {streaming ? "thinking…" : "thinking"}
         <span className="thinking__len">{text.length.toLocaleString()} chars</span>
       </summary>
-      <pre className="thinking__body">{text}</pre>
+      {streaming
+        ? <pre className="thinking__body">{text}</pre>
+        : <div className="thinking__body"><Markdown content={text} /></div>}
     </details>
   );
 }
@@ -407,7 +410,7 @@ const ToolCard = memo(function ToolCard({ msg }: { msg: ChatMessage }) {
       {!collapsed && (
         <div className="toolcard__details">
           <strong>Command</strong>
-          <pre className="toolcard__pre">{JSON.stringify(msg.toolInput ?? {}, null, 2)}</pre>
+          <pre className="toolcard__pre">{formatToolInput(msg.toolInput)}</pre>
           <strong>Result</strong>
           <pre className="toolcard__pre">{restoreNewlines(msg.content)}</pre>
           {supportsChildren && children.length > 0 && (
@@ -486,7 +489,7 @@ const SubagentToolCard = memo(function SubagentToolCard({ tool }: { tool: Subage
       </button>
       {!collapsed && (
         <div className="subtool__details">
-          {tool.input !== undefined && <pre className="toolcard__pre">{JSON.stringify(tool.input, null, 2)}</pre>}
+          {tool.input !== undefined && <pre className="toolcard__pre">{formatToolInput(tool.input)}</pre>}
           <pre className="toolcard__pre">{restoreNewlines(tool.result || (running ? "Waiting for result…" : "[no output]"))}</pre>
           {tool.truncated && <div className="subagent__truncated">Tool result truncated.</div>}
         </div>

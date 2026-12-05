@@ -2054,6 +2054,23 @@
         white-space: pre-wrap; word-break: break-word; color: var(--muted);
         max-height: 260px; overflow: auto; border-top: 1px solid var(--border);
       }
+      /* Markdown-rendered thinking (stream finished): compact typography,
+       * matches the plain-text pre above rather than the 15px body style.
+       * white-space/word-break reset — the container's pre-wrap is for the
+       * streaming <pre> only; markdown paragraphs flow like body text. */
+      .thinking__body .markdown-body { font-size: 11.5px; line-height: 1.55; color: var(--muted); padding: 2px 0; white-space: normal; word-break: normal; }
+      .thinking__body .markdown-body p { margin: 0.35em 0; }
+      .thinking__body .markdown-body h1, .thinking__body .markdown-body h2, .thinking__body .markdown-body h3 { margin: 0.6em 0 0.3em; }
+      .thinking__body .markdown-body h1 { font-size: 1.15em; }
+      .thinking__body .markdown-body h2 { font-size: 1.08em; }
+      .thinking__body .markdown-body h3 { font-size: 1.02em; }
+      .thinking__body .markdown-body ul, .thinking__body .markdown-body ol { margin: 0.3em 0 0.3em 1.1em; }
+      .thinking__body .markdown-body li { margin: 0.12em 0; }
+      .thinking__body .markdown-body pre { font-size: 11px; padding: 8px 10px; margin: 0.5em 0; background: rgba(0, 0, 0, 0.035); }
+      [data-color-scheme="dark"] .thinking__body .markdown-body pre { background: rgba(0, 0, 0, 0.25); }
+      .thinking__body .markdown-body blockquote { margin: 0.4em 0; }
+      .thinking__body .markdown-body table { font-size: 11px; margin: 0.5em 0; }
+      .thinking__body .markdown-body .mermaid-container { display: none; }
       .ledger { display: flex; flex-direction: column; gap: 8px; min-height: 0; height: 100%; }
       .ledger-toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
       .ledger-toolbar__title { font-weight: 700; font-size: 13px; }

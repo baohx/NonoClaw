@@ -38,7 +38,14 @@ __pycache__/
 *.pyo
 
 # NonoClaw runtime data (don't commit sessions / settings)
-.nonoclaw/
+# artifacts/ is the devflow audit chain — intent/spec/plan stay in git.
+# NB: /* (not /) so children can be re-included; sibling .nonoclaw/ dirs
+# (rust/, release/) are covered by the unanchored dir pattern below.
+.nonoclaw/*
+!.nonoclaw/artifacts/
+!.nonoclaw/artifacts/**
+rust/.nonoclaw/
+release/NonoClawPortable-electron/.nonoclaw/
 
 # Project documentation & research (local only)
 docs/
