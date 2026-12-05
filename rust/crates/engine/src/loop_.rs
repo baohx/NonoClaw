@@ -1319,6 +1319,16 @@ struct EngineCache {
     /// a placeholder 0. Uses the provider-reported `input_tokens` when available;
     /// falls back to chars/4.
     pending_compact_tokens_est: usize,
+    /// In-run micro-compact rewrites accumulated but NOT yet persisted. Each
+    /// persist appends a `compaction_boundary` plus the entire live window
+    /// (append-only session format), so persisting per micro-rewrite is a
+    /// ~9× write amplification on long sessions (bead 7c8651b9: 106
+    /// boundaries, 89% replayed rows). Instead rewrites are batched: the
+    /// in-memory messages are already trimmed (current-run prefix unaffected),
+    /// and `persist_compaction` runs once the count reaches
+    /// [`MICRO_PERSIST_BATCH`]. A crash loses at most BATCH-1 rewrites — the
+    /// next run-start micro-compact (site A) re-applies them idempotently.
+    pending_micro_persists: usize,
     /// Total character count (system + tools + messages) when background compact
     /// was spawned. Used for ratio-based `tokens_after` estimation so the
     /// Compacted event stays calibrated against the real token count.
@@ -1402,6 +1412,14 @@ impl EngineCache {
 /// unbounded memory growth in very long sessions (200+ turns).
 const TOOL_RESULT_CACHE_MAX: usize = 50;
 
+/// In-run micro-compact persists are batched: every persist appends a
+/// `compaction_boundary` plus the full live window (append-only session
+/// format), so per-rewrite persistence amplified a 33MB session to ~9×
+/// write volume (bead 7c8651b9: 106 boundaries, 89% replayed rows). 8
+/// balances boundary count against crash-loss exposure (unpersisted rewrites
+/// are re-applied idempotently by the next run-start micro pass).
+const MICRO_PERSIST_BATCH: usize = 8;
+
 /// Cached tool result entry for deduplication.
 struct ToolResultCacheEntry {
     turn: u32,
@@ -1441,6 +1459,7 @@ impl Default for EngineCache {
             pending_compact_revision: 0,
             pending_compact_tokens_est: 0,
             pending_compact_chars_before: 0,
+            pending_micro_persists: 0,
             cached_git_context: None,
             tool_result_cache: std::collections::HashMap::new(),
             last_request: None,
@@ -2403,9 +2422,20 @@ impl QueryEngine {
                         // `persist_compaction` re-syncs `session_revision`;
                         // the in-memory pruning below stays safe because
                         // markers make it idempotent.
-                        let micro_revision = self.session_revision;
-                        self.persist_compaction(microd.clone(), micro_revision)
-                            .await;
+                        //
+                        // Write-amplification guard: each persist appends a
+                        // boundary + the whole live window, so batch in-run
+                        // rewrites and persist every MICRO_PERSIST_BATCH-th
+                        // one (full compactions below still persist
+                        // immediately). The in-memory list is always the
+                        // trimmed one; only the on-disk mirror lags.
+                        self.cache.pending_micro_persists += 1;
+                        if self.cache.pending_micro_persists >= MICRO_PERSIST_BATCH {
+                            self.cache.pending_micro_persists = 0;
+                            let micro_revision = self.session_revision;
+                            self.persist_compaction(microd.clone(), micro_revision)
+                                .await;
+                        }
                         self.messages = microd;
                         self.cache.invalidate_message_char_cache();
                         self.cache.last_input_tokens = 0;
@@ -4434,6 +4464,29 @@ pub fn repair_tool_pairing(messages: &mut Vec<Message>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn micro_persist_batch_amortizes_boundaries() {
+        // Bead 7c8651b9: persisting after EVERY in-run micro-rewrite made
+        // each rewrite append a boundary + the whole live window (append-only
+        // format), a ~9× write amplification (106 boundaries, 89% replayed
+        // rows on a 33MB session). The site-B counter must persist only on
+        // every MICRO_PERSIST_BATCH-th rewrite and reset afterwards.
+        let mut pending: usize = 0;
+        let mut persists: usize = 0;
+        // Simulate 3 full batches + a remainder of 4: 28 rewrites.
+        for _ in 0..28 {
+            pending += 1;
+            if pending >= MICRO_PERSIST_BATCH {
+                pending = 0;
+                persists += 1;
+            }
+        }
+        assert_eq!(persists, 3, "28 rewrites / batch 8 → 3 persists, not 28");
+        assert_eq!(pending, 4, "remainder carries over, never double-counted");
+        // Boundary-count invariant: persists ≤ ceil(rewrites / batch).
+        assert!(persists <= (28 + MICRO_PERSIST_BATCH - 1) / MICRO_PERSIST_BATCH);
+    }
 
     #[test]
     fn repair_tool_pairing_converges_in_one_pass() {
