@@ -7,6 +7,7 @@
 
 import type { ChatMessage, SubagentRun } from "../types";
 import type { TraceEntry } from "../trace";
+import { formatToolInput } from "../format";
 import type { LedgerCell, LedgerSourceKind } from "./types";
 import type { AssistantMetricDetail } from "./types";
 
@@ -269,7 +270,7 @@ function preview(text: string, limit = 400): string {
 function safeStringify(value: unknown): string | undefined {
   if (typeof value === "string") return value;
   try {
-    return JSON.stringify(value, null, 2) ?? undefined;
+    return formatToolInput(value) ?? undefined;
   } catch {
     return undefined;
   }
