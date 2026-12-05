@@ -17,3 +17,4 @@
 - [x] F8. Prompt cache 命中率基准测试
 - [x] F9. Windows 免安装便携桌面包（可搬移目录、自带 Node/Python/Git 等运行时，不含外部 MCP、插件或 Rust 工具链）
 - [x] F10. 沙箱 VM 屏幕查看器（在 Web 界面内实时查看与操作运行中 VM 的画面，无需外部 VNC 客户端）
+- [x] F11. 聊天视图 thinking 与工具 Command 的可读化渲染（thinking 结束后按 Markdown 渲染；工具命令参数按键值树显示，值内换行真实呈现）
