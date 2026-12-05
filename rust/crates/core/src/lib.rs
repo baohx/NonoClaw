@@ -3,6 +3,7 @@
 //! e.g. `message.ts`, are absent from this extraction and reconstructed from
 //! usage in `src/Tool.ts`, `src/query.ts`, `src/services/api/claude.ts`).
 
+pub mod ark_video;
 pub mod error;
 pub mod extension;
 pub mod message;
