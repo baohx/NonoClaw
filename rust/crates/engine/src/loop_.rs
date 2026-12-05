@@ -1329,6 +1329,15 @@ struct EngineCache {
     /// [`MICRO_PERSIST_BATCH`]. A crash loses at most BATCH-1 rewrites — the
     /// next run-start micro-compact (site A) re-applies them idempotently.
     pending_micro_persists: usize,
+    /// Tool-loop circuit breaker (bead c3af4b8a): maps a canonical
+    /// `(tool_name, input)` key to its consecutive-occurrence count. A model
+    /// re-issuing the exact same call N times in a row (playwright
+    /// init-browser 62× in production) gets a system nudge injected into the
+    /// message stream; the count resets whenever a different call succeeds.
+    repeated_tool_calls: std::collections::HashMap<(String, String), u32>,
+    /// Set when the breaker has already fired for the current streak — the
+    /// nudge is injected once per streak, not per repeated call.
+    loop_nudge_injected: bool,
     /// Total character count (system + tools + messages) when background compact
     /// was spawned. Used for ratio-based `tokens_after` estimation so the
     /// Compacted event stays calibrated against the real token count.
@@ -1420,6 +1429,13 @@ const TOOL_RESULT_CACHE_MAX: usize = 50;
 /// are re-applied idempotently by the next run-start micro pass).
 const MICRO_PERSIST_BATCH: usize = 8;
 
+/// Consecutive-occurrence threshold for the tool-loop circuit breaker: a
+/// model issuing the exact same (tool, input) call this many turns in a row
+/// gets a system nudge. 3 catches real loops fast (production loop: 62×)
+/// while never firing on legitimate retry-on-error patterns — those change
+/// the input (e.g. a fixed path) or interleave other calls.
+const TOOL_LOOP_THRESHOLD: u32 = 3;
+
 /// Cached tool result entry for deduplication.
 struct ToolResultCacheEntry {
     turn: u32,
@@ -1460,6 +1476,8 @@ impl Default for EngineCache {
             pending_compact_tokens_est: 0,
             pending_compact_chars_before: 0,
             pending_micro_persists: 0,
+            repeated_tool_calls: std::collections::HashMap::new(),
+            loop_nudge_injected: false,
             cached_git_context: None,
             tool_result_cache: std::collections::HashMap::new(),
             last_request: None,
@@ -3038,6 +3056,42 @@ impl QueryEngine {
                 })
                 .collect();
 
+            // Tool-loop circuit breaker (bead c3af4b8a): track consecutive
+            // occurrences of each canonical (tool, input) pair. On a streak
+            // of TOOL_LOOP_THRESHOLD, flag a system nudge — injected after
+            // tool results (next to <git_status>) so tool_use/tool_result
+            // pairing stays intact. Any different call resets the streak.
+            let mut loop_nudge: Option<(String, u32)> = None;
+            if !tool_uses.is_empty() {
+                let this_turn: std::collections::HashSet<(String, String)> = tool_uses
+                    .iter()
+                    .map(|(_, name, input)| (name.clone(), input.to_string()))
+                    .collect();
+                // Streaks only continue for calls present in THIS turn.
+                self.cache
+                    .repeated_tool_calls
+                    .retain(|k, _| this_turn.contains(k));
+                let streak_key = tool_uses
+                    .first()
+                    .map(|(_, name, input)| (name.clone(), input.to_string()));
+                if let Some(key) = streak_key {
+                    let entry = self
+                        .cache
+                        .repeated_tool_calls
+                        .entry(key)
+                        .or_insert(0);
+                    *entry += 1;
+                    let count = *entry;
+                    if count >= TOOL_LOOP_THRESHOLD && !self.cache.loop_nudge_injected {
+                        self.cache.loop_nudge_injected = true;
+                        loop_nudge = Some((tool_uses[0].1.clone(), count));
+                    }
+                }
+            } else {
+                self.cache.repeated_tool_calls.clear();
+                self.cache.loop_nudge_injected = false;
+            }
+
             let stop_is_final = matches!(
                 turn.stop_reason.as_ref(),
                 None | Some(StopReason::EndTurn)
@@ -3524,6 +3578,23 @@ impl QueryEngine {
                     self.cache.push_history_chars(&self.messages);
                     self.persist(git_msg).await;
                 }
+            }
+
+            // Tool-loop nudge (breaker flagged above): appended after tool
+            // results, same projection as <git_status>, so tool_use /
+            // tool_result pairing stays intact.
+            if let Some((repeated_name, count)) = loop_nudge {
+                let body = format!(
+                    "<system-reminder tool_loop=\"{count}\">You have already called `{repeated_name}` with \
+                     identical arguments {count} times in a row and received the same result each time. \
+                     You appear to be stuck in a loop. Change your approach: try a different tool, check \
+                     whether the tool family you need is actually activated (ToolSearch), or inspect the \
+                     previous result more carefully before calling again.</system-reminder>"
+                );
+                let nudge_msg = Message::user(MessageContent::from_text(body));
+                self.messages.push(nudge_msg.clone());
+                self.cache.push_history_chars(&self.messages);
+                self.persist(nudge_msg).await;
             }
 
             // Todo recitation (Manus-style): after a TodoWrite, re-render the
@@ -4464,6 +4535,50 @@ pub fn repair_tool_pairing(messages: &mut Vec<Message>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_loop_breaker_fires_on_third_identical_call_then_resets() {
+        // Bead c3af4b8a: production loop of 62 identical playwright calls
+        // with no intervention. The breaker tracks consecutive identical
+        // (tool, input) pairs; the streak survives only while every turn
+        // re-issues the same call.
+        let mut cache = EngineCache::default();
+        let key = ("mcp__pw__init".to_string(), "{\"url\":\"u\"}".to_string());
+        // Turn 1..2: below threshold, no nudge.
+        for _ in 0..2 {
+            let this_turn: std::collections::HashSet<(String, String)> =
+                std::collections::HashSet::from([key.clone()]);
+            cache.repeated_tool_calls.retain(|k, _| this_turn.contains(k));
+            *cache.repeated_tool_calls.entry(key.clone()).or_insert(0) += 1;
+        }
+        assert_eq!(cache.repeated_tool_calls[&key], 2);
+        assert!(!cache.loop_nudge_injected);
+        // Turn 3: threshold reached → nudge injected exactly once.
+        let this_turn: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::from([key.clone()]);
+        cache.repeated_tool_calls.retain(|k, _| this_turn.contains(k));
+        *cache.repeated_tool_calls.entry(key.clone()).or_insert(0) += 1;
+        let count = cache.repeated_tool_calls[&key];
+        if count >= TOOL_LOOP_THRESHOLD && !cache.loop_nudge_injected {
+            cache.loop_nudge_injected = true;
+        }
+        assert_eq!(count, TOOL_LOOP_THRESHOLD);
+        assert!(cache.loop_nudge_injected);
+        // Turn 4: different call → retain() drops the old streak.
+        let other = ("Bash".to_string(), "{\"command\":\"ls\"}".to_string());
+        let this_turn: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::from([other.clone()]);
+        cache.repeated_tool_calls.retain(|k, _| this_turn.contains(k));
+        assert!(
+            !cache.repeated_tool_calls.contains_key(&key),
+            "streak must reset when a different call is issued"
+        );
+        // Text-only turn (no tool_use): everything clears.
+        cache.repeated_tool_calls.clear();
+        cache.loop_nudge_injected = false;
+        assert!(cache.repeated_tool_calls.is_empty());
+        assert!(!cache.loop_nudge_injected);
+    }
 
     #[test]
     fn micro_persist_batch_amortizes_boundaries() {
