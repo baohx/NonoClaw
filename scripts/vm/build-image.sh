@@ -69,6 +69,27 @@ log "building rootfs in privileged $CONTAINER_BUILD_IMAGE container"
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 
+# Failure cleanup: a killed/failed build must not leave the loop mount or the
+# partial rootfs.raw behind — a stale loop keeps the image file busy and the
+# next run inherits a corrupted partition state (session c5045a90 burned 200
+# turns on exactly that). The trap covers every non-zero exit path; the
+# success path unmounts explicitly before extraction.
+cleanup() {
+  local rc=$?
+  if [ "$rc" -ne 0 ]; then
+    sync
+    umount -l /mnt/vm 2>/dev/null || true
+    rm -f /work/rootfs.raw
+    echo "[cleanup] loops detached, partial rootfs removed" >&2
+  fi
+}
+trap cleanup EXIT
+
+# Idempotent entry: detach any loop device a previous failed run left
+# attached before creating a fresh image (losetup -D is container-scoped
+# with --privileged, same as the mount below).
+losetup -D 2>/dev/null || true
+
 # apt: fail fast on stalled mirror connections and retry, instead of hanging
 # forever (the aliyun mirror intermittently stalls mid-transfer on large
 # packages like chromium). 30s connection/data timeout, 3 retries.
