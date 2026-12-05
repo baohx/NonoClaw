@@ -266,30 +266,18 @@ fn is_supported_image_url(url: &str) -> bool {
 
 /// Build the Ark content-generation payload (single-image i2v or plain t2v).
 fn build_payload(model: &str, prompt: &str, images: &[String]) -> Value {
-    let text = prompt.to_string();
     // Ark accepts data-URLs for Seedance reference/first-frame images; pass
     // them through after validating the shape (no decode/re-encode round-trip).
-    let image_urls: Vec<&str> = images
+    let image_urls: Vec<String> = images
         .iter()
-        .map(String::as_str)
         .filter(|url| is_supported_image_url(url))
+        .cloned()
         .collect();
-    if image_urls.is_empty() {
-        json!({ "model": model, "content": [{ "type": "text", "text": text }] })
-    } else {
-        let mut content = vec![json!({ "type": "text", "text": text })];
-        for url in image_urls {
-            // Ark rejects image parts without a role: "role must be specified
-            // for image contents". reference_image is the multi-reference /
-            // i2v role; first/last_frame cannot be mixed with it.
-            content.push(json!({
-                "type": "image_url",
-                "role": "reference_image",
-                "image_url": { "url": url }
-            }));
-        }
-        json!({ "model": model, "content": content })
-    }
+    // Shared shape: role/image part construction lives in
+    // nonoclaw_core::ark_video so this site and video_service.rs cannot
+    // drift apart again (bead 3f7a52c9: same missing-role bug shipped twice).
+    let content = nonoclaw_core::ark_video::ark_content_parts(prompt, &image_urls, "reference");
+    json!({ "model": model, "content": content })
 }
 
 pub struct VideoGenerateTool;

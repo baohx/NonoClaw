@@ -608,22 +608,14 @@ fn fail_task(cwd: &std::path::Path, task: &mut VideoTask, message: &str) {
 }
 
 /// Build the Seedance `content` array: text part + image parts with roles.
+/// Shape lives in `nonoclaw_core::ark_video` so the agent-tool sibling
+/// (video_generate.rs) cannot drift again (bead 3f7a52c9).
 fn build_content(task: &VideoTask) -> serde_json::Value {
-    let mut parts = vec![json!({ "type": "text", "text": task.prompt })];
-    match task.mode.as_str() {
-        "first_last_frame" => {
-            parts.push(json!({ "type": "image_url", "image_url": { "url": task.images[0] }, "role": "first_frame" }));
-            parts.push(json!({ "type": "image_url", "image_url": { "url": task.images[1] }, "role": "last_frame" }));
-        }
-        _ => {
-            for image in &task.images {
-                // Ark rejects image parts without a role in reference/i2v
-                // mode ("role must be specified for image contents").
-                parts.push(json!({ "type": "image_url", "role": "reference_image", "image_url": { "url": image } }));
-            }
-        }
-    }
-    json!(parts)
+    json!(nonoclaw_core::ark_video::ark_content_parts(
+        &task.prompt,
+        &task.images,
+        &task.mode
+    ))
 }
 
 /// Download the mp4 (TOS URLs expire ~24h) to `.nonoclaw/video/{id}.mp4`.

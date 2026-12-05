@@ -97,14 +97,7 @@ impl Tool for AskUserQuestionTool {
         // For multiple_choice, options are required (2-4).
         let options: Vec<String> = match format {
             QuestionFormat::YesNo => {
-                let provided: Vec<String> = input["options"]
-                    .as_array()
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let provided = extract_options(&input["options"]).unwrap_or_default();
                 if provided.len() >= 2 {
                     provided
                 } else {
@@ -116,15 +109,13 @@ impl Tool for AskUserQuestionTool {
                 Vec::new()
             }
             QuestionFormat::MultipleChoice => {
-                let opts: Vec<String> = input["options"]
-                    .as_array()
-                    .ok_or_else(|| Error::Tool {
-                        tool: "AskUserQuestion".into(),
-                        message: "`options` must be an array".into(),
-                    })?
-                    .iter()
-                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                    .collect();
+                let opts = extract_options(&input["options"]).ok_or_else(|| Error::Tool {
+                    tool: "AskUserQuestion".into(),
+                    message: format!(
+                        "`options` must be an array of strings or {{label, value}} objects; got {}",
+                        shape_hint(&input["options"])
+                    ),
+                })?;
                 if opts.len() < 2 {
                     return Err(Error::Tool {
                         tool: "AskUserQuestion".into(),
@@ -160,6 +151,48 @@ impl Tool for AskUserQuestionTool {
                     .to_string(),
             ),
         })
+    }
+}
+
+/// Extract option labels from an `options` array. Accepts both shapes models
+/// send in the wild: plain strings, and `{label, value}` (or `{text}` /
+/// `{description}`) objects — the industry-common convention that the old
+/// `filter_map(as_str)` silently dropped, then misreported as "provide at
+/// least 2 options". Returns `None` only when the value is not an array or
+/// an element matches neither shape.
+fn extract_options(v: &Value) -> Option<Vec<String>> {
+    let arr = v.as_array()?;
+    arr.iter()
+        .map(|item| match item {
+            Value::String(s) => Some(s.clone()),
+            Value::Object(_) => item
+                .get("label")
+                .or_else(|| item.get("value"))
+                .or_else(|| item.get("text"))
+                .or_else(|| item.get("description"))
+                .and_then(|s| s.as_str())
+                .map(|s| s.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// One-word shape description for error messages ("a string", "an array of
+/// numbers", "null") — tells the model what it actually sent.
+fn shape_hint(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null (missing)",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(a) => match a.first() {
+            Some(Value::Number(_)) => "an array of numbers",
+            Some(Value::Object(_)) => "an array of objects without label/value/text keys",
+            Some(Value::Bool(_)) => "an array of booleans",
+            Some(Value::Array(_)) => "a nested array",
+            _ => "an array",
+        },
+        Value::Object(_) => "an object",
     }
 }
 
@@ -236,5 +269,60 @@ mod tests {
             apply_urgency_calibration(QuestionUrgency::default(), None),
             Medium
         );
+    }
+
+    #[test]
+    fn extract_options_accepts_string_and_object_shapes() {
+        // Plain strings (legacy shape).
+        let s = serde_json::json!(["Yes", "No", "Maybe"]);
+        assert_eq!(
+            extract_options(&s),
+            Some(vec!["Yes".into(), "No".into(), "Maybe".into()])
+        );
+        // {label, value} objects — the industry-common shape the old parser
+        // silently dropped, misreporting "provide at least 2 options".
+        let o = serde_json::json!([
+            {"label": "Option A", "value": "a"},
+            {"label": "Option B", "value": "b"}
+        ]);
+        assert_eq!(
+            extract_options(&o),
+            Some(vec!["Option A".into(), "Option B".into()])
+        );
+        // Fallback keys: value when label missing, then text/description.
+        let f = serde_json::json!([{"value": "v1"}, {"text": "t2"}, {"description": "d3"}]);
+        assert_eq!(
+            extract_options(&f),
+            Some(vec!["v1".into(), "t2".into(), "d3".into()])
+        );
+        // Mixed shapes in one array.
+        let m = serde_json::json!(["plain", {"label": "obj"}]);
+        assert_eq!(extract_options(&m), Some(vec!["plain".into(), "obj".into()]));
+        // Empty array is fine (caller enforces min count).
+        assert_eq!(extract_options(&serde_json::json!([])), Some(vec![]));
+    }
+
+    #[test]
+    fn extract_options_rejects_unknown_shapes() {
+        // Not an array at all.
+        assert_eq!(extract_options(&serde_json::json!("yes")), None);
+        assert_eq!(extract_options(&serde_json::json!(null)), None);
+        // Elements matching neither shape must fail loudly, not be dropped.
+        assert_eq!(extract_options(&serde_json::json!([1, 2])), None);
+        assert_eq!(extract_options(&serde_json::json!([{"foo": "bar"}, "x"])), None);
+        assert_eq!(extract_options(&serde_json::json!([[1], [2]])), None);
+    }
+
+    #[test]
+    fn shape_hint_names_what_was_sent() {
+        assert_eq!(shape_hint(&serde_json::json!(null)), "null (missing)");
+        assert_eq!(shape_hint(&serde_json::json!(42)), "a number");
+        assert_eq!(shape_hint(&serde_json::json!("s")), "a string");
+        assert_eq!(shape_hint(&serde_json::json!([1, 2])), "an array of numbers");
+        assert_eq!(
+            shape_hint(&serde_json::json!([{"foo": 1}])),
+            "an array of objects without label/value/text keys"
+        );
+        assert_eq!(shape_hint(&serde_json::json!({})), "an object");
     }
 }

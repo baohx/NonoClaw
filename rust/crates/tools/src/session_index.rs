@@ -166,6 +166,12 @@ pub fn parse_session_chunks(path: &Path, session_id: &str) -> Vec<SessionChunk> 
     };
     let mut out = Vec::new();
     let mut index = 0usize;
+    // Replay dedup: append-only compaction (PR #15) re-appends the retained
+    // window after every boundary, so identical text/thinking blocks appear
+    // multiple times (3/3 long sessions measured 90% replayed rows). Index
+    // only the FIRST occurrence of each (role, text-prefix) pair — earlier
+    // positions are closer to when the content actually entered the session.
+    let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
     for line in raw.lines() {
         let line = line.trim();
         if line.is_empty() {
@@ -178,7 +184,7 @@ pub fn parse_session_chunks(path: &Path, session_id: &str) -> Vec<SessionChunk> 
         match value.get("kind").and_then(|k| k.as_str()) {
             Some("summary") => {
                 if let Some(text) = value.get("text").and_then(|t| t.as_str()) {
-                    push_chunk(&mut out, session_id, index, "summary", text);
+                    push_chunk(&mut out, &mut seen, session_id, index, "summary", text);
                 }
             }
             Some("message") => {
@@ -189,7 +195,7 @@ pub fn parse_session_chunks(path: &Path, session_id: &str) -> Vec<SessionChunk> 
                     .to_string();
                 match value.get("content") {
                     Some(serde_json::Value::String(text)) => {
-                        push_chunk(&mut out, session_id, index, &role, text);
+                        push_chunk(&mut out, &mut seen, session_id, index, &role, text);
                     }
                     Some(serde_json::Value::Array(blocks)) => {
                         for block in blocks {
@@ -197,7 +203,7 @@ pub fn parse_session_chunks(path: &Path, session_id: &str) -> Vec<SessionChunk> 
                             match block_type {
                                 Some("text") => {
                                     if let Some(t) = block.get("text").and_then(|t| t.as_str()) {
-                                        push_chunk(&mut out, session_id, index, &role, t);
+                                        push_chunk(&mut out, &mut seen, session_id, index, &role, t);
                                     }
                                 }
                                 Some("thinking") if role == "assistant" => {
@@ -207,7 +213,7 @@ pub fn parse_session_chunks(path: &Path, session_id: &str) -> Vec<SessionChunk> 
                                         let head: String = t.chars().take(400).collect();
                                         if !head.trim().is_empty() {
                                             push_chunk(
-                                                &mut out, session_id, index, "thinking", &head,
+                                                &mut out, &mut seen, session_id, index, "thinking", &head,
                                             );
                                         }
                                     }
@@ -225,9 +231,28 @@ pub fn parse_session_chunks(path: &Path, session_id: &str) -> Vec<SessionChunk> 
     out
 }
 
-fn push_chunk(out: &mut Vec<SessionChunk>, session_id: &str, index: usize, role: &str, text: &str) {
+fn push_chunk(
+    out: &mut Vec<SessionChunk>,
+    seen: &mut std::collections::HashSet<u64>,
+    session_id: &str,
+    index: usize,
+    role: &str,
+    text: &str,
+) {
     let truncated: String = text.chars().take(MAX_CHUNK_CHARS).collect();
     if truncated.trim().is_empty() {
+        return;
+    }
+    // Dedup key: role + first 512 chars. A cheap stable hash (FNV-1a) keeps
+    // this module dependency-free; collisions only drop a duplicate-shaped
+    // chunk, never corrupt the index.
+    let mut h: u64 = 0xcbf29ce484222325;
+    let head: String = truncated.chars().take(512).collect();
+    for b in role.bytes().chain(head.bytes()) {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    if !seen.insert(h) {
         return;
     }
     out.push(SessionChunk {
@@ -395,6 +420,52 @@ mod tests {
         assert!(cosine_similarity(&a, &b) > cosine_similarity(&a, &c));
         assert!(cosine_similarity(&aq, &bq) > cosine_similarity(&aq, &cq));
         assert!(cosine_similarity(&aq, &bq) > 0.3);
+    }
+
+    #[test]
+    fn parse_chunks_dedups_replayed_window_after_boundary() {
+        // Bead 7b3e2c1a: append-only compaction re-appends the retained
+        // window after each boundary; without dedup the index grew ~10x on
+        // long sessions (90% replayed rows measured) and identical vectors
+        // crowded out diverse candidates in top-k.
+        let dir = std::env::temp_dir().join(format!("sessidx-{}", uuid::Uuid::new_v4()));
+        let user_line =
+            r#"{"kind":"message","role":"user","content":"fix the login bug in auth.rs"}"#;
+        let asst_line = r#"{"kind":"message","role":"assistant","content":[{"type":"text","text":"I will fix it."}]}"#;
+        let boundary = r#"{"kind":"compaction_boundary","revision":1}"#;
+        // Live window once, then replayed twice across two boundaries.
+        let lines: Vec<String> = vec![
+            r#"{"kind":"session","id":"s1","cwd":"/p","model":"m","started":"2026"}"#.into(),
+            user_line.into(),
+            asst_line.into(),
+            boundary.into(),
+            user_line.into(),
+            asst_line.into(),
+            boundary.into(),
+            user_line.into(),
+            asst_line.into(),
+            // A genuinely new message must still be indexed.
+            r#"{"kind":"message","role":"user","content":"a completely new request about docker"}"#.into(),
+        ];
+        write_session(&dir, "s1", &lines);
+        let chunks = parse_session_chunks(&dir.join("s1.jsonl"), "s1");
+        let user_fix: Vec<_> = chunks
+            .iter()
+            .filter(|c| c.role == "user" && c.text.contains("login bug"))
+            .collect();
+        let asst_fix: Vec<_> = chunks
+            .iter()
+            .filter(|c| c.text.contains("I will fix it"))
+            .collect();
+        assert_eq!(user_fix.len(), 1, "replayed user text indexed once, not 3x");
+        assert_eq!(asst_fix.len(), 1, "replayed assistant text indexed once");
+        assert!(
+            chunks.iter().any(|c| c.text.contains("completely new request")),
+            "first-occurrence dedup must not drop genuinely new content"
+        );
+        // First-occurrence position: the indexed copy is the original live
+        // row, not a later replay.
+        assert_eq!(user_fix[0].index, 2);
     }
 
     #[test]
