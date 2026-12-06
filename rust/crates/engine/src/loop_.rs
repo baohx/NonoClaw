@@ -1342,9 +1342,6 @@ struct EngineCache {
     /// was spawned. Used for ratio-based `tokens_after` estimation so the
     /// Compacted event stays calibrated against the real token count.
     pending_compact_chars_before: usize,
-    /// Cached git context from the last `get_system_context` call. Reused on
-    /// turns that follow read-only tools; refreshed after Bash/Edit/Write.
-    cached_git_context: Option<crate::context::SystemContext>,
     /// Snapshot of the last live provider request. Compaction reuses its system
     /// blocks and raw history prefix so provider prefix caching (DeepSeek
     /// automatic, Anthropic `cache_control`) hits on the summarizer call.
@@ -1478,7 +1475,6 @@ impl Default for EngineCache {
             pending_micro_persists: 0,
             repeated_tool_calls: std::collections::HashMap::new(),
             loop_nudge_injected: false,
-            cached_git_context: None,
             tool_result_cache: std::collections::HashMap::new(),
             last_request: None,
             history_chars: Vec::new(),
@@ -1837,7 +1833,6 @@ impl QueryEngine {
             ),
         };
         let system_ctx = get_system_context_with_limit(cwd, prompt_limits.git_chars).await;
-        self.cache.cached_git_context = Some(system_ctx.clone());
         // Tail-append the start-of-run git snapshot (2026-09-18 cache-fix:
         // dynamic content must never sit in the pre-history system blocks).
         // It lands after the user message — i.e. inside this run's new work,
@@ -1908,7 +1903,6 @@ impl QueryEngine {
         let (mut system_blocks, prompt_budget) =
             crate::prompt::build_system_blocks_with_profile_measured_and_limits(
                 cwd,
-                &system_ctx,
                 &user_ctx,
                 &memory,
                 &tool_prompts,
@@ -2241,7 +2235,6 @@ impl QueryEngine {
                 system_blocks =
                     crate::prompt::build_system_blocks_with_profile_measured_and_limits(
                         cwd,
-                        &system_ctx,
                         &user_ctx,
                         &memory,
                         &next_prompts,
@@ -2267,9 +2260,7 @@ impl QueryEngine {
             {
                 system_blocks = crate::prompt::refresh_context_block_with_limits(
                     &system_blocks,
-                    &self.cache.cached_git_context.clone().unwrap_or_default(),
                     &user_ctx,
-                    &memory,
                     &self.options.skills_manager,
                     prompt_limits,
                 );
@@ -5257,7 +5248,6 @@ mod tests {
         let (system, breakdown) =
             crate::prompt::build_system_blocks_with_profile_measured_and_limits(
                 Path::new("/__nonoclaw_ultra_payload_fixture__"),
-                &crate::context::SystemContext::default(),
                 &user_context,
                 &None,
                 &tool_prompts,
@@ -6774,17 +6764,6 @@ mod tests {
         assert!(!mutating("Glob"));
         assert!(!mutating("WebFetch"));
         assert!(!mutating("TodoWrite"));
-    }
-
-    #[test]
-    fn engine_options_default_cached_git_context_is_none() {
-        // Sanity: a fresh engine has no cached git context, so the first
-        // turn's refresh will populate it (not skip).
-        let opts = EngineOptions::default();
-        let _ = opts; // field set through QueryEngine::new, not options
-                      // Indirectly verify via QueryEngine::new: the cache starts empty.
-                      // (Direct field access from tests is fine because they're in the same
-                      // crate; see the struct definition for the field.)
     }
 
     #[test]

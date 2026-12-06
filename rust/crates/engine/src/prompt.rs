@@ -310,7 +310,7 @@ pub fn build_system_blocks_with_profile(
 /// Every string appended to the system array is attributed to one component.
 pub fn build_system_blocks_with_profile_measured(
     cwd: &std::path::Path,
-    system: &SystemContext,
+    _system: &SystemContext,
     user: &UserContext,
     memory: &Option<String>,
     tool_prompts: &[ToolPromptEntry],
@@ -322,7 +322,6 @@ pub fn build_system_blocks_with_profile_measured(
 ) -> (Vec<SystemBlock>, PromptBudgetBreakdown) {
     build_system_blocks_with_profile_measured_and_limits(
         cwd,
-        system,
         user,
         memory,
         tool_prompts,
@@ -340,7 +339,6 @@ pub fn build_system_blocks_with_profile_measured(
 #[allow(clippy::too_many_arguments)]
 pub fn build_system_blocks_with_profile_measured_and_limits(
     cwd: &std::path::Path,
-    _system: &SystemContext,
     user: &UserContext,
     memory: &Option<String>,
     tool_prompts: &[ToolPromptEntry],
@@ -538,19 +536,17 @@ pub fn build_system_blocks_with_profile_measured_and_limits(
     (blocks, budget)
 }
 
-/// Rebuild only the uncached date/git/memory/dynamic-skill block.
+/// Rebuild only the uncached date/dynamic-skill block.
 pub fn refresh_context_block(
     old_blocks: &[SystemBlock],
-    system: &SystemContext,
+    _system: &SystemContext,
     user: &UserContext,
-    memory: &Option<String>,
+    _memory: &Option<String>,
     skills_manager: &Option<Arc<RwLock<SkillsManager>>>,
 ) -> Vec<SystemBlock> {
     refresh_context_block_with_limits(
         old_blocks,
-        system,
         user,
-        memory,
         skills_manager,
         PromptBuildLimits::default(),
     )
@@ -560,9 +556,7 @@ pub fn refresh_context_block(
 /// (Block 1, project context, memory) are preserved verbatim.
 pub fn refresh_context_block_with_limits(
     old_blocks: &[SystemBlock],
-    _system: &SystemContext,
     user: &UserContext,
-    _memory: &Option<String>,
     skills_manager: &Option<Arc<RwLock<SkillsManager>>>,
     limits: PromptBuildLimits,
 ) -> Vec<SystemBlock> {
@@ -1247,9 +1241,6 @@ mod tests {
             "<project_context>\n{}\n</project_context>\n",
             "project-rule ".repeat(100)
         );
-        let system = SystemContext {
-            git_summary: "git-data ".repeat(100),
-        };
         let memory = Some("memory-data ".repeat(100));
         let limits = PromptBuildLimits {
             system_prompt_chars: 320,
@@ -1264,7 +1255,6 @@ mod tests {
         };
         let (blocks, budget) = build_system_blocks_with_profile_measured_and_limits(
             Path::new("/proj"),
-            &system,
             &user,
             &memory,
             &[tool("Read", "Reads a file.")],
