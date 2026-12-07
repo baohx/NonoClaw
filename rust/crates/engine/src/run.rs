@@ -764,6 +764,178 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancel_during_thinking_flood_stops_deltas_before_backlog_is_applied() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        const THINKING_FLOOD: usize = 40;
+        const TEXT_FLOOD: usize = 20;
+
+        let mut sse = String::new();
+        sse.push_str(
+            "event: message_start\ndata: {\"message\":{\"id\":\"msg_think\",\"model\":\"fixture-model\",\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n",
+        );
+        sse.push_str(
+            "event: content_block_start\ndata: {\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+        );
+        sse.push_str(
+            "event: content_block_delta\ndata: {\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"K\"}}\n\n",
+        );
+        for _ in 0..THINKING_FLOOD {
+            sse.push_str(
+                "event: content_block_delta\ndata: {\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Z\"}}\n\n",
+            );
+        }
+        sse.push_str("event: content_block_stop\ndata: {\"index\":0}\n\n");
+        sse.push_str(
+            "event: content_block_start\ndata: {\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        );
+        for _ in 0..TEXT_FLOOD {
+            sse.push_str(
+                "event: content_block_delta\ndata: {\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"T\"}}\n\n",
+            );
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let fixture = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0_u8; 8192];
+            let mut request = Vec::new();
+            loop {
+                let read = socket.read(&mut buf).await.unwrap();
+                if read == 0 {
+                    return;
+                }
+                request.extend_from_slice(&buf[..read]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let chunk = format!("{:X}\r\n{}\r\n", sse.len(), sse);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n{chunk}"
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+
+        let client = Arc::new(
+            nonoclaw_api::Client::new(Some("fixture-key".into()), None, format!("http://{addr}"))
+                .unwrap(),
+        );
+        let (registry, todos) = nonoclaw_tools::register_all();
+        let options = crate::loop_::EngineOptions {
+            model: "fixture-model".into(),
+            max_turns: 1,
+            auto_compact: false,
+            ..Default::default()
+        };
+        let engine = QueryEngine::new(client, Arc::new(registry), todos, options);
+        let cwd = std::env::temp_dir().join(format!(
+            "nonoclaw-run-think-cancel-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&cwd).unwrap();
+        let controller = RunController::for_engine(&engine, cwd.clone());
+        let events = Arc::new(Mutex::new(Vec::<EventEnvelope>::new()));
+        let captured = Arc::clone(&events);
+        let cancel_controller = controller.clone();
+        let handle = controller.start(
+            engine,
+            MessageContent::from_text("think then stop"),
+            move |event| {
+                let captured = Arc::clone(&captured);
+                let cancel_controller = cancel_controller.clone();
+                async move {
+                    let is_kept_thinking = matches!(
+                        &event.event,
+                        RunEvent::ThinkingDelta { text, .. } if text == "K"
+                    );
+                    captured.lock().unwrap().push(event);
+                    if is_kept_thinking {
+                        cancel_controller.cancel("test cancellation");
+                    }
+                }
+            },
+        );
+        let completion = tokio::time::timeout(Duration::from_secs(5), handle.wait())
+            .await
+            .expect("cancelled thinking flood must finish");
+        fixture.abort();
+
+        assert_eq!(completion.terminal.status, RunTerminalStatus::Cancelled);
+        let events = events.lock().unwrap();
+        let cancel_at = events
+            .iter()
+            .position(|event| {
+                matches!(
+                    &event.event,
+                    RunEvent::CancellationRequested { reason } if reason == "test cancellation"
+                )
+            })
+            .expect("CancellationRequested is visible without applying the thinking backlog");
+        let thinking_before: Vec<&str> = events[..cancel_at]
+            .iter()
+            .filter_map(|event| match &event.event {
+                RunEvent::ThinkingDelta { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            thinking_before,
+            ["K"],
+            "partial thinking received before cancel must remain, later thinking must not be applied first"
+        );
+        assert!(
+            events[cancel_at + 1..].iter().all(|event| {
+                !matches!(
+                    &event.event,
+                    RunEvent::ThinkingDelta { .. }
+                        | RunEvent::TextDelta { .. }
+                        | RunEvent::ThinkingState { active: true, .. }
+                )
+            }),
+            "no thinking or text deltas after CancellationRequested"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event.event, RunEvent::TextDelta { .. }))
+                .count(),
+            0,
+            "text deltas queued with the thinking flood must not be sent"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                &event.event,
+                RunEvent::ThinkingState { active: false, .. }
+            )),
+            "non-delta terminal thinking state still arrives"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event.event, RunEvent::CancellationRequested { .. }))
+                .count(),
+            1
+        );
+        assert!(matches!(
+            events.last().map(|event| &event.event),
+            Some(RunEvent::RunFinished {
+                status: TechnicalStatus::Cancelled,
+                ..
+            })
+        ));
+        assert!(events
+            .windows(2)
+            .all(|pair| pair[0].sequence < pair[1].sequence));
+        std::fs::remove_dir_all(&cwd).ok();
+    }
+
+    #[tokio::test]
     async fn terminal_commit_is_exactly_once_during_cancel_error_race() {
         let controller = RunController::new(RunContext::new(
             "session",
