@@ -4198,6 +4198,7 @@ mod characterization_tests {
             provider_balances: vec![],
             model_providers: vec![],
             video_tasks_in_flight: 0,
+            proxy: nonoclaw_engine::ProxyStatus::pending(),
         };
         let system_probe = project_info.system.clone();
         let messages = vec![

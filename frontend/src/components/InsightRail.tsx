@@ -955,6 +955,7 @@ function ProjectKv({ info }: { info: ProjectInfo | null }) {
   const inputTokens = useStore((s) => s.inputTokens);
   const outputTokens = useStore((s) => s.outputTokens);
   const cwd = info?.cwd ?? "—";
+  const proxy = info?.proxy;
   const short = (p: string) => (p.length > 40 ? "…" + p.slice(-39) : p);
 
   return (
@@ -999,6 +1000,20 @@ function ProjectKv({ info }: { info: ProjectInfo | null }) {
           {info?.git ? (info.git.is_empty ? `${info.git.branch} · empty` : info.git.branch) : "—"}
         </span>
       </div>
+      <div className="kv__row">
+        <span className="kv__k">proxy</span>
+        <span className="kv__v" title={proxy?.message}>
+          {proxy
+            ? `${proxy.mode} · ${proxy.active ? "active" : "direct"}${proxy.endpoint ? ` · ${proxy.endpoint}` : ""}`
+            : "—"}
+        </span>
+      </div>
+      {proxy?.message && (
+        <div className="kv__row">
+          <span className="kv__k">proxy note</span>
+          <span className="kv__v" title={proxy.message}>{proxy.message}</span>
+        </div>
+      )}
       {(inputTokens > 0 || outputTokens > 0) && (
         <div className="kv__row">
           <span className="kv__k">tokens</span>

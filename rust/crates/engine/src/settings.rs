@@ -19,7 +19,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use nonoclaw_api::{
     ApiFormat, Client, ClientConfig, ClientFactory, ClientPurpose, ThinkingConfig, DEFAULT_BASE_URL,
@@ -186,7 +186,11 @@ pub const CONFIG_REFERENCE: &[ConfigFieldReference] = &[
     },
     ConfigFieldReference {
         name: "proxy",
-        description: "Outbound proxy URL (e.g. \"http://127.0.0.1:20171\") exported as HTTP(S)_PROXY/ALL_PROXY for all HTTP clients. Loopback bypasses via NO_PROXY.",
+        description: "Outbound proxy URL (e.g. \"http://127.0.0.1:20171\"). May stay set when unused. Exported as HTTP(S)_PROXY/ALL_PROXY only when proxyMode is on, or auto and the proxy host:port accepts a connection. Loopback bypasses via NO_PROXY. Process proxy variables take precedence.",
+    },
+    ConfigFieldReference {
+        name: "proxyMode",
+        description: "auto (default when omitted): at process start, probe the proxy host:port and export only if reachable, otherwise direct. on: always export; requests fail if the proxy is down. off: never export. No hot reload.",
     },
     ConfigFieldReference {
         name: "vm",
@@ -291,12 +295,17 @@ pub struct SettingsFile {
     /// outcomes (Level-1 reward labels) with the heuristic path as fallback.
     #[serde(default)]
     pub jev: Option<JevSettings>,
-    /// Outbound proxy URL (e.g. "http://127.0.0.1:20171") applied to all
-    /// HTTP clients (API providers, WebFetch, WebSearch, uploads, OCR) by
-    /// exporting HTTP_PROXY/HTTPS_PROXY/ALL_PROXY before any client is
-    /// built. Loopback addresses bypass the proxy via NO_PROXY defaults.
+    /// Outbound proxy URL (e.g. "http://127.0.0.1:20171"). Kept even when
+    /// unused. Exported as HTTP_PROXY/HTTPS_PROXY/ALL_PROXY only when
+    /// [`Self::proxy_mode`] resolves to `on`, or to `auto` and the proxy
+    /// endpoint accepts a TCP connection. Loopback bypasses via NO_PROXY.
+    /// Process proxy variables take precedence. The value may contain
+    /// userinfo; startup logs and Insight show host:port only.
     #[serde(default)]
     pub proxy: Option<String>,
+    /// `auto` (default when absent), `on`, or `off`. See `proxy`.
+    #[serde(rename = "proxyMode", default)]
+    pub proxy_mode: Option<String>,
     #[serde(rename = "charsPerToken", default = "default_chars_per_token")]
     pub chars_per_token: usize,
     #[serde(rename = "docModel", default)]
@@ -508,6 +517,7 @@ impl fmt::Debug for SettingsFile {
                 &self.elevenlabs_api_key.as_ref().map(|_| "[REDACTED]"),
             )
             .field("jev", &self.jev.as_ref().map(|j| j.redacted_debug()))
+            .field("proxy_mode", &self.proxy_mode)
             .field("chars_per_token", &self.chars_per_token)
             .field(
                 "doc_model",
@@ -562,6 +572,7 @@ impl Default for SettingsFile {
             elevenlabs_api_key: None,
             jev: None,
             proxy: None,
+            proxy_mode: None,
             chars_per_token: default_chars_per_token(),
             doc_model: None,
             video_models: None,
@@ -1957,6 +1968,9 @@ fn merge_settings_value(
     if present("proxy", overlay.proxy.is_some()) {
         base.proxy = overlay.proxy.clone();
     }
+    if present("proxyMode", overlay.proxy_mode.is_some()) {
+        base.proxy_mode.clone_from(&overlay.proxy_mode);
+    }
     if present(
         "localHistoryRedaction",
         overlay.local_history_redaction.is_some(),
@@ -2459,6 +2473,20 @@ fn validate_settings(
                 Some("tokenMode".into()),
                 source("tokenMode"),
                 "Use standard or ultra.",
+            ));
+        }
+    }
+    if let Some(mode) = settings.proxy_mode.as_deref() {
+        if !matches!(
+            mode.trim().to_ascii_lowercase().as_str(),
+            "" | "auto" | "on" | "off"
+        ) {
+            diagnostics.push(ConfigDiagnostic::warning(
+                "invalid_proxy_mode",
+                format!("unknown proxyMode `{mode}`"),
+                Some("proxyMode".into()),
+                source("proxyMode"),
+                "Use auto, on, or off. Unknown values behave as auto.",
             ));
         }
     }
@@ -3445,15 +3473,241 @@ pub fn load_mcp_json(cwd: &Path) -> Option<HashMap<String, McpServerConfig>> {
     layers.pop()?.settings.mcp_servers
 }
 
+/// Readonly outcome of [`apply_proxy_env`]. Safe to show in logs and Insight:
+/// `endpoint` is host:port only and never includes proxy userinfo.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProxyStatus {
+    /// Effective mode: `auto`, `on`, or `off`. Unknown config values become `auto`.
+    pub mode: String,
+    /// True when `HTTP_PROXY`, `HTTPS_PROXY`, or `ALL_PROXY` is non-empty after the decision.
+    pub active: bool,
+    /// `none`, `skipped`, `ok`, `failed`, or `invalid`.
+    pub probe: String,
+    /// Proxy host:port when the URL parsed. No userinfo.
+    pub endpoint: Option<String>,
+    /// One-line explanation. No proxy credentials.
+    pub message: String,
+}
+
+impl ProxyStatus {
+    pub fn pending() -> Self {
+        Self {
+            mode: "auto".into(),
+            active: false,
+            probe: "none".into(),
+            endpoint: None,
+            message: "proxy settings have not been applied yet".into(),
+        }
+    }
+}
+
+static PROXY_STATUS: Mutex<Option<ProxyStatus>> = Mutex::new(None);
+
+/// Startup decision recorded by the most recent [`apply_proxy_env`] call.
+pub fn current_proxy_status() -> ProxyStatus {
+    PROXY_STATUS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .clone()
+        .unwrap_or_else(ProxyStatus::pending)
+}
+
+fn store_proxy_status(status: &ProxyStatus) {
+    *PROXY_STATUS.lock().unwrap_or_else(|err| err.into_inner()) = Some(status.clone());
+}
+
+const PROXY_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(800);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProxyMode {
+    Auto,
+    On,
+    Off,
+}
+
+impl ProxyMode {
+    fn parse(raw: Option<&str>) -> (Self, bool) {
+        match raw.map(str::trim).filter(|value| !value.is_empty()) {
+            None => (Self::Auto, true),
+            Some(value) => match value.to_ascii_lowercase().as_str() {
+                "auto" => (Self::Auto, true),
+                "on" => (Self::On, true),
+                "off" => (Self::Off, true),
+                _ => (Self::Auto, false),
+            },
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+}
+
 /// Export `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` (and a default `NO_PROXY`
-/// excluding loopback) when `settings.proxy` is configured. Must run before
-/// any reqwest client is built — reqwest snapshots proxy env vars at
-/// `Client::builder().build()` time. Process-provided proxy variables take
-/// precedence over the settings file.
-pub fn apply_proxy_env(settings: &SettingsFile) {
-    let Some(proxy) = settings.proxy.as_deref().filter(|p| !p.is_empty()) else {
-        return;
+/// excluding loopback) from `settings.proxy`, subject to `proxyMode`.
+///
+/// Must run before any reqwest client is built — reqwest snapshots proxy env
+/// vars at `Client::builder().build()` time. The shared factory client is
+/// lazy so a later `http_client()` call still observes this decision.
+/// Process-provided proxy variables take precedence and are never overwritten.
+/// An empty or unparseable URL is not exported. `auto` probes the proxy
+/// host:port itself (short TCP timeout, no external URL) and skips the export
+/// when that connection fails.
+pub fn apply_proxy_env(settings: &SettingsFile) -> ProxyStatus {
+    let status = resolve_proxy_status(settings);
+    store_proxy_status(&status);
+    log_proxy_status(&status);
+    status
+}
+
+fn log_proxy_status(status: &ProxyStatus) {
+    let forced = status.mode == "on" && status.endpoint.is_some();
+    let trouble = status.probe == "failed" || status.probe == "invalid" || forced;
+    if trouble {
+        tracing::warn!(
+            mode = %status.mode,
+            active = status.active,
+            probe = %status.probe,
+            endpoint = status.endpoint.as_deref().unwrap_or("-"),
+            "{}",
+            status.message
+        );
+    } else {
+        tracing::info!(
+            mode = %status.mode,
+            active = status.active,
+            probe = %status.probe,
+            endpoint = status.endpoint.as_deref().unwrap_or("-"),
+            "{}",
+            status.message
+        );
+    }
+}
+
+fn resolve_proxy_status(settings: &SettingsFile) -> ProxyStatus {
+    let (mode, mode_ok) = ProxyMode::parse(settings.proxy_mode.as_deref());
+    let note = unknown_mode_note(settings.proxy_mode.as_deref(), mode_ok);
+    let url = configured_proxy_url(settings);
+    let preexisting = proxy_env_is_set();
+    let finish = |probe: &str, endpoint: Option<String>, detail: String| ProxyStatus {
+        mode: mode.as_str().to_string(),
+        active: proxy_env_is_set(),
+        probe: probe.to_string(),
+        endpoint,
+        message: format!("{note}{detail}"),
     };
+
+    if mode == ProxyMode::Off {
+        let detail = match (url.is_some(), preexisting) {
+            (true, true) => "proxyMode off: settings proxy not exported. Process environment proxy takes precedence.",
+            (true, false) => "proxyMode off: settings proxy not exported.",
+            (false, true) => "proxyMode off: direct from settings. Process environment proxy takes precedence.",
+            (false, false) => "proxyMode off: direct.",
+        };
+        return finish("skipped", None, detail.to_string());
+    }
+
+    let Some(url) = url else {
+        let detail = if preexisting {
+            "no settings proxy; process environment proxy takes precedence."
+        } else {
+            "no proxy configured; direct."
+        };
+        return finish("none", None, detail.to_string());
+    };
+
+    let Some((host, port)) = proxy_endpoint(url) else {
+        let detail = if preexisting {
+            "proxy URL is invalid; not exported. Process environment proxy takes precedence."
+        } else {
+            "proxy URL is invalid; not exported. Using direct connections."
+        };
+        return finish("invalid", None, detail.to_string());
+    };
+    let endpoint = format_endpoint(&host, port);
+
+    if mode == ProxyMode::On {
+        export_settings_proxy(url);
+        let detail = if preexisting {
+            format!("proxyMode on: forcing proxy {endpoint} for variables the process has not set. Process environment proxy variables take precedence. Requests fail if the proxy is down.")
+        } else {
+            format!("proxyMode on: forcing proxy {endpoint}. Requests fail if the proxy is down.")
+        };
+        return finish("skipped", Some(endpoint), detail);
+    }
+
+    if !proxy_env_gap() {
+        let detail = if preexisting {
+            format!("process environment proxy takes precedence over settings proxy {endpoint}.")
+        } else {
+            "process proxy variables are set; settings proxy not exported.".to_string()
+        };
+        return finish("skipped", Some(endpoint), detail);
+    }
+
+    if probe_proxy(&host, port) {
+        export_settings_proxy(url);
+        let detail = if preexisting {
+            format!("proxy {endpoint} reachable; exported where process environment did not already set a proxy.")
+        } else {
+            format!("proxy {endpoint} reachable; enabled.")
+        };
+        finish("ok", Some(endpoint), detail)
+    } else if preexisting {
+        finish(
+            "failed",
+            Some(endpoint.clone()),
+            format!(
+                "configured but not enabled (probe failed). {endpoint} Process environment proxy takes precedence."
+            ),
+        )
+    } else {
+        finish(
+            "failed",
+            Some(endpoint.clone()),
+            format!("configured but not enabled (probe failed). {endpoint}"),
+        )
+    }
+}
+
+fn unknown_mode_note(raw: Option<&str>, valid: bool) -> String {
+    if valid {
+        return String::new();
+    }
+    let shown: String = raw
+        .unwrap_or("")
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(40)
+        .collect();
+    format!("unknown proxyMode `{shown}`; using auto. ")
+}
+
+fn configured_proxy_url(settings: &SettingsFile) -> Option<&str> {
+    settings
+        .proxy
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+fn proxy_env_is_set() -> bool {
+    ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"]
+        .into_iter()
+        .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()))
+}
+
+fn proxy_env_gap() -> bool {
+    ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"]
+        .into_iter()
+        .any(|key| std::env::var_os(key).is_none())
+}
+
+fn export_settings_proxy(proxy: &str) {
     for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
         if std::env::var_os(key).is_none() {
             std::env::set_var(key, proxy);
@@ -3461,6 +3715,57 @@ pub fn apply_proxy_env(settings: &SettingsFile) {
     }
     if std::env::var_os("NO_PROXY").is_none() && std::env::var_os("no_proxy").is_none() {
         std::env::set_var("NO_PROXY", "localhost,127.0.0.1,::1");
+    }
+}
+
+fn proxy_endpoint(raw: &str) -> Option<(String, u16)> {
+    let url = reqwest::Url::parse(raw).ok()?;
+    match url.scheme() {
+        "http" | "https" | "socks5" | "socks5h" | "socks4" | "socks4a" | "socks" => {}
+        _ => return None,
+    }
+    let host = url.host_str()?.to_string();
+    if host.is_empty() {
+        return None;
+    }
+    let port = url.port_or_known_default()?;
+    Some((host, port))
+}
+
+fn format_endpoint(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// TCP connect to the proxy endpoint. Does not dial an external site.
+/// The whole attempt is capped by [`PROXY_PROBE_TIMEOUT`], including DNS.
+fn probe_proxy(host: &str, port: u16) -> bool {
+    let host = host.to_string();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let spawned = std::thread::Builder::new()
+        .name("nonoclaw-proxy-probe".into())
+        .spawn(move || {
+            let target = if host.contains(':') {
+                format!("[{host}]:{port}")
+            } else {
+                format!("{host}:{port}")
+            };
+            let ok = match std::net::ToSocketAddrs::to_socket_addrs(target.as_str()) {
+                Ok(addrs) => addrs.take(8).any(|addr| {
+                    std::net::TcpStream::connect_timeout(&addr, PROXY_PROBE_TIMEOUT).is_ok()
+                }),
+                Err(_) => false,
+            };
+            let _ = tx.send(ok);
+        });
+    // Slack past the connect timeout so a late success is still observed.
+    let wait = PROXY_PROBE_TIMEOUT + std::time::Duration::from_millis(200);
+    match spawned {
+        Ok(_) => rx.recv_timeout(wait).unwrap_or(false),
+        Err(_) => false,
     }
 }
 
@@ -3715,6 +4020,7 @@ mod tests {
             .map(|field| field.name)
             .collect::<BTreeSet<_>>();
         assert!(names.contains("proxy"));
+        assert!(names.contains("proxyMode"));
         assert!(names.contains("dreamEnabled"));
         assert!(names.contains("dreamIdleMinutes"));
         assert!(names.contains("jev"));
@@ -3724,6 +4030,7 @@ mod tests {
         diagnose_unknown_fields(
             &serde_json::json!({
                 "proxy": "http://127.0.0.1:20171",
+                "proxyMode": "auto",
                 "dreamEnabled": true,
                 "dreamIdleMinutes": 15,
                 "localHistoryRedaction": false,
@@ -4659,48 +4966,111 @@ mod tests {
         unsafe { std::env::remove_var(bad_name) };
     }
 
+    const PROXY_ENV_KEYS: &[&str] = &[
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+    ];
+
+    struct ProxyEnvGuard {
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl ProxyEnvGuard {
+        fn clear() -> Self {
+            let saved = PROXY_ENV_KEYS
+                .iter()
+                .map(|key| (*key, std::env::var_os(key)))
+                .collect();
+            for key in PROXY_ENV_KEYS {
+                std::env::remove_var(key);
+            }
+            Self { saved }
+        }
+    }
+
+    impl Drop for ProxyEnvGuard {
+        fn drop(&mut self) {
+            for (key, value) in &self.saved {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    fn assert_direct() {
+        for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"] {
+            assert!(std::env::var_os(key).is_none(), "{key} should be unset");
+        }
+    }
+
     #[test]
     fn apply_proxy_env_exports_proxy_variables() {
-        let saved: Vec<_> = [
-            "HTTP_PROXY",
-            "HTTPS_PROXY",
-            "ALL_PROXY",
-            "NO_PROXY",
-            "no_proxy",
-        ]
-        .iter()
-        .map(|key| (*key, std::env::var_os(key)))
-        .collect();
-        for key in [
-            "HTTP_PROXY",
-            "HTTPS_PROXY",
-            "ALL_PROXY",
-            "NO_PROXY",
-            "no_proxy",
-        ] {
-            std::env::remove_var(key);
-        }
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap();
+        let _env = ProxyEnvGuard::clear();
 
         // No proxy configured → no-op.
-        apply_proxy_env(&SettingsFile::default());
-        assert!(std::env::var_os("HTTP_PROXY").is_none());
+        let status = apply_proxy_env(&SettingsFile::default());
+        assert_direct();
+        assert_eq!(status.mode, "auto");
+        assert!(!status.active);
+        assert_eq!(status.probe, "none");
+        assert_eq!(current_proxy_status(), status);
 
-        // Configured proxy → all three exported, NO_PROXY defaults to loopback.
-        let settings =
-            serde_json::from_str::<SettingsFile>(r#"{"proxy":"http://127.0.0.1:20171"}"#).unwrap();
-        apply_proxy_env(&settings);
-        assert_eq!(
-            std::env::var("HTTP_PROXY").unwrap(),
-            "http://127.0.0.1:20171"
+        // Empty / whitespace proxy is not exported, including in forced mode.
+        for json in [
+            r#"{"proxy":"","proxyMode":"on"}"#,
+            r#"{"proxy":"   ","proxyMode":"auto"}"#,
+        ] {
+            let settings = serde_json::from_str::<SettingsFile>(json).unwrap();
+            let status = apply_proxy_env(&settings);
+            assert_direct();
+            assert!(!status.active);
+            assert_eq!(status.probe, "none");
+        }
+
+        // Invalid URL is not exported and does not crash.
+        for json in [
+            r#"{"proxy":"not a url","proxyMode":"auto"}"#,
+            r#"{"proxy":"ftp://127.0.0.1:9","proxyMode":"on"}"#,
+        ] {
+            let settings = serde_json::from_str::<SettingsFile>(json).unwrap();
+            let status = apply_proxy_env(&settings);
+            assert_direct();
+            assert!(!status.active);
+            assert_eq!(status.probe, "invalid");
+            assert!(status.message.contains("invalid"));
+        }
+
+        // `on` exports even when the proxy would fail a probe (TEST-NET, no listener).
+        let started = std::time::Instant::now();
+        let forced = serde_json::from_str::<SettingsFile>(
+            r#"{"proxy":"http://203.0.113.1:9","proxyMode":"on"}"#,
+        )
+        .unwrap();
+        let status = apply_proxy_env(&forced);
+        assert!(
+            started.elapsed() < PROXY_PROBE_TIMEOUT / 2,
+            "proxyMode on must export without waiting for a probe"
         );
+        assert_eq!(status.mode, "on");
+        assert_eq!(status.probe, "skipped");
+        assert!(status.active);
+        assert_eq!(status.endpoint.as_deref(), Some("203.0.113.1:9"));
+        assert!(status.message.contains("forcing"));
+        assert_eq!(std::env::var("HTTP_PROXY").unwrap(), "http://203.0.113.1:9");
         assert_eq!(
             std::env::var("HTTPS_PROXY").unwrap(),
-            "http://127.0.0.1:20171"
+            "http://203.0.113.1:9"
         );
-        assert_eq!(
-            std::env::var("ALL_PROXY").unwrap(),
-            "http://127.0.0.1:20171"
-        );
+        assert_eq!(std::env::var("ALL_PROXY").unwrap(), "http://203.0.113.1:9");
         assert_eq!(
             std::env::var("NO_PROXY").unwrap(),
             "localhost,127.0.0.1,::1"
@@ -4710,6 +5080,10 @@ mod tests {
         std::env::set_var("HTTPS_PROXY", "http://corporate:3128");
         std::env::remove_var("HTTP_PROXY");
         std::env::remove_var("ALL_PROXY");
+        let settings = serde_json::from_str::<SettingsFile>(
+            r#"{"proxy":"http://127.0.0.1:20171","proxyMode":"on"}"#,
+        )
+        .unwrap();
         apply_proxy_env(&settings);
         assert_eq!(
             std::env::var("HTTPS_PROXY").unwrap(),
@@ -4719,12 +5093,180 @@ mod tests {
             std::env::var("HTTP_PROXY").unwrap(),
             "http://127.0.0.1:20171"
         );
+        assert_eq!(
+            std::env::var("ALL_PROXY").unwrap(),
+            "http://127.0.0.1:20171"
+        );
+    }
 
-        for (key, value) in saved {
-            match value {
-                Some(value) => std::env::set_var(key, value),
-                None => std::env::remove_var(key),
+    #[test]
+    fn apply_proxy_env_off_does_not_export() {
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap();
+        let _env = ProxyEnvGuard::clear();
+        let settings = serde_json::from_str::<SettingsFile>(
+            r#"{"proxy":"http://127.0.0.1:20171","proxyMode":"off"}"#,
+        )
+        .unwrap();
+        let status = apply_proxy_env(&settings);
+        assert_direct();
+        assert_eq!(status.mode, "off");
+        assert!(!status.active);
+        assert_eq!(status.probe, "skipped");
+        assert!(status.message.contains("not exported"));
+    }
+
+    #[test]
+    fn apply_proxy_env_auto_exports_when_probe_succeeds() {
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap();
+        let _env = ProxyEnvGuard::clear();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Absent proxyMode is auto, so existing configs gain probe behavior.
+        let settings = serde_json::from_str::<SettingsFile>(&format!(
+            r#"{{"proxy":"http://127.0.0.1:{port}"}}"#
+        ))
+        .unwrap();
+        let status = apply_proxy_env(&settings);
+        assert_eq!(status.mode, "auto");
+        assert_eq!(status.probe, "ok");
+        assert!(status.active);
+        assert_eq!(
+            std::env::var("HTTP_PROXY").unwrap(),
+            format!("http://127.0.0.1:{port}")
+        );
+        assert_eq!(
+            std::env::var("HTTPS_PROXY").unwrap(),
+            format!("http://127.0.0.1:{port}")
+        );
+        assert_eq!(
+            std::env::var("ALL_PROXY").unwrap(),
+            format!("http://127.0.0.1:{port}")
+        );
+        assert_eq!(
+            std::env::var("NO_PROXY").unwrap(),
+            "localhost,127.0.0.1,::1"
+        );
+        drop(listener);
+    }
+
+    #[test]
+    fn apply_proxy_env_auto_skips_export_when_probe_fails() {
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap();
+        let _env = ProxyEnvGuard::clear();
+        let settings = serde_json::from_str::<SettingsFile>(
+            r#"{"proxy":"http://127.0.0.1:1","proxyMode":"auto"}"#,
+        )
+        .unwrap();
+        let status = apply_proxy_env(&settings);
+        assert_direct();
+        assert_eq!(status.mode, "auto");
+        assert_eq!(status.probe, "failed");
+        assert!(!status.active);
+        assert!(status
+            .message
+            .contains("configured but not enabled (probe failed)"));
+        assert!(!status.message.contains("http://"));
+
+        // A preset process proxy is left alone; the dead settings proxy is not filled in.
+        std::env::set_var("HTTPS_PROXY", "http://corporate:3128");
+        let status = apply_proxy_env(&settings);
+        assert_eq!(
+            std::env::var("HTTPS_PROXY").unwrap(),
+            "http://corporate:3128"
+        );
+        assert!(std::env::var_os("HTTP_PROXY").is_none());
+        assert!(std::env::var_os("ALL_PROXY").is_none());
+        assert!(status.active);
+        assert_eq!(status.probe, "failed");
+        assert!(status.message.contains("Process environment proxy"));
+    }
+
+    #[test]
+    fn apply_proxy_env_status_redacts_proxy_userinfo() {
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap();
+        let _env = ProxyEnvGuard::clear();
+        let secret = "s3cret-proxy-pass";
+        let settings = serde_json::from_str::<SettingsFile>(&format!(
+            r#"{{"proxy":"http://user:{secret}@127.0.0.1:9","proxyMode":"on"}}"#
+        ))
+        .unwrap();
+        let status = apply_proxy_env(&settings);
+        assert_eq!(status.endpoint.as_deref(), Some("127.0.0.1:9"));
+        assert!(!status.message.contains(secret));
+        assert!(!format!("{status:?}").contains(secret));
+        assert_eq!(
+            std::env::var("HTTP_PROXY").unwrap(),
+            format!("http://user:{secret}@127.0.0.1:9")
+        );
+    }
+
+    #[test]
+    fn unknown_proxy_mode_warns_and_layers_merge() {
+        let resolved = resolve_layers(
+            &[
+                layer(
+                    "base",
+                    serde_json::json!({"proxy": "http://127.0.0.1:1", "proxyMode": "off"}),
+                ),
+                layer("over", serde_json::json!({"proxyMode": "on"})),
+            ],
+            &ConfigEnvironment::default(),
+            Path::new("."),
+        );
+        assert_eq!(resolved.settings().proxy_mode.as_deref(), Some("on"));
+        assert_eq!(
+            resolved.settings().proxy.as_deref(),
+            Some("http://127.0.0.1:1")
+        );
+
+        let unknown = resolve_layers(
+            &[layer("mode", serde_json::json!({"proxyMode": "sometimes"}))],
+            &ConfigEnvironment::default(),
+            Path::new("."),
+        );
+        assert!(unknown.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "invalid_proxy_mode"
+                && diagnostic.field.as_deref() == Some("proxyMode")
+        }));
+    }
+
+    #[test]
+    fn shared_http_client_observes_proxy_set_after_factory_new() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let proxy_url = format!("http://127.0.0.1:{port}");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let accept = std::thread::spawn(move || {
+            if listener.accept().is_ok() {
+                let _ = tx.send(());
             }
-        }
+        });
+
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap();
+        let _env = ProxyEnvGuard::clear();
+        // Same order as startup: the factory exists before proxy env is applied,
+        // and the shared client must not snapshot env until first use.
+        let factory = nonoclaw_api::ClientFactory::new();
+        std::env::set_var("HTTP_PROXY", &proxy_url);
+        let client = factory.http_client();
+        let request = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let _ = client
+                    .get("http://203.0.113.1/nonoclaw-proxy-probe")
+                    .send()
+                    .await;
+            });
+        });
+
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok(),
+            "shared HTTP client was built before proxy env was applied"
+        );
+        accept.join().expect("proxy accept thread");
+        request.join().expect("proxy request thread");
     }
 }

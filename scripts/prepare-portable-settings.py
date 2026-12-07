@@ -25,8 +25,9 @@ def _resolve_references(value, env):
 def portable_settings(source, include_secrets=False):
     """Return a copy; never mutate the caller's Linux settings."""
     result = _resolve_references(copy.deepcopy(source), source.get("env") or {})
-    # This is a build-host setting, not a recipient's Windows network setting.
+    # Build-host network settings, not a recipient's Windows network.
     result.pop("proxy", None)
+    result.pop("proxyMode", None)
     result["mcpServers"] = {}
     if not include_secrets:
         result["env"] = {}
