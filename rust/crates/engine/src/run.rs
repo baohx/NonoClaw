@@ -177,6 +177,39 @@ impl RunContext {
 /// Backward-compatible name for the canonical core envelope.
 pub type SequencedEngineEvent = EventEnvelope;
 
+fn is_stream_delta(event: &RunEvent) -> bool {
+    matches!(
+        event,
+        RunEvent::TextDelta { .. }
+            | RunEvent::ThinkingDelta { .. }
+            | RunEvent::ThinkingState { active: true, .. }
+    )
+}
+
+async fn forward_after_cancel<F, Fut>(
+    announced: &AtomicBool,
+    delivered_cancel: &mut bool,
+    event: EventEnvelope,
+    consume: &mut F,
+) where
+    F: FnMut(EventEnvelope) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    if matches!(event.event, RunEvent::CancellationRequested { .. }) {
+        if *delivered_cancel {
+            return;
+        }
+        *delivered_cancel = true;
+        announced.store(true, Ordering::SeqCst);
+        consume(event).await;
+        return;
+    }
+    if is_stream_delta(&event.event) {
+        return;
+    }
+    consume(event).await;
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunTerminalStatus {
@@ -321,13 +354,60 @@ impl RunController {
         let context = self.context.clone();
         let trace_session = engine.trace_session();
         let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel_announced = Arc::new(AtomicBool::new(false));
+        let consumer_context = context.clone();
+        let consumer_announced = Arc::clone(&cancel_announced);
         let consumer = tokio::spawn(async move {
-            while let Some(event) = event_rx.recv().await {
-                consume(event).await;
+            let mut delivered_cancel = false;
+            let mut cutoff_done = false;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = consumer_context.cancel.cancelled(), if !cutoff_done => {
+                        cutoff_done = true;
+                        while let Ok(event) = event_rx.try_recv() {
+                            forward_after_cancel(
+                                &consumer_announced,
+                                &mut delivered_cancel,
+                                event,
+                                &mut consume,
+                            )
+                            .await;
+                        }
+                        if !delivered_cancel
+                            && !consumer_announced.swap(true, Ordering::SeqCst)
+                        {
+                            let reason = consumer_context
+                                .cancellation_reason()
+                                .unwrap_or_else(|| "run cancellation requested".into());
+                            let envelope = consumer_context.recorded_envelope(
+                                RunEvent::CancellationRequested { reason },
+                            );
+                            consumer_context.trace.record(envelope.clone());
+                            consume(envelope).await;
+                            delivered_cancel = true;
+                        }
+                    }
+                    event = event_rx.recv() => {
+                        let Some(event) = event else { break };
+                        if consumer_context.cancel.is_cancelled() {
+                            forward_after_cancel(
+                                &consumer_announced,
+                                &mut delivered_cancel,
+                                event,
+                                &mut consume,
+                            )
+                            .await;
+                        } else {
+                            consume(event).await;
+                        }
+                    }
+                }
             }
         });
 
         let engine_context = context.clone();
+        let epilogue_announced = Arc::clone(&cancel_announced);
         let engine_task = tokio::spawn(async move {
             let started = Instant::now();
             let result = engine
@@ -345,11 +425,13 @@ impl RunController {
                     engine_context.cancel.is_cancelled() || matches!(error, Error::Cancelled);
                 let mut terminal_events = Vec::new();
                 if cancelled {
-                    terminal_events.push(RunEvent::CancellationRequested {
-                        reason: engine_context
-                            .cancellation_reason()
-                            .unwrap_or_else(|| "run cancellation requested".into()),
-                    });
+                    if !epilogue_announced.swap(true, Ordering::SeqCst) {
+                        terminal_events.push(RunEvent::CancellationRequested {
+                            reason: engine_context
+                                .cancellation_reason()
+                                .unwrap_or_else(|| "run cancellation requested".into()),
+                        });
+                    }
                 } else {
                     let safe = AppError::from_core(error, "run");
                     terminal_events.push(RunEvent::RunError {
