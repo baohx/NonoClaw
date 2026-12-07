@@ -56,6 +56,28 @@ fn project_key_with_roots(
     configured: Option<PathBuf>,
     home: Option<PathBuf>,
 ) -> PathBuf {
+    let (canonical, root) = canonical_and_private_root(cwd, configured, home);
+    let key = canonical
+        .to_string_lossy()
+        .trim_start_matches(['/', '\\'])
+        .replace(['/', '\\', ':'], "-");
+    root.join("projects").join(key)
+}
+
+fn private_data_root(cwd: &Path) -> PathBuf {
+    canonical_and_private_root(
+        cwd,
+        nonoclaw_core::nonoclaw_data_dir(),
+        nonoclaw_core::home_dir(),
+    )
+    .1
+}
+
+fn canonical_and_private_root(
+    cwd: &Path,
+    configured: Option<PathBuf>,
+    home: Option<PathBuf>,
+) -> (PathBuf, PathBuf) {
     let canonical = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
     let configured = configured.map(|dir| {
         if dir.is_relative() {
@@ -65,10 +87,6 @@ fn project_key_with_roots(
         }
     });
     let home = home.filter(|home| home.is_absolute());
-    let key = canonical
-        .to_string_lossy()
-        .trim_start_matches(['/', '\\'])
-        .replace(['/', '\\', ':'], "-");
     // Portable mode may point NONOCLAW_HOME at <cwd>/.nonoclaw. That is valid
     // for sessions, but cannot hold VM secrets because the cwd is NFS-exported.
     let root = match configured {
@@ -78,7 +96,62 @@ fn project_key_with_roots(
             .map(|home| home.join(".nonoclaw"))
             .unwrap_or_else(|| std::env::temp_dir().join("nonoclaw")),
     };
-    root.join("projects").join(key)
+    (canonical, root)
+}
+
+fn instance_name_ok(name: &str) -> bool {
+    !name.is_empty() && !name.contains(['/', '\\']) && name != "." && name != ".."
+}
+
+fn supervisor_owner_file(cwd: &Path, name: &str) -> Option<PathBuf> {
+    if !instance_name_ok(name) {
+        return None;
+    }
+    Some(private_data_root(cwd).join("vm-supervisors").join(name))
+}
+
+pub fn write_supervisor_owner(cwd: &Path, name: &str) -> std::io::Result<()> {
+    let path = supervisor_owner_file(cwd, name)
+        .ok_or_else(|| std::io::Error::other("invalid VM instance name"))?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let canon = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    fs::write(path, canon.to_string_lossy().as_bytes())
+}
+
+pub fn clear_supervisor_owner(cwd: &Path, name: &str) {
+    if let Some(path) = supervisor_owner_file(cwd, name) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+pub fn supervisor_owned_by(cwd: &Path, name: &str) -> bool {
+    let Some(path) = supervisor_owner_file(cwd, name) else {
+        return false;
+    };
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    same_dir(cwd, Path::new(raw.trim()))
+}
+
+pub fn same_dir(a: &Path, b: &Path) -> bool {
+    let aa = a.canonicalize().unwrap_or_else(|_| a.to_path_buf());
+    let bb = b.canonicalize().unwrap_or_else(|_| b.to_path_buf());
+    aa == bb
+}
+
+pub fn workspace_bound_to(cwd: &Path, inst: &VmInstance) -> bool {
+    inst.started_project
+        .as_deref()
+        .is_some_and(|bound| same_dir(cwd, Path::new(bound)))
+}
+
+pub fn guest_ready_for_project(cwd: &Path, inst: &VmInstance) -> bool {
+    inst.state == VmState::Running
+        && workspace_bound_to(cwd, inst)
+        && supervisor_owned_by(cwd, &inst.name)
 }
 
 /// Convenience alias: instances root == vm_root.
@@ -161,6 +234,8 @@ pub struct VmInstance {
     /// hostfwd-ed to guest 5900. 0 until the VM is started.
     #[serde(default)]
     pub vnc_port: u16,
+    #[serde(default)]
+    pub started_project: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -238,7 +313,7 @@ pub fn scan_instances(cwd: &Path) -> Vec<VmInstance> {
                 Ok(mut inst) => {
                     // Reconcile with reality: container/VM process may have died.
                     if inst.state == VmState::Running || inst.state == VmState::Starting {
-                        if !process_alive(cwd, &inst) {
+                        if !supervisor_live_for_project(cwd, &inst) {
                             inst.state = VmState::Stopped;
                         }
                     }
@@ -252,13 +327,11 @@ pub fn scan_instances(cwd: &Path) -> Vec<VmInstance> {
     out
 }
 
-/// Whether the supervisor process for this instance is still alive.
-/// Firecracker: the `nonoclaw-vm-<name>` docker container must be running.
-/// QEMU: the PID recorded in `<instance dir>/qemu.pid` must be alive.
-/// `kill -0` checks liveness portably (macOS has no /proc).
-/// State on disk can be stale (e.g. host reboot SIGKILLs the VM), so
-/// callers use this to reconcile `Running`/`Starting` → `Stopped`.
-fn process_alive(cwd: &Path, inst: &VmInstance) -> bool {
+fn supervisor_live_for_project(cwd: &Path, inst: &VmInstance) -> bool {
+    supervisor_process_up(cwd, inst) && supervisor_owned_by(cwd, &inst.name)
+}
+
+fn supervisor_process_up(cwd: &Path, inst: &VmInstance) -> bool {
     match inst.backend {
         VmBackend::Firecracker => {
             let cid = crate::vm::firecracker::container_name(&inst.name);
@@ -285,6 +358,33 @@ fn process_alive(cwd: &Path, inst: &VmInstance) -> bool {
     }
 }
 
+/// Instance records as stored on disk, without liveness reconciliation.
+pub fn instances_on_disk(cwd: &Path) -> Vec<VmInstance> {
+    let mut out = Vec::new();
+    let roots = [vm_root(cwd), vm_shared_root(cwd)];
+    let mut seen = std::collections::HashSet::new();
+    for root in roots {
+        let Ok(entries) = fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || !seen.insert(name) {
+                continue;
+            }
+            let p = entry.path().join("state.json");
+            let Ok(raw) = fs::read_to_string(&p) else {
+                continue;
+            };
+            if let Ok(inst) = serde_json::from_str::<VmInstance>(&raw) {
+                out.push(inst);
+            }
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
 pub fn load_instance(cwd: &Path, name: &str) -> Option<VmInstance> {
     let p = instance_dir(cwd, name).join("state.json");
     let raw = fs::read_to_string(p).ok()?;
@@ -293,7 +393,7 @@ pub fn load_instance(cwd: &Path, name: &str) -> Option<VmInstance> {
     // reboots and SIGKILLed containers. Without this, `ensure`/prewarm
     // short-circuit on stale state and the VM never comes back up.
     if inst.state == VmState::Running || inst.state == VmState::Starting {
-        if !process_alive(cwd, &inst) {
+        if !supervisor_live_for_project(cwd, &inst) {
             inst.state = VmState::Stopped;
         }
     }
@@ -317,7 +417,7 @@ pub fn migrate_legacy_instance(cwd: &Path, inst: &VmInstance) -> std::io::Result
     if !legacy.join("state.json").is_file() {
         return Ok(());
     }
-    if inst.state != VmState::Stopped || process_alive(cwd, inst) {
+    if inst.state != VmState::Stopped || supervisor_live_for_project(cwd, inst) {
         return Err(std::io::Error::other(
             "stop the VM before migrating its private state",
         ));
@@ -502,7 +602,30 @@ mod tests {
             ssh_port: 2222,
             cdp_port: 0,
             vnc_port: 0,
+            started_project: None,
         }
+    }
+
+    #[test]
+    fn workspace_binding_follows_the_started_project() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        let other = root.path().join("other");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let mut inst = test_instance(VmState::Running);
+        assert!(!workspace_bound_to(&project, &inst));
+        inst.started_project = Some(project.to_string_lossy().into_owned());
+        assert!(workspace_bound_to(&project, &inst));
+        assert!(!workspace_bound_to(&other, &inst));
+        assert!(!guest_ready_for_project(&project, &inst));
+        write_supervisor_owner(&project, &inst.name).unwrap();
+        assert!(supervisor_owned_by(&project, &inst.name));
+        assert!(!supervisor_owned_by(&other, &inst.name));
+        assert!(guest_ready_for_project(&project, &inst));
+        clear_supervisor_owner(&project, &inst.name);
+        assert!(!guest_ready_for_project(&project, &inst));
+        let _ = fs::remove_dir(private_data_root(&project).join("vm-supervisors"));
     }
 
     #[test]

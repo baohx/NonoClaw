@@ -3263,7 +3263,19 @@ async fn handle_ws(
                     .await;
                 shared_sid = Some(sid.clone());
                 *session.lock().await = Some(handle);
+                let new_cwd = next.cwd().to_path_buf();
+                let retarget = if !nonoclaw_tools::vm::same_dir(current_project.cwd(), &new_cwd) {
+                    nonoclaw_tools::vm::release_project_vms(current_project.cwd()).await;
+                    Some(new_cwd)
+                } else {
+                    None
+                };
                 drop(project_transition);
+                if let Some(cwd) = retarget {
+                    tokio::spawn(async move {
+                        nonoclaw_tools::vm::prewarm_default(&cwd).await;
+                    });
+                }
                 tracing::info!(dir = %resolved.display(), "project switched");
 
                 let cumulative_usage = state.session_hub.cumulative_usage_json(&sid).await;

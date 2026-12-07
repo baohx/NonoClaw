@@ -368,6 +368,12 @@ async fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
+    if let Some(dir) = nonoclaw_core::nonoclaw_data_dir() {
+        if let Err(error) = nonoclaw_tools::vm::ensure_user_vm_usage(&dir) {
+            tracing::warn!(%error, "could not write VM usage into NONOCLAW.md");
+        }
+    }
+
     if let Some(p) = &cli.mcp_config {
         tracing::info!("--mcp-config {:?}: connecting to configured MCP servers", p);
     }

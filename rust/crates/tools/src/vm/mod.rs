@@ -19,10 +19,12 @@ pub mod firecracker;
 pub mod qemu;
 pub mod ssh;
 pub mod tools;
+pub mod usage;
 
 pub use backend::{
-    guest_ip_for, instances_dir, load_vm_settings, scan_instances, vm_root, VmBackend, VmInstance,
-    VmSettings, VmState,
+    guest_ip_for, instances_dir, load_vm_settings, same_dir, scan_instances, vm_root, VmBackend,
+    VmInstance, VmSettings, VmState,
 };
-pub use tools::{prewarm_default, VmBrowserTool, VmExecTool, VmFsTool, VmTool};
 pub use bash_route::maybe_run_in_vm;
+pub use tools::{prewarm_default, release_project_vms, VmBrowserTool, VmExecTool, VmFsTool, VmTool};
+pub use usage::ensure_user_vm_usage;
