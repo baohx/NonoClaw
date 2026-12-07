@@ -948,8 +948,8 @@ mod tests {
     fn expands_nonoclaw_home_placeholder() {
         std::env::set_var("NONOCLAW_HOME", "C:\\Portable\\NonoClaw\\.nonoclaw");
         assert_eq!(
-            expand_placeholders("${NONOCLAW_HOME}/mcp-proxies/zhihuiya-proxy.mjs"),
-            "C:\\Portable\\NonoClaw\\.nonoclaw/mcp-proxies/zhihuiya-proxy.mjs"
+            expand_placeholders("${NONOCLAW_HOME}/bin/mcp-server.js"),
+            "C:\\Portable\\NonoClaw\\.nonoclaw/bin/mcp-server.js"
         );
         // Unknown placeholders pass through untouched.
         assert_eq!(expand_placeholders("${WORKSPACE}/x"), "${WORKSPACE}/x");
