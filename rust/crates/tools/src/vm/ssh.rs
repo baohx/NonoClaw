@@ -209,6 +209,7 @@ mod tests {
             ssh_port: 2222,
             cdp_port: 0,
             vnc_port: 0,
+            started_project: None,
         }
     }
 

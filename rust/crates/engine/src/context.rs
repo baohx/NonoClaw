@@ -97,6 +97,20 @@ pub fn get_user_context_with_limit(
     add_dirs: &[PathBuf],
     project_max_chars: usize,
 ) -> UserContext {
+    user_context_with_home(
+        cwd,
+        add_dirs,
+        project_max_chars,
+        nonoclaw_core::nonoclaw_data_dir(),
+    )
+}
+
+fn user_context_with_home(
+    cwd: &Path,
+    add_dirs: &[PathBuf],
+    project_max_chars: usize,
+    data_dir: Option<PathBuf>,
+) -> UserContext {
     let mut nonoclaw_md = String::new();
 
     if let Some(content) = read_optional(&cwd.join(".nonoclaw/NONOCLAW.md")) {
@@ -128,7 +142,7 @@ pub fn get_user_context_with_limit(
     // appended first so the more specific (closer) context wins the budget.
     // The home-dir NONOCLAW.md is excluded: it is loaded (with its rules/)
     // explicitly further down, and loading it twice would duplicate content.
-    let home_nonoclaw = nonoclaw_core::nonoclaw_data_dir().map(|d| d.join("NONOCLAW.md"));
+    let home_nonoclaw = data_dir.as_ref().map(|d| d.join("NONOCLAW.md"));
     let mut seen = vec![cwd.to_path_buf()];
     let mut ancestor = cwd.parent().map(Path::to_path_buf);
     while let Some(dir) = ancestor {
@@ -164,20 +178,22 @@ pub fn get_user_context_with_limit(
         }
     }
 
-    if let Some(home) = nonoclaw_core::nonoclaw_data_dir() {
-        if let Some(content) = read_optional(&PathBuf::from(&home).join(".nonoclaw/NONOCLAW.md")) {
-            append_md_bounded(
-                &mut nonoclaw_md,
-                "~/.nonoclaw/NONOCLAW.md",
-                content,
-                project_max_chars,
-            );
+    if let Some(home) = data_dir.as_ref() {
+        let user_md = home.join("NONOCLAW.md");
+        if user_md != cwd.join(".nonoclaw/NONOCLAW.md") {
+            if let Some(content) = read_optional(&user_md) {
+                append_md_bounded(
+                    &mut nonoclaw_md,
+                    "~/.nonoclaw/NONOCLAW.md",
+                    content,
+                    project_max_chars,
+                );
+            }
         }
-        load_rules(
-            &PathBuf::from(&home).join(".nonoclaw/rules"),
-            &mut nonoclaw_md,
-            project_max_chars,
-        );
+        let user_rules = home.join("rules");
+        if user_rules != cwd.join(".nonoclaw/rules") {
+            load_rules(&user_rules, &mut nonoclaw_md, project_max_chars);
+        }
     }
 
     let date = chrono::Local::now().format("%Y/%m/%d").to_string();
@@ -186,13 +202,14 @@ pub fn get_user_context_with_limit(
     // SYSTEM.md / APPEND_SYSTEM.md are bounded later as part of Block 1's
     // systemPromptTokens partition rather than the project-rules partition.
     let system_md_override = read_optional(&cwd.join(".nonoclaw/SYSTEM.md")).or_else(|| {
-        nonoclaw_core::nonoclaw_data_dir()
-            .and_then(|home| read_optional(&PathBuf::from(&home).join(".nonoclaw/SYSTEM.md")))
+        data_dir
+            .as_ref()
+            .and_then(|home| read_optional(&home.join("SYSTEM.md")))
     });
     let append_system_md = read_optional(&cwd.join(".nonoclaw/APPEND_SYSTEM.md")).or_else(|| {
-        nonoclaw_core::nonoclaw_data_dir().and_then(|home| {
-            read_optional(&PathBuf::from(&home).join(".nonoclaw/APPEND_SYSTEM.md"))
-        })
+        data_dir
+            .as_ref()
+            .and_then(|home| read_optional(&home.join("APPEND_SYSTEM.md")))
     });
 
     UserContext {
@@ -761,5 +778,48 @@ mod tests {
         assert!(uc.system_md_override.is_none());
         assert!(uc.append_system_md.is_none());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn user_nonoclaw_md_loads_from_data_dir_root() {
+        let root = std::env::temp_dir().join(format!(
+            "nonoclaw-user-md-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let data = root.join("data");
+        let project = root.join("project");
+        std::fs::create_dir_all(data.join(".nonoclaw/rules")).unwrap();
+        std::fs::create_dir_all(data.join("rules")).unwrap();
+        std::fs::create_dir_all(project.join(".nonoclaw")).unwrap();
+        std::fs::write(data.join("NONOCLAW.md"), "USER_LEVEL_VM").unwrap();
+        std::fs::write(data.join(".nonoclaw/NONOCLAW.md"), "NESTED_WRONG").unwrap();
+        std::fs::write(data.join("rules/vm.md"), "USER_RULE_VM").unwrap();
+        std::fs::write(data.join(".nonoclaw/rules/vm.md"), "NESTED_RULE").unwrap();
+        std::fs::write(data.join("SYSTEM.md"), "USER_SYSTEM").unwrap();
+        std::fs::write(data.join(".nonoclaw/SYSTEM.md"), "NESTED_SYSTEM").unwrap();
+        std::fs::write(project.join(".nonoclaw/NONOCLAW.md"), "PROJECT_RULE").unwrap();
+
+        let ctx = user_context_with_home(&project, &[], usize::MAX, Some(data));
+        assert!(
+            ctx.nonoclaw_md.contains("USER_LEVEL_VM"),
+            "user file is <data dir>/NONOCLAW.md: {}",
+            ctx.nonoclaw_md
+        );
+        assert!(
+            ctx.nonoclaw_md.contains("USER_RULE_VM"),
+            "user rules are <data dir>/rules: {}",
+            ctx.nonoclaw_md
+        );
+        assert!(
+            !ctx.nonoclaw_md.contains("NESTED_WRONG") && !ctx.nonoclaw_md.contains("NESTED_RULE"),
+            "nested .nonoclaw under the data dir is not the user layer: {}",
+            ctx.nonoclaw_md
+        );
+        assert!(ctx.nonoclaw_md.contains("PROJECT_RULE"));
+        assert_eq!(
+            ctx.system_md_override.as_deref().map(str::trim),
+            Some("USER_SYSTEM")
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

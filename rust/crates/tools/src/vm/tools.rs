@@ -15,8 +15,9 @@ use crate::tool::{Tool, ToolCtx, ToolResult};
 use nonoclaw_core::{Error, PermissionDecision, Result};
 
 use super::backend::{
-    backend_for, free_port, guest_ip_for, instance_dir, load_instance, load_vm_settings,
-    migrate_legacy_instance, next_slot, save_instance, scan_instances, vm_assets_dir, VmBackend,
+    backend_for, clear_supervisor_owner, free_port, guest_ip_for, guest_ready_for_project,
+    instance_dir, instances_on_disk, load_instance, load_vm_settings, migrate_legacy_instance,
+    next_slot, save_instance, scan_instances, vm_assets_dir, write_supervisor_owner, VmBackend,
     VmInstance, VmState,
 };
 use super::ssh;
@@ -160,9 +161,10 @@ across sessions. Linux+KVM uses Firecracker, otherwise QEMU (macOS included)."
             "start" => {
                 let inst = load_instance(cwd, &name)
                     .ok_or_else(|| Error::Other(format!("no VM instance named '{name}'")))?;
-                if inst.state == VmState::Running {
+                if guest_ready_for_project(cwd, &inst) {
                     return Ok(ToolResult::ok(format!("'{name}' already running")));
                 }
+                retire_guest(cwd, &inst).await;
                 start_instance(cwd, inst).await
             }
             // Idempotent "make it ready": create the instance if missing, start
@@ -180,13 +182,14 @@ across sessions. Linux+KVM uses Firecracker, otherwise QEMU (macOS included)."
                         })?
                     }
                 };
-                if inst.state == VmState::Running {
+                if guest_ready_for_project(cwd, &inst) {
                     return Ok(ToolResult::ok(format!(
                         "'{name}' already running: ip={} ssh={}",
                         guest_ip_for(inst.slot),
                         inst.ssh_port
                     )));
                 }
+                retire_guest(cwd, &inst).await;
                 start_instance(cwd, inst).await
             }
             "stop" => {
@@ -196,7 +199,9 @@ across sessions. Linux+KVM uses Firecracker, otherwise QEMU (macOS included)."
                     let sup = backend_for(&inst);
                     sup.stop(cwd, &inst).await.map_err(|e| Error::Other(format!("stop failed: {e}")))?;
                 }
+                clear_supervisor_owner(cwd, &inst.name);
                 inst.state = VmState::Stopped;
+                inst.started_project = None;
                 save_instance(cwd, &inst).map_err(|e| Error::Other(e.to_string()))?;
                 Ok(ToolResult::ok(format!("'{name}' stopped")))
             }
@@ -209,6 +214,7 @@ across sessions. Linux+KVM uses Firecracker, otherwise QEMU (macOS included)."
                     let _ = sup.stop(cwd, &inst).await;
                     inst.state = VmState::Stopped;
                 }
+                clear_supervisor_owner(cwd, &inst.name);
                 let dir = instance_dir(cwd, &name);
                 std::fs::remove_dir_all(&dir).map_err(|e| Error::Other(format!("rm: {e}")))?;
                 let shared = crate::vm::backend::vm_shared_root(cwd).join(&name);
@@ -276,6 +282,7 @@ fn create_instance(
         ssh_port: 0,
         cdp_port: 0,
         vnc_port: 0,
+        started_project: None,
     };
     save_instance(cwd, &inst).map_err(|e| Error::Other(e.to_string()))?;
     ssh::ensure_key(cwd, name).map_err(Error::Other)?;
@@ -286,8 +293,11 @@ fn create_instance(
 /// to Stopped on failure). Shared by the `start` and `ensure` actions.
 async fn start_instance(cwd: &Path, mut inst: VmInstance) -> Result<ToolResult> {
     let name = inst.name.clone();
+    inst.state = VmState::Stopped;
     migrate_legacy_instance(cwd, &inst)
         .map_err(|e| Error::Other(format!("migrate VM state: {e}")))?;
+    let bound = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    inst.started_project = Some(bound.to_string_lossy().into_owned());
     inst.state = VmState::Starting;
     inst.ssh_port = free_port().await.map_err(|e| Error::Other(e.to_string()))?;
     inst.cdp_port = free_port().await.map_err(|e| Error::Other(e.to_string()))?;
@@ -299,6 +309,7 @@ async fn start_instance(cwd: &Path, mut inst: VmInstance) -> Result<ToolResult> 
         VmBackend::Qemu => free_port().await.map_err(|e| Error::Other(e.to_string()))?,
     };
     save_instance(cwd, &inst).map_err(|e| Error::Other(e.to_string()))?;
+    write_supervisor_owner(cwd, &inst.name).map_err(|e| Error::Other(e.to_string()))?;
     let sup = backend_for(&inst);
     match sup.start(cwd, &inst).await {
         Ok(()) => {
@@ -311,10 +322,42 @@ async fn start_instance(cwd: &Path, mut inst: VmInstance) -> Result<ToolResult> 
             )))
         }
         Err(e) => {
+            clear_supervisor_owner(cwd, &inst.name);
             inst.state = VmState::Stopped;
+            inst.started_project = None;
             save_instance(cwd, &inst).map_err(|e| Error::Other(e.to_string()))?;
             Err(Error::Other(format!("start failed: {e}")))
         }
+    }
+}
+
+pub async fn release_project_vms(cwd: &Path) {
+    for mut inst in instances_on_disk(cwd) {
+        let running = matches!(inst.state, VmState::Running | VmState::Starting);
+        let owns = super::backend::supervisor_owned_by(cwd, &inst.name);
+        if !running && !owns {
+            continue;
+        }
+        retire_guest(cwd, &inst).await;
+        if running {
+            inst.state = VmState::Stopped;
+            inst.started_project = None;
+            inst.updated_at = chrono::Utc::now().timestamp();
+            if let Err(error) = save_instance(cwd, &inst) {
+                tracing::warn!(name = %inst.name, %error, "persisting stopped VM failed");
+            }
+        }
+    }
+}
+
+async fn retire_guest(cwd: &Path, inst: &VmInstance) {
+    if matches!(inst.state, VmState::Running | VmState::Starting)
+        || super::backend::supervisor_owned_by(cwd, &inst.name)
+    {
+        if let Err(error) = backend_for(inst).stop(cwd, inst).await {
+            tracing::warn!(name = %inst.name, %error, "stopping VM failed");
+        }
+        clear_supervisor_owner(cwd, &inst.name);
     }
 }
 
@@ -347,9 +390,10 @@ pub async fn prewarm_default(cwd: &Path) {
             }
         },
     };
-    if inst.state == VmState::Running {
+    if guest_ready_for_project(cwd, &inst) {
         return;
     }
+    retire_guest(cwd, &inst).await;
     match start_instance(cwd, inst).await {
         Ok(r) => tracing::info!(result = %r.data, "vm prewarm: default instance ready"),
         Err(e) => tracing::warn!(error = %e, "vm prewarm: start failed"),
@@ -393,7 +437,7 @@ impl Tool for VmExecTool {
         &[
             "Prefer running tasks in the VM by default: use VmExec/VmFs/VmBrowser for building, running untrusted or network-facing code, browsing, and scratch work. Reach for the host Bash/Write/Edit tools only when the task is specifically about the host machine (host paths, host services, this repo's own files) or the user asks for the host.",
             "Call `Vm ensure` once before VM work — it creates+starts the instance if needed and returns immediately if it is already running.",
-            "The VM is disposable Linux — install packages freely with apt; they persist in the instance disk. The host project directory is NFS-mounted at /workspace (same files as the host), and VmExec starts there; VmFs put/get is still the way to move files outside the project.",
+            "The VM is disposable Linux. Install packages freely with apt; they persist in the instance disk. The selected project directory is NFS-mounted at /workspace when the guest boots (same files as the host), and VmExec starts there. A project switch stops the previous guest. When vm.defaultExecution is vm, this project's guest boots so /workspace is the newly selected directory. VmFs put/get moves files outside the project.",
         ]
     }
     async fn check_permissions(&self, _input: &Value, _ctx: &ToolCtx<'_>) -> PermissionDecision {
@@ -428,8 +472,11 @@ impl Tool for VmExecTool {
         let Some(inst) = load_instance(ctx.cwd, name) else {
             return Ok(ToolResult::error(format!("no VM instance {name:?} — create+start first")));
         };
-        if inst.state != VmState::Running {
-            return Ok(ToolResult::error(format!("VM {name:?} not running (state={:?})", inst.state)));
+        if !guest_ready_for_project(ctx.cwd, &inst) {
+            return Ok(ToolResult::error(format!(
+                "VM {name:?} is not bound to this project (state={:?}). Call Vm {{\"type\":\"ensure\"}} so /workspace is this project's directory.",
+                inst.state
+            )));
         }
         // The project is NFS-mounted at /workspace when the host exported it, so
         // land there by default; fall back to root's home if the mount failed.
@@ -836,5 +883,45 @@ mod tests {
     #[test]
     fn shell_quote_escapes() {
         assert_eq!(shell_quote("it's"), "'it'\\''s'");
+    }
+
+    #[tokio::test]
+    async fn release_project_vms_stops_guest_bound_to_that_project() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        let name = format!("rel-{}", uuid::Uuid::new_v4());
+        let inst = VmInstance {
+            name: name.clone(),
+            backend: VmBackend::Qemu,
+            state: VmState::Running,
+            slot: 1,
+            cpus: 1,
+            mem_mb: 256,
+            disk_mb: 512,
+            image: "base".into(),
+            created_at: 1,
+            updated_at: 1,
+            ssh_port: 2222,
+            cdp_port: 0,
+            vnc_port: 0,
+            started_project: Some(project.to_string_lossy().into_owned()),
+        };
+        save_instance(&project, &inst).unwrap();
+        write_supervisor_owner(&project, &name).unwrap();
+        assert!(crate::vm::backend::supervisor_owned_by(&project, &name));
+
+        release_project_vms(&project).await;
+
+        let raw = std::fs::read_to_string(instance_dir(&project, &name).join("state.json")).unwrap();
+        let saved: VmInstance = serde_json::from_str(&raw).unwrap();
+        assert_eq!(saved.state, VmState::Stopped);
+        assert!(saved.started_project.is_none());
+        assert!(!crate::vm::backend::supervisor_owned_by(&project, &name));
+        let vm = crate::vm::backend::vm_root(&project);
+        let _ = std::fs::remove_dir_all(&vm);
+        if let Some(project_dir) = vm.parent() {
+            let _ = std::fs::remove_dir(project_dir);
+        }
     }
 }

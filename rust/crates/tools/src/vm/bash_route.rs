@@ -7,7 +7,7 @@
 //! shared mount is that the agent does not have to care which side it runs on.
 
 use crate::vm::{
-    backend::{load_instance, load_vm_settings, VmState},
+    backend::{guest_ready_for_project, load_instance, load_vm_settings},
     ssh,
 };
 use crate::tool::ToolResult;
@@ -46,7 +46,10 @@ pub async fn maybe_run_in_vm(
         return None;
     }
     let inst = load_instance(cwd, "default")?;
-    if inst.state != VmState::Running {
+    if !guest_ready_for_project(cwd, &inst) {
+        if inst.state == crate::vm::backend::VmState::Running {
+            tracing::warn!("vm bash: guest /workspace is not this project, running on host");
+        }
         return None;
     }
     // The mount only exists when the host exported the directory; without it the
