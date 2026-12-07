@@ -4529,12 +4529,12 @@ mod tests {
 
     #[test]
     fn tool_loop_breaker_fires_on_third_identical_call_then_resets() {
-        // Bead c3af4b8a: production loop of 62 identical playwright calls
+        // Bead c3af4b8a: production loop of 62 identical tool calls
         // with no intervention. The breaker tracks consecutive identical
         // (tool, input) pairs; the streak survives only while every turn
         // re-issues the same call.
         let mut cache = EngineCache::default();
-        let key = ("mcp__pw__init".to_string(), "{\"url\":\"u\"}".to_string());
+        let key = ("mcp__demo__fetch".to_string(), "{\"url\":\"u\"}".to_string());
         // Turn 1..2: below threshold, no nudge.
         for _ in 0..2 {
             let this_turn: std::collections::HashSet<(String, String)> =

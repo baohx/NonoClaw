@@ -3652,7 +3652,7 @@ mod tests {
         let mut diagnostics = Vec::new();
         diagnose_missing_env_reference(
             "${HOME}/.nvm/versions/node/v24.21.0/bin/node",
-            "mcpServers.context7.command",
+            "mcpServers.example.command",
             None,
             &environment,
             &mut diagnostics,
