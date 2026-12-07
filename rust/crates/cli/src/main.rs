@@ -434,8 +434,10 @@ async fn main() -> Result<()> {
     ));
     resolved.log_diagnostics();
 
-    // Export proxy env vars before any reqwest client is built (reqwest
-    // snapshots proxy config at client build time).
+    // Decide proxyMode and export env before any reqwest client is built.
+    // reqwest snapshots proxy env at client build time. The shared factory
+    // client used by upload OCR / speech STT is created on first use, so it
+    // observes this decision rather than the pre-config environment.
     nonoclaw_engine::apply_proxy_env(resolved.settings());
     // Export file-defined env (API keys etc.) as a fallback so tools that
     // read plain process env (WebSearch, Bash subprocesses) see them.

@@ -94,6 +94,8 @@ def verify(zip_path):
                 errors.append("settings must contain an empty mcpServers object")
             if settings.get("proxy"):
                 errors.append("build-host proxy leaked into portable settings")
+            if settings.get("proxyMode"):
+                errors.append("build-host proxyMode leaked into portable settings")
             try:
                 reject_host_paths(settings)
             except ValueError as error:

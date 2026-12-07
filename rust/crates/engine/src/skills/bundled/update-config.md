@@ -19,6 +19,7 @@ Configure settings via settings.json. Handles hooks, permissions, environment va
 - **Set env var**: `env = {"NODE_ENV": "development"}`
 - **Change model**: `model = "claude-sonnet-4-5-20250929"`
 - **Set thinking**: `thinking = true`
+- **Proxy**: keep `proxy` set. `proxyMode` is `auto` (default: probe at startup, direct if down), `on` (always use it), or `off` (never export). Process `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` win. Applies on next start.
 
 ## Process
 1. Read the relevant settings file

@@ -45,9 +45,10 @@ pub use session::{
     SessionInfo, SessionResult, SessionService, SessionSnapshot,
 };
 pub use settings::{
-    apply_proxy_env, apply_settings_env, config_reference, load_resolved_config, ConfigDiagnostic,
-    ConfigFieldReference, ConfigSource, ModelProfile, ProviderBalance, ProviderBilling,
-    ProviderBillingEntry, ResolvedConfig, RunConfigOverrides, SettingsFile,
+    apply_proxy_env, apply_settings_env, config_reference, current_proxy_status,
+    load_resolved_config, ConfigDiagnostic, ConfigFieldReference, ConfigSource, ModelProfile,
+    ProviderBalance, ProviderBilling, ProviderBillingEntry, ProxyStatus, ResolvedConfig,
+    RunConfigOverrides, SettingsFile,
 };
 pub use skills::{
     substitute_arguments, EngineSkillSource, Skill, SkillActivation, SkillDisclosure, SkillsManager,

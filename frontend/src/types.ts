@@ -516,6 +516,20 @@ export interface ProjectInfo {
   model_providers: ModelProviderMapping[];
   /** Video (Seedance) tasks currently queued/running/downloading. */
   video_tasks_in_flight: number;
+  /** Readonly startup proxy decision. Not a settings editor. */
+  proxy: ProxyStatus;
+}
+
+export interface ProxyStatus {
+  /** `auto`, `on`, or `off`. */
+  mode: string;
+  /** True when process proxy env vars are set after the startup decision. */
+  active: boolean;
+  /** `none`, `skipped`, `ok`, `failed`, or `invalid`. */
+  probe: string;
+  /** host:port only. Never includes userinfo. */
+  endpoint: string | null;
+  message: string;
 }
 
 export interface ProviderBalance {

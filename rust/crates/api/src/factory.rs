@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use nonoclaw_core::Result;
 
@@ -59,7 +59,13 @@ struct CacheKey {
 /// purposes, sessions, and concurrent runs.
 pub struct ClientFactory {
     clients: Mutex<HashMap<CacheKey, Arc<Client>>>,
-    http: Arc<reqwest::Client>,
+    /// Built on first [`Self::http_client`] call, not in [`Self::new`].
+    ///
+    /// Startup constructs the factory while resolving config, then
+    /// `apply_proxy_env` exports `settings.proxy`. reqwest copies proxy env
+    /// vars when the client is built, so building here would freeze upload
+    /// OCR and speech STT on the pre-decision environment.
+    http: OnceLock<Arc<reqwest::Client>>,
 }
 
 impl fmt::Debug for ClientFactory {
@@ -80,14 +86,7 @@ impl ClientFactory {
     pub fn new() -> Self {
         Self {
             clients: Mutex::new(HashMap::new()),
-            http: Arc::new(
-                reqwest::Client::builder()
-                    .user_agent(concat!("nonoclaw/", env!("CARGO_PKG_VERSION")))
-                    .connect_timeout(std::time::Duration::from_secs(30))
-                    .timeout(std::time::Duration::from_secs(300))
-                    .build()
-                    .expect("build shared HTTP client"),
-            ),
+            http: OnceLock::new(),
         }
     }
 
@@ -116,7 +115,16 @@ impl ClientFactory {
     /// Shared credential-neutral HTTP transport for provider-specific document
     /// endpoints (for example Mistral OCR) that do not use the Messages API.
     pub fn http_client(&self) -> Arc<reqwest::Client> {
-        Arc::clone(&self.http)
+        Arc::clone(self.http.get_or_init(|| {
+            Arc::new(
+                reqwest::Client::builder()
+                    .user_agent(concat!("nonoclaw/", env!("CARGO_PKG_VERSION")))
+                    .connect_timeout(std::time::Duration::from_secs(30))
+                    .timeout(std::time::Duration::from_secs(300))
+                    .build()
+                    .expect("build shared HTTP client"),
+            )
+        }))
     }
 
     #[cfg(test)]

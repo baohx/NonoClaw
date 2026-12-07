@@ -41,6 +41,8 @@ cargo run -p nonoclaw -- --serve-http 127.0.0.1:8765
 
 配置来源按 user → project → local → explicit settings 合并，独立/显式 MCP 作为对应来源进入同一 `ResolvedConfig`。CLI/Web/remote/subagent/compact/document client 都从该快照派生；环境引用作为输入解析，不通过模型切换修改进程环境。顶层配置参考来自 `settings::CONFIG_REFERENCE`，并与 unknown-field diagnostics 共用。
 
+`proxy` 可以一直留在 settings 里。`proxyMode` 缺省为 `auto`：进程启动时只对代理 host:port 做短超时 TCP 探测，连通才导出 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`，不通则直连，并在日志和 Insight 里写明（例如 configured but not enabled (probe failed)）。`on` 强制导出，代理挂了请求会失败；`off` 即使填了 URL 也不导出。进程里已有的代理环境变量优先。共享 HTTP 客户端在首次使用时才创建，所以上传 OCR 和语音识别跟这次决定一致。没有热更新。
+
 数据与扩展路径统一使用 `.nonoclaw`：
 
 - 用户配置/扩展：`$NONOCLAW_HOME` 或 `~/.nonoclaw/`；
