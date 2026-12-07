@@ -10,7 +10,7 @@ on:
     inputs:
       size_gb:
         description: "rootfs size (GB)"
-        default: "3"
+        default: "8"
       debian_build:
         description: "Debian bookworm nocloud build id (empty = latest)"
         default: ""
@@ -22,9 +22,10 @@ jobs:
   build:
     name: Build VM image
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # Chromium plus the dev toolchain (rustup stable, Node) no longer fits in 45.
+    timeout-minutes: 90
     env:
-      SIZE_GB: ${{ github.event.inputs.size_gb || '3' }}
+      SIZE_GB: ${{ github.event.inputs.size_gb || '8' }}
       MIRROR: deb.debian.org
     steps:
       - uses: actions/checkout@v4

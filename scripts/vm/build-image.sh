@@ -5,7 +5,8 @@
 #   stage 1: convert/copy the Debian 12 nocloud qcow2 to a raw ext4 rootfs,
 #            enlarge it, and chroot-configure it via systemd-nspawn-like setup;
 #   stage 2: extract kernel+initrd for direct-kernel-boot, bake in the global
-#            SSH pubkey, chromium, CDP systemd unit.
+#            SSH pubkey, chromium, CDP systemd unit, and the default dev
+#            toolchain (rust stable, Node LTS, pip/venv).
 #
 # Outputs (in $ASSETS_DIR, default ~/.nonoclaw/vm):
 #   rootfs-bare.ext4      — base disk, BARE ext4 (no partition table). Instances
@@ -29,7 +30,9 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SRC_QCOW2="${SRC_QCOW2:-$REPO_ROOT/release/vm/debian-12-nocloud.qcow2}"
 FC_KERNEL="${FC_KERNEL:-$REPO_ROOT/release/vm/vmlinux-fc.bin}"
 ASSETS_DIR="${ASSETS_DIR:-$HOME/.nonoclaw/vm}"
-SIZE_GB="${SIZE_GB:-3}"
+# 8G so the bare ext4 can hold Chromium plus the dev toolchain. The old 3G
+# default filled up during apt. Override with SIZE_GB= for a different size.
+SIZE_GB="${SIZE_GB:-8}"
 MIRROR="${MIRROR:-mirrors.aliyun.com}"
 WORK="$REPO_ROOT/release/vm/build"
 CONTAINER_BUILD_IMAGE="debian:12"
@@ -79,6 +82,7 @@ cleanup() {
   if [ "$rc" -ne 0 ]; then
     sync
     umount -l /mnt/vm 2>/dev/null || true
+    losetup -D 2>/dev/null || true
     rm -f /work/rootfs.raw
     echo "[cleanup] loops detached, partial rootfs removed" >&2
   fi
@@ -109,14 +113,22 @@ apt-get -qq install -y qemu-utils systemd-container fdisk >/dev/null
 qemu-img convert -f qcow2 -O raw /src.qcow2 /work/rootfs.raw
 truncate -s "${SIZE_GB}G" /work/rootfs.raw
 
-# Attach the raw image read/write for chroot configuration. The disk stays
-# at its original 3G here; per-instance growth happens on first boot via the
-# firstboot-growfs.service unit installed below (standard cloud-image pattern:
-# host truncates the instance copy larger, guest grows p1 at boot).
 # Partition 1 (root) starts at sector 262144 -> byte offset 262144*512.
 # Mounting with an offset avoids loop partition scanning entirely (loop -P
 # partition nodes are unreliable inside privileged containers).
+# The final artifact is this p1 region as a bare ext4 (the partition table is
+# discarded), so grow the filesystem to fill the truncated image BEFORE
+# installing packages. A truncate alone leaves the cloud image's original
+# filesystem, and Chromium plus the toolchain do not fit in it. Instance
+# copies are truncated again to default_disk_mb; firstboot-growfs resizes
+# those on boot.
 P1_OFFSET=$((262144 * 512))
+LOOP="$(losetup -f --show -o "$P1_OFFSET" /work/rootfs.raw)"
+# No e2fsck here: the loop is intentionally larger than the filesystem, and
+# e2fsck -y treats that size gap as corruption and aborts. The cloud image is
+# clean; resize2fs grows it to the device size.
+resize2fs "$LOOP" </dev/null
+losetup -d "$LOOP"
 mkdir -p /mnt/vm
 mount -t ext4 -o loop,offset=$P1_OFFSET /work/rootfs.raw /mnt/vm
 
@@ -181,10 +193,85 @@ apt-get -qq update >/dev/null
 # Firecracker kernel; only the mount.nfs helper is missing from the base image).
 # git/ripgrep/python3 are for Bash routed into the guest: the agent's commands
 # assume a developer image, and a bare Debian makes every routed command fail.
+# build-essential, pkg-config, libssl-dev, and python3-dev are the companion
+# packages needed to actually compile typical Cargo and node-gyp projects.
+# python3-pip and python3-venv are the only Python additions (no extra PyPI
+# packages). Bookworm's python3-pip already ships /usr/bin/pip.
 apt-get -qq install -y openssh-server chromium xvfb xdotool fonts-noto-cjk \
     ca-certificates curl less procps iproute2 cloud-guest-utils socat x11vnc \
     nfs-common git ripgrep python3 jq unzip tar gzip \
+    build-essential pkg-config libssl-dev python3-dev python3-pip python3-venv \
     >/dev/null
+
+# Default dev toolchain. Binaries land in /usr/local/bin and /usr/bin, which
+# are on the PATH Debian sshd gives a non-login root shell (ENV_SUPATH).
+# Host Bash routed into the guest is `ssh host 'cd /workspace && <cmd>'` —
+# a non-interactive, non-login `bash -c` that does not read /etc/profile.d
+# or ~/.cargo/env. VmExec's `bash -lc` does read profile, but both paths
+# must find the tools.
+#
+# Rust: stable via rustup (minimal profile + rustfmt + clippy), x86_64 to
+# match the amd64 guest. Aliyun's rustup mirror was frozen on 2026-05-29, so
+# this uses the Tsinghua mirror, which was tracking stable (1.100.1,
+# 2026-11-27) on 2026-12-07. The exact patch is whatever that mirror's stable
+# channel points at when the image is built.
+# https://mirrors.tuna.tsinghua.edu.cn/help/rustup/
+export HOME=/root
+export RUSTUP_UPDATE_ROOT=https://mirrors.tuna.tsinghua.edu.cn/rustup/rustup
+export RUSTUP_DIST_SERVER=https://mirrors.tuna.tsinghua.edu.cn/rustup
+fetch() {
+  curl --proto '=https' --tlsv1.2 --retry 3 --retry-all-errors \
+    --connect-timeout 30 --speed-time 30 --speed-limit 1024 --retry-delay 2 \
+    -fsSL "$@"
+}
+fetch -o /tmp/rustup-init \
+  "$RUSTUP_UPDATE_ROOT/dist/x86_64-unknown-linux-gnu/rustup-init"
+chmod +x /tmp/rustup-init
+# rustup-init reads stdin when it prompts; the chroot script is itself on
+# stdin, so detach it. 30 min cap so a stalled toolchain download cannot hang
+# the build the way a stalled apt mirror used to.
+timeout 1800 /tmp/rustup-init -y --no-modify-path --profile minimal \
+  --default-host x86_64-unknown-linux-gnu \
+  --default-toolchain stable \
+  --component rustfmt,clippy </dev/null
+rm -f /tmp/rustup-init
+mkdir -p /usr/local/bin
+ln -sfn /root/.cargo/bin/* /usr/local/bin/
+
+# Node.js 26 "Lithium" is the Active LTS as of 2026-12-07. Pin the patch so
+# rebuilds stay reproducible. Tarball is the Aliyun nodejs-release mirror
+# (same host family as the apt mirror); the sha256 is upstream SHASUMS256.
+NODE_VERSION=26.14.0
+NODE_SHA256=a7fa9204c3f21869de0e3e6658ad8fbd119ade99de373d5791c3b72a7f34341c
+NODE_TARBALL="node-v${NODE_VERSION}-linux-x64.tar.gz"
+fetch -o "/tmp/${NODE_TARBALL}" \
+  "https://mirrors.aliyun.com/nodejs-release/v${NODE_VERSION}/${NODE_TARBALL}"
+echo "${NODE_SHA256}  /tmp/${NODE_TARBALL}" | sha256sum -c -
+tar -C /usr/local --strip-components=1 -xzf "/tmp/${NODE_TARBALL}"
+rm -f "/tmp/${NODE_TARBALL}"
+
+# Same PATH sshd gives a non-login root shell. Fail the image if a tool is
+# only visible to interactive login shells.
+env -i HOME=/root USER=root LOGNAME=root \
+  PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+  bash --noprofile --norc -c '
+    set -euo pipefail
+    for cmd in rustc cargo rustfmt rustup cargo-clippy node npm pip python3; do
+      command -v "$cmd" >/dev/null
+    done
+    rustc --version
+    cargo --version
+    rustfmt --version
+    cargo clippy --version
+    rustup component list --installed | grep -q "^clippy-"
+    rustup component list --installed | grep -q "^rustfmt-"
+    node --version
+    npm --version
+    pip --version
+    python3 -m venv /tmp/nonoclaw-venv-check
+    rm -rf /tmp/nonoclaw-venv-check
+  '
+
 systemctl enable ssh
 # NFS exports use all_squash, so every file in /workspace shows up owned by the
 # anonymous uid while git runs as root. Without this, every git command inside
