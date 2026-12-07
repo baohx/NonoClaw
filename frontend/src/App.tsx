@@ -1,7 +1,7 @@
 import { useRef, useEffect, useCallback, useState } from "react";
 import { breathController } from "./breath";
 import { useStore } from "./store";
-import { useWebSocket } from "./websocket";
+import { discardPendingDeltas, useWebSocket } from "./websocket";
 import ChatView from "./components/ChatView";
 import ApiLogDrawer from "./components/ApiLogDrawer";
 import VmScreenDrawer from "./components/VmScreenDrawer";
@@ -183,6 +183,7 @@ export default function App() {
   const handleCancel = useCallback(() => {
     if (!agentRunning || cancelling) return;
     setCancelling(true);
+    discardPendingDeltas();
     send({ type: "cancel" });
   }, [agentRunning, cancelling, send, setCancelling]);
 

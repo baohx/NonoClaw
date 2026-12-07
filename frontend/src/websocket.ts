@@ -301,6 +301,10 @@ function flushDeltas(): void {
   deltaBuffer.length = 0;
 }
 
+export function discardPendingDeltas(): void {
+  deltaBuffer.length = 0;
+}
+
 function scheduleDelta(text: string, thinking: boolean): void {
   deltaBuffer.push({ text, thinking });
   if (deltaFlushScheduled) return;
@@ -414,6 +418,12 @@ export function dispatchServerMessage(message: ServerMsg): void {
         break;
       }
       if (!acceptRunMessage(message, false)) break;
+      if (
+        useStore.getState().cancelling
+        && (event.kind === "text_delta" || event.kind === "thinking_delta")
+      ) {
+        break;
+      }
       const traceEntry = traceEntryFromEvent(message);
       if (traceEntry) state.addTraceEntry(traceEntry);
       // F2 Context X-Ray: keep the verbatim component arrays; the trace entry

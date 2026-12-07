@@ -1,5 +1,5 @@
 import { useStore } from "./store.ts";
-import { dispatchServerMessage } from "./websocket.ts";
+import { discardPendingDeltas, dispatchServerMessage } from "./websocket.ts";
 import type { ServerMsg } from "./types.ts";
 
 function assert(condition: boolean, message: string): asserts condition {
@@ -293,7 +293,45 @@ function deltaCoalescing(): void {
     assert(streaming?.content === "abc", `text coalesced in order, got "${streaming?.content}"`);
     assert(streaming?.thinking === "t1t2", `thinking coalesced, got "${streaming?.thinking}"`);
     console.log("✓ streaming deltas coalesce per frame with order preserved");
+    stopClearsBufferAndIgnoresStreamingDeltas();
   }, 40);
 }
 
 deltaCoalescing();
+
+function stopClearsBufferAndIgnoresStreamingDeltas(): void {
+  resetStore();
+  establishSession();
+  const state = useStore.getState();
+  state.setAgentRunning(true);
+  const ev = (kind: string, text: string, seq: number): ServerMsg => ({
+    type: "event",
+    protocol_version: 1,
+    run_id: "run-1",
+    session_id: "session-1",
+    session_revision: 1,
+    sequence: seq,
+    event: { kind, text } as never,
+  });
+  dispatchServerMessage(ev("thinking_delta", "kept", 1));
+  dispatchServerMessage(ev("text_delta", "kept-text", 2));
+  setTimeout(() => {
+    const flushed = useStore.getState();
+    const flushedMsg = flushed.messages[flushed.streamingIdx ?? -1];
+    assert(flushedMsg?.thinking === "kept", `pre-stop thinking stayed, got "${flushedMsg?.thinking}"`);
+    assert(flushedMsg?.content === "kept-text", `pre-stop text stayed, got "${flushedMsg?.content}"`);
+    dispatchServerMessage(ev("thinking_delta", "buffered", 3));
+    dispatchServerMessage(ev("text_delta", "buffered-text", 4));
+    useStore.getState().setCancelling(true);
+    discardPendingDeltas();
+    dispatchServerMessage(ev("thinking_delta", "late-think", 5));
+    dispatchServerMessage(ev("text_delta", "late-text", 6));
+    setTimeout(() => {
+      const st = useStore.getState();
+      const streaming = st.messages[st.streamingIdx ?? -1];
+      assert(streaming?.thinking === "kept", `buffer and late thinking dropped, got "${streaming?.thinking}"`);
+      assert(streaming?.content === "kept-text", `buffer and late text dropped, got "${streaming?.content}"`);
+      console.log("✓ stop clears the delta buffer and ignores later streaming deltas");
+    }, 40);
+  }, 40);
+}

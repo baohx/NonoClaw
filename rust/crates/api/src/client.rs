@@ -847,6 +847,7 @@ async fn fold_anthropic_stream(
 
     loop {
         let chunk = tokio::select! {
+            biased;
             _ = cancel.cancelled() => {
                 return Err(state.failure(ProviderError::cancelled()));
             }
@@ -1674,6 +1675,7 @@ async fn fold_openai_stream(
 
     loop {
         let chunk = tokio::select! {
+            biased;
             _ = cancel.cancelled() => return Err(state.failure(ProviderError::cancelled())),
             chunk = stream.next() => chunk,
         };
@@ -2276,6 +2278,7 @@ async fn fold_responses_stream(
 
     loop {
         let chunk = tokio::select! {
+            biased;
             _ = cancel.cancelled() => return Err(state.failure(ProviderError::cancelled())),
             chunk = stream.next() => chunk,
         };
@@ -2707,6 +2710,7 @@ async fn fold_gemini_stream(
 
     loop {
         let chunk = tokio::select! {
+            biased;
             _ = cancel.cancelled() => return Err(state.failure(ProviderError::cancelled())),
             chunk = stream.next() => chunk,
         };
