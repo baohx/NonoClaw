@@ -509,14 +509,31 @@ fn browser_url(addr: SocketAddr, require_auth: bool, auth_token: &str) -> String
 }
 
 fn open_url_in_browser(url: &str) {
+    use tokio::process::Command;
+    // xdg-open execs the default browser. When that browser attaches to an
+    // already-running session (Chrome's "Opening in existing browser session")
+    // its helper processes inherit this terminal's stdio and spray zygote
+    // sandbox chatter like "Failed sending zygote boot message: Broken pipe"
+    // into the serve console — harmless noise that looks like OUR crash.
+    // Stdio is wired to null so browser output can never reach the terminal.
     #[cfg(target_os = "macos")]
-    let spawned = tokio::process::Command::new("open").arg(url).spawn();
+    let spawned = Command::new("open")
+        .arg(url)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
     #[cfg(target_os = "windows")]
-    let spawned = tokio::process::Command::new("cmd")
+    let spawned = Command::new("cmd")
         .args(["/C", "start", "", url])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
-    let spawned = tokio::process::Command::new("xdg-open").arg(url).spawn();
+    let spawned = Command::new("xdg-open")
+        .arg(url)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
     match spawned {
         Ok(_) => tracing::info!("opened browser at {url}"),
         Err(error) => tracing::warn!("browser launch failed ({error}); open {url} manually"),
@@ -4299,6 +4316,65 @@ mod characterization_tests {
                 "project_info",
                 "git_show"
             ]
+        );
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[tokio::test]
+    async fn browser_launch_discards_child_stdio() {
+        // Regression (2026-12-09): --serve-http spawns xdg-open, which execs
+        // the default browser. When that browser attaches to a running
+        // session, its helper processes inherit OUR terminal's stdio and
+        // spray Chromium zygote chatter ("Failed sending zygote boot
+        // message: Broken pipe (32)") into the serve console — harmless
+        // noise the user mistakes for a NonoClaw crash. The spawn must wire
+        // the child's stdout/stderr to /dev/null so browser output can never
+        // reach the terminal. Verified via a PATH-shim xdg-open that writes
+        // the readlink() of its own fd 1/2 to a marker file.
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp =
+            std::env::temp_dir().join(format!("nonoclaw-open-stdio-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp).unwrap();
+        let marker = temp.join("stdio.txt");
+        let shim = temp.join("xdg-open");
+        // Duplicate the inherited fds to 3/4 BEFORE redirecting anything:
+        // the marker write itself rewrites fd 1, and readlink must observe
+        // the fds the parent (open_url_in_browser) actually handed down.
+        let script = format!(
+            "#!/bin/sh\nexec 3>&1 4>&2\nreadlink /proc/self/fd/3 > {marker}\nreadlink /proc/self/fd/4 >> {marker}\n",
+            marker = marker.display()
+        );
+        std::fs::write(&shim, script).unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let old_path = std::env::var_os("PATH").unwrap_or_default();
+        let mut joined = temp.clone().into_os_string();
+        joined.push(":");
+        joined.push(&old_path);
+        std::env::set_var("PATH", &joined);
+
+        open_url_in_browser("http://127.0.0.1:8765/");
+
+        // The spawn is detached; poll until the shim has written both lines.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut content = String::new();
+        while content.lines().count() < 2 {
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            content = std::fs::read_to_string(&marker).unwrap_or_default();
+        }
+
+        std::env::set_var("PATH", &old_path);
+        let _ = std::fs::remove_dir_all(&temp);
+
+        let lines: Vec<String> = content.lines().map(str::to_string).collect();
+        assert_eq!(
+            lines,
+            vec!["/dev/null".to_string(), "/dev/null".to_string()],
+            "xdg-open child must inherit /dev/null for stdout and stderr, got: {content:?}"
         );
     }
 }
