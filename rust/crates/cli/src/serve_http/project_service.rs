@@ -200,6 +200,8 @@ impl ProjectService {
         if force_code {
             tokio::process::Command::new("code")
                 .arg(full)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
                 .spawn()
                 .map(|_| ())
         } else {
@@ -312,21 +314,37 @@ fn open_roots(cwd: &Path) -> Vec<PathBuf> {
 }
 
 fn open_with_default(path: &Path) -> std::io::Result<()> {
+    // Stdio to null: browsers/VS Code (via xdg-open or `code`) attach helper
+    // processes that inherit this terminal's stdio and can spray Chromium
+    // zygote chatter into the serve console (harmless, but looks like our
+    // crash). See open_url_in_browser in connection.rs for the full story.
     #[cfg(target_os = "macos")]
     return tokio::process::Command::new("open")
         .arg(path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .spawn()
         .map(|_| ());
     #[cfg(target_os = "windows")]
     return tokio::process::Command::new("cmd")
         .args(["/C", "start", "", &path.to_string_lossy()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .spawn()
         .map(|_| ());
     #[cfg(all(unix, not(target_os = "macos")))]
     return tokio::process::Command::new("xdg-open")
         .arg(path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .spawn()
-        .or_else(|_| tokio::process::Command::new("code").arg(path).spawn())
+        .or_else(|_| {
+            tokio::process::Command::new("code")
+                .arg(path)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+        })
         .map(|_| ());
     #[allow(unreachable_code)]
     Err(std::io::Error::new(
