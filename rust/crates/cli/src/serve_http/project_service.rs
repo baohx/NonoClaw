@@ -200,6 +200,8 @@ impl ProjectService {
         if force_code {
             tokio::process::Command::new("code")
                 .arg(full)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
                 .spawn()
                 .map(|_| ())
         } else {
