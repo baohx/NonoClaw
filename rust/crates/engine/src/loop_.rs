@@ -2054,6 +2054,10 @@ impl QueryEngine {
         // tool_use. Recover by nudging it to act on its draft, with thinking
         // disabled for the recovery turn (see the truncation branch below).
         let mut output_truncation_recoveries: u32 = 0;
+        // Finalization turns (tools disabled) that emit provider tool-call
+        // markup as plain text instead of prose. Bounded so a model that keeps
+        // doing it fails the run explicitly rather than reporting DSML as done.
+        let mut finalization_markup_recoveries: u32 = 0;
         let mut suppress_thinking_next_turn = false;
         // Thinking-truncation recovery also boosts the recovery turn's output
         // cap: the models that hit this (glm/kimi/deepseek/qwen native
@@ -2292,7 +2296,15 @@ impl QueryEngine {
             }
 
             let finalizing_after_max_turns = if turns_made >= self.options.max_turns {
-                if self.options.finalize_on_max_turns && last_stop == Some(StopReason::ToolUse) {
+                // A finalization turn that emitted only tool-call markup is
+                // retried: after that recovery turn the model's `stop_reason` is
+                // no longer ToolUse, so keep finalization active while a markup
+                // recovery is still outstanding (bounded by
+                // MAX_FINALIZATION_MARKUP_RECOVERIES).
+                let resuming_finalization = finalization_markup_recoveries > 0;
+                if self.options.finalize_on_max_turns
+                    && (last_stop == Some(StopReason::ToolUse) || resuming_finalization)
+                {
                     true
                 } else {
                     break RunFinishReason::MaxTurns {
@@ -3096,6 +3108,35 @@ impl QueryEngine {
                         "subagent reached its turn limit and the tools-disabled finalization turn did not produce a complete answer (stop_reason={:?})",
                         turn.stop_reason
                     )));
+                }
+                // Even with the tool schema withheld, some providers emit their
+                // native tool-call syntax as plain text here (DeepSeek writes
+                // `<｜｜DSML｜｜ invoke ...>` blocks). No tool executes that
+                // markup, so it is not an answer — a silent "done" carrying it
+                // is the failure mode this guards against.
+                if contains_unexecuted_tool_markup(&assistant_text) {
+                    if finalization_markup_recoveries < MAX_FINALIZATION_MARKUP_RECOVERIES {
+                        finalization_markup_recoveries += 1;
+                        let recovery_msg = Message::user(MessageContent::from_text(
+                            "<recovery_notice>\nYour previous message contained tool-call markup as plain text instead of an answer. Tools are disabled on this turn and nothing in that markup was executed, so it cannot serve as the final answer. Do NOT emit any tool-call syntax. Using only the evidence already gathered, write the complete final answer as ordinary prose now.\n</recovery_notice>",
+                        ));
+                        self.messages.push(recovery_msg.clone());
+                        self.cache.push_history_chars(&self.messages);
+                        self.persist(recovery_msg).await;
+                        on_event(&RunEvent::RecoveryApplied {
+                            category: "finalization_tool_markup".into(),
+                            detail: format!(
+                                "tools-disabled finalization turn emitted tool-call markup as text; recovery nudge {}/{}",
+                                finalization_markup_recoveries,
+                                MAX_FINALIZATION_MARKUP_RECOVERIES
+                            ),
+                            items_affected: 0,
+                        });
+                        continue;
+                    }
+                    return Err(nonoclaw_core::Error::Other(
+                        "subagent finalization turn emitted tool-call markup as text instead of a prose answer; recovery budget exhausted".into(),
+                    ));
                 }
                 final_text = assistant_text;
                 break RunFinishReason::Completed {
@@ -3914,6 +3955,9 @@ const SUBAGENT_MAX_TURNS_ENV: &str = "NONOCLAW_SUBAGENT_MAX_TURNS";
 /// tool-call, mid-text) before falling back to the terminal warning +
 /// completion.
 const MAX_OUTPUT_TRUNCATION_RECOVERIES: u32 = 2;
+/// Finalization turns that emit tool-call markup as plain text get a bounded
+/// number of corrective nudges before the run is failed (never silently done).
+const MAX_FINALIZATION_MARKUP_RECOVERIES: u32 = 2;
 /// Bounded tail of the truncated thinking draft embedded in the recovery
 /// nudge — the draft is otherwise unrecoverable (history thinking is never
 /// replayed to the provider).
@@ -3944,6 +3988,29 @@ fn thinking_draft_tail(content: &[ContentBlock]) -> String {
         }
         _ => String::new(),
     }
+}
+
+/// Detect provider-native tool-call syntax that leaked into the text channel
+/// instead of being parsed as a `ToolUse` block. DeepSeek (and some other
+/// providers) emits this as plain text when the tool schema is suppressed —
+/// most visibly on the tools-disabled subagent finalization turn, where the
+/// model writes `<｜｜DSML｜｜ invoke ...>` markup that no tool ever executes.
+/// Such text is not a final answer and must never be reported as success.
+///
+/// Matches tag-shaped markers anywhere in the text, not just at the start: a
+/// real leak is often a prose preamble followed by the call block ("Now let me
+/// count... \n<｜｜DSML｜｜ calls>"), which an anchored check missed in
+/// end-to-end testing. The markers are structural enough that prose merely
+/// naming DSML does not match — only the markup itself does.
+fn contains_unexecuted_tool_markup(text: &str) -> bool {
+    const MARKERS: [&str; 5] = [
+        "<｜｜DSML｜｜",
+        "<|DSML|",
+        "<function_calls>",
+        "<invoke name=",
+        "<antml:invoke",
+    ];
+    MARKERS.iter().any(|marker| text.contains(marker))
 }
 
 fn parse_subagent_max_turns(raw: Option<&str>) -> u32 {
@@ -4145,6 +4212,15 @@ impl SubagentRunner for EngineSubagent {
                         if result.text.trim().is_empty() {
                             return Err(nonoclaw_core::Error::Other(
                                 "subagent completed without a non-empty final answer".into(),
+                            ));
+                        }
+                        // Belt-and-suspenders: a Done result whose text is
+                        // provider tool-call markup never executed anything and
+                        // must fail here rather than be consumed by the parent as
+                        // an answer.
+                        if contains_unexecuted_tool_markup(&result.text) {
+                            return Err(nonoclaw_core::Error::Other(
+                                "subagent returned tool-call markup as its final answer; the calls were never executed".into(),
                             ));
                         }
                         if matches!(
@@ -5787,6 +5863,89 @@ mod tests {
         (Arc::new(client), request_rx, task)
     }
 
+    /// Serves `answers.len() + 1` connections: the first reply is a tool_use
+    /// call, each subsequent reply is a plain text answer (one per round-trip).
+    async fn spawn_tool_then_answers_fixture(
+        answers: Vec<&'static str>,
+    ) -> (
+        Arc<Client>,
+        tokio::sync::mpsc::Receiver<String>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (request_tx, request_rx) = tokio::sync::mpsc::channel(answers.len() + 1);
+        let task = tokio::spawn(async move {
+            for response_index in 0..=answers.len() {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let header_end = loop {
+                    let mut chunk = [0_u8; 4096];
+                    let read = stream.read(&mut chunk).await.unwrap();
+                    assert!(read > 0, "provider fixture request ended before headers");
+                    request.extend_from_slice(&chunk[..read]);
+                    if let Some(pos) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let headers = String::from_utf8_lossy(&request[..header_end]);
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while request.len() < header_end + content_length {
+                    let mut chunk = [0_u8; 4096];
+                    let read = stream.read(&mut chunk).await.unwrap();
+                    assert!(read > 0, "provider fixture request body was truncated");
+                    request.extend_from_slice(&chunk[..read]);
+                }
+                let body =
+                    String::from_utf8(request[header_end..header_end + content_length].to_vec())
+                        .unwrap();
+                request_tx.send(body).await.unwrap();
+
+                let sse = if response_index == 0 {
+                    "event: message_start\ndata: {\"message\":{\"id\":\"msg_tool\",\"model\":\"fixture-model\",\"usage\":{\"input_tokens\":3,\"output_tokens\":0}}}\n\n\
+                     event: content_block_start\ndata: {\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n\
+                     event: content_block_delta\ndata: {\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"现在开始搜索：\"}}\n\n\
+                     event: content_block_stop\ndata: {\"index\":0}\n\n\
+                     event: content_block_start\ndata: {\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tool_glob_1\",\"name\":\"Glob\"}}\n\n\
+                     event: content_block_delta\ndata: {\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"pattern\\\":\\\"__nonoclaw_fixture_no_match__\\\"}\"}}\n\n\
+                     event: content_block_stop\ndata: {\"index\":1}\n\n\
+                     event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":2}}\n\n\
+                     event: message_stop\ndata: {}\n\n"
+                        .to_string()
+                } else {
+                    let answer_json = serde_json::to_string(answers[response_index - 1]).unwrap();
+                    format!(
+                        "event: message_start\ndata: {{\"message\":{{\"id\":\"msg_final\",\"model\":\"fixture-model\",\"usage\":{{\"input_tokens\":5,\"output_tokens\":0}}}}}}\n\n\
+                         event: content_block_start\ndata: {{\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n\
+                         event: content_block_delta\ndata: {{\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":{answer_json}}}}}\n\n\
+                         event: content_block_stop\ndata: {{\"index\":0}}\n\n\
+                         event: message_delta\ndata: {{\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{{\"output_tokens\":4}}}}\n\n\
+                         event: message_stop\ndata: {{}}\n\n"
+                    )
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let client =
+            Client::new(Some("fixture-key".into()), None, format!("http://{addr}")).unwrap();
+        (Arc::new(client), request_rx, task)
+    }
+
     async fn spawn_single_sse_fixture(sse: String) -> (Arc<Client>, tokio::task::JoinHandle<()>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -6273,6 +6432,121 @@ mod tests {
         assert!(message.contains("did not produce a complete answer"));
         assert!(!message.contains("现在开始搜索"));
         std::fs::remove_dir_all(cwd).ok();
+    }
+
+    #[tokio::test]
+    async fn finalization_turn_with_tool_call_markup_is_retried_not_accepted() {
+        // Regression: DeepSeek writes its native `<｜｜DSML｜｜ invoke ...>`
+        // markup as plain text on the tools-disabled finalization turn. With
+        // no tool_use block parsed, the old check accepted that markup as the
+        // final answer, so a run whose subagent never summarized anything was
+        // reported as `done`.
+        let (client, mut requests, fixture_task) = spawn_tool_then_answers_fixture(vec![
+            "<｜｜DSML｜｜ invoke name=\"Read\">\n<｜｜DSML｜｜ parameter name=\"file_path\">/a.rs</｜｜DSML｜｜ parameter>\n</｜｜DSML｜｜ invoke>",
+            "最终答案：模块分为五个部分。",
+        ])
+        .await;
+        let (registry, todos) = nonoclaw_tools::register_all();
+        let options = EngineOptions {
+            model: "fixture-requested-model".into(),
+            max_turns: 1,
+            finalize_on_max_turns: true,
+            auto_compact: false,
+            ..EngineOptions::default()
+        };
+        let mut engine = QueryEngine::new(client, Arc::new(registry), todos, options);
+        let cwd =
+            std::env::temp_dir().join(format!("nonoclaw-finalize-markup-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&cwd).unwrap();
+        let mut events = Vec::new();
+        let result = engine
+            .run(
+                MessageContent::from_text("搜索并返回完整结果"),
+                &cwd,
+                |event| events.push(event.clone()),
+            )
+            .await
+            .unwrap();
+        fixture_task.await.unwrap();
+
+        assert_eq!(result.text, "最终答案：模块分为五个部分。");
+        assert_eq!(result.turns, 3);
+        assert!(matches!(
+            result.finish_reason,
+            RunFinishReason::Completed { ref detail }
+                if detail.contains("synthesized a final answer")
+        ));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            RunEvent::RecoveryApplied { category, .. } if category == "finalization_tool_markup"
+        )));
+
+        // Three requests: tool turn, markup finalization turn, recovery turn.
+        let _tool_request: Value = serde_json::from_str(&requests.recv().await.unwrap()).unwrap();
+        let markup_request: Value = serde_json::from_str(&requests.recv().await.unwrap()).unwrap();
+        let recovery_request: Value =
+            serde_json::from_str(&requests.recv().await.unwrap()).unwrap();
+        assert!(markup_request.get("tools").is_none());
+        assert!(recovery_request["system"]
+            .to_string()
+            .contains("Subagent finalization"));
+        assert!(recovery_request["messages"]
+            .to_string()
+            .contains("recovery_notice"));
+        std::fs::remove_dir_all(cwd).ok();
+    }
+
+    #[tokio::test]
+    async fn finalization_markup_fails_loudly_after_recovery_budget_is_exhausted() {
+        let markup = "<｜｜DSML｜｜ invoke name=\"Read\">\n</｜｜DSML｜｜ invoke>";
+        let (client, _requests, fixture_task) =
+            spawn_tool_then_answers_fixture(vec![markup, markup, markup]).await;
+        let (registry, todos) = nonoclaw_tools::register_all();
+        let options = EngineOptions {
+            model: "fixture-requested-model".into(),
+            max_turns: 1,
+            finalize_on_max_turns: true,
+            auto_compact: false,
+            ..EngineOptions::default()
+        };
+        let mut engine = QueryEngine::new(client, Arc::new(registry), todos, options);
+        let cwd = std::env::temp_dir().join(format!(
+            "nonoclaw-finalize-markup-exhausted-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&cwd).unwrap();
+        let error = engine
+            .run(
+                MessageContent::from_text("搜索并返回完整结果"),
+                &cwd,
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+        fixture_task.await.unwrap();
+
+        let message = error.to_string();
+        assert!(
+            message.contains("recovery budget exhausted"),
+            "unexpected error: {message}"
+        );
+        assert!(!message.contains("DSML｜｜ invoke"), "markup must not leak");
+        std::fs::remove_dir_all(cwd).ok();
+    }
+
+    #[test]
+    fn tool_markup_detection_catches_prose_prefixed_leaks() {
+        // Bare markup, with leading whitespace.
+        assert!(contains_unexecuted_tool_markup("\n\n<｜｜DSML｜｜ calls>\n"));
+        assert!(contains_unexecuted_tool_markup("<invoke name=\"Read\">"));
+        assert!(contains_unexecuted_tool_markup("  <function_calls>"));
+        // Real end-to-end leak shape: prose preamble, then the call block.
+        assert!(contains_unexecuted_tool_markup(
+            "Now let me count `pub async fn` separately.\n\n<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name=\"Bash\">"
+        ));
+        // Plain prose that merely names the provider is not markup.
+        assert!(!contains_unexecuted_tool_markup("普通散文答案。"));
+        assert!(!contains_unexecuted_tool_markup("DeepSeek 的输出被正确解析。"));
     }
 
     #[tokio::test]
