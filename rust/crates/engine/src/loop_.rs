@@ -18,7 +18,7 @@ use nonoclaw_core::{
     TechnicalStatus, TokenBudgetComponent, ToolResultContent, Usage, UsagePart,
 };
 use nonoclaw_tools::permissions::PermissionGate;
-use nonoclaw_tools::tool::{GraphRunner, QuestionResolver, SubagentRunner};
+use nonoclaw_tools::tool::{GraphRunner, QuestionResolver, SessionReader, SubagentRunner};
 use nonoclaw_tools::{
     Environment, LocalEnvironment, PermissionResolverFuture, SubagentRequest, TodoStore, ToolCall,
     ToolExecutionContext, ToolExecutor, ToolHookRunner, ToolOptions, ToolPermissionRequest,
@@ -3377,6 +3377,7 @@ impl QueryEngine {
                 background_registry: self.options.background_registry.clone(),
                 is_non_interactive: self.options.is_non_interactive,
                 environment: self.environment.as_ref(),
+                session_reader: self.session.as_ref().map(|s| s as &dyn SessionReader),
             };
             let mut execution = Box::pin(tool_executor.execute(&calls, &execution_context));
             let executions = loop {

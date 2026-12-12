@@ -240,6 +240,7 @@ mod tests {
             question: None,
             background_registry: None,
             environment: &crate::environment::LocalEnvironment,
+            session_reader: None,
         };
         let cases = vec![
             (None, None),
@@ -337,6 +338,7 @@ mod tests {
             question: None,
             background_registry: None,
             environment: &crate::environment::LocalEnvironment,
+            session_reader: None,
         };
         let error = CoordinatorTool
             .call(

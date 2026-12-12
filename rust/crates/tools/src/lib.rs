@@ -32,8 +32,8 @@ pub use registry::ToolRegistry;
 pub use task_store::{TaskItem, TaskPatch, TaskStore, TodoItem};
 pub use tool::{
     allow_if_read_only, matches_name, QuestionFormat, QuestionRequest, QuestionResolver,
-    QuestionUrgency, SubagentRequest, SubagentRunner, Tool, ToolDefinition, ToolOptions,
-    ToolResult,
+    QuestionUrgency, RecoveredToolResult, SessionReader, SubagentRequest, SubagentRunner, Tool,
+    ToolDefinition, ToolOptions, ToolResult,
 };
 pub use vm::tools::{VmBrowserTool, VmExecTool, VmFsTool, VmTool};
 

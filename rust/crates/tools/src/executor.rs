@@ -21,7 +21,9 @@ use crate::background::BackgroundTaskRegistry;
 use crate::environment::Environment;
 use crate::permissions::PermissionGate;
 use crate::registry::ToolRegistry;
-use crate::tool::{GraphRunner, QuestionResolver, SubagentRunner, ToolCtx, ToolOptions};
+use crate::tool::{
+    GraphRunner, QuestionResolver, SessionReader, SubagentRunner, ToolCtx, ToolOptions,
+};
 
 const DEFAULT_MAX_CONCURRENCY: usize = 10;
 
@@ -125,6 +127,9 @@ pub struct ToolExecutionContext<'a> {
     /// Shell execution backend. Defaults to local when unset by callers (tests,
     /// MCP server, etc.).
     pub environment: &'a dyn Environment,
+    /// Read-only session records accessor; `None` when the caller has no
+    /// persisted session (tests, MCP server).
+    pub session_reader: Option<&'a dyn SessionReader>,
 }
 
 pub struct ToolExecutor {
@@ -268,6 +273,7 @@ impl ToolExecutor {
             question: context.question,
             background_registry: context.background_registry.clone(),
             environment: context.environment,
+            session_reader: context.session_reader,
         };
 
         if context.cancel.is_cancelled() {
@@ -946,6 +952,7 @@ mod tests {
             background_registry: None,
             is_non_interactive: true,
             environment: &crate::environment::LocalEnvironment,
+            session_reader: None,
         }
     }
 

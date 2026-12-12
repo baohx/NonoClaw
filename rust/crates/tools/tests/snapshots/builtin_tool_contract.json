@@ -673,6 +673,21 @@
   {
     "input_schema": {
       "properties": {
+        "tool_use_id": {
+          "description": "The tool_use id from the pruned result's marker or its ToolResult block.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "tool_use_id"
+      ],
+      "type": "object"
+    },
+    "name": "RecoverToolResult"
+  },
+  {
+    "input_schema": {
+      "properties": {
         "tasks": {
           "items": {
             "properties": {
