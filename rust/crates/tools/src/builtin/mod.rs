@@ -14,6 +14,7 @@ pub mod grep;
 pub mod lsp;
 pub mod memory;
 pub mod read;
+pub mod recover_tool_result;
 pub mod skill;
 pub mod task_tools;
 pub mod todo;
@@ -35,6 +36,7 @@ pub use grep::GrepTool;
 pub use lsp::LspTool;
 pub use memory::MemoryTool;
 pub use read::ReadTool;
+pub use recover_tool_result::RecoverToolResultTool;
 pub use skill::{SkillSearchEntry, SkillSearchTool, SkillSource, SkillTool};
 pub use todo::{TodoStatus, TodoStore, TodoWriteTool};
 pub use tool_search::ToolSearchTool;
@@ -102,6 +104,7 @@ pub fn register_all() -> (ToolRegistry, Arc<TodoStore>) {
     reg.register(std::sync::Arc::new(LspTool::new()));
     reg.register(std::sync::Arc::new(AgentTool));
     reg.register(std::sync::Arc::new(AskUserQuestionTool));
+    reg.register(std::sync::Arc::new(RecoverToolResultTool));
     reg.register(std::sync::Arc::new(CoordinatorTool));
     reg.register(std::sync::Arc::new(GraphTool));
     reg.register(std::sync::Arc::new(task_tools::TaskCreateTool {

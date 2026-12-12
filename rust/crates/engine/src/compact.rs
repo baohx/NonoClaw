@@ -91,6 +91,15 @@ pub const KEEP_RECENT_TURNS: usize = 3;
 /// (not a tool_result), guaranteeing no `tool_use` is orphaned from its result.
 /// Returns the index of the first kept message, or `None` if no safe split
 /// exists in the recent window.
+///
+/// Preference order: a plain user prompt keeps multi-prompt behavior exactly
+/// as before. Only when the scan finds none (single-prompt tool-chain
+/// sessions — headless/dream runs have their sole plain prompt at index 0,
+/// which the `len - keep_recent` scan start can never reach) does the
+/// fallback pick an assistant boundary directly after a message whose blocks
+/// are all tool results. The paired-message protocol guarantees every
+/// tool_use's result lands in the message right after its assistant message,
+/// so cutting at an assistant start never separates a use/result pair.
 pub fn find_split(messages: &[Message], keep_recent: usize) -> Option<usize> {
     if messages.len() <= keep_recent {
         return None;
@@ -106,7 +115,36 @@ pub fn find_split(messages: &[Message], keep_recent: usize) -> Option<usize> {
         }
         split += 1;
     }
+    // Fallback: assistant boundary after a completed tool-result message.
+    let mut split = messages.len().saturating_sub(keep_recent);
+    while split < messages.len() {
+        if split > 0
+            && matches!(messages[split].role, nonoclaw_core::Role::Assistant)
+            && is_completed_tool_results(&messages[split - 1])
+        {
+            return Some(split);
+        }
+        split += 1;
+    }
     None
+}
+
+/// True when the message is a user message whose blocks are all tool results
+/// — i.e. every tool_use from the preceding assistant message has been
+/// answered, so the next assistant message starts a fresh step.
+fn is_completed_tool_results(m: &Message) -> bool {
+    if !matches!(m.role, nonoclaw_core::Role::User) {
+        return false;
+    }
+    match &m.content {
+        MessageContent::Blocks(blocks) => {
+            !blocks.is_empty()
+                && blocks
+                    .iter()
+                    .all(|b| matches!(b, ContentBlock::ToolResult { .. }))
+        }
+        _ => false,
+    }
 }
 
 fn is_plain_user_prompt(m: &Message) -> bool {
@@ -566,8 +604,11 @@ mod tests {
     }
 
     #[test]
-    fn no_split_when_only_tool_results_in_window() {
-        // Recent window has no plain prompt → safe to skip compaction.
+    fn tool_result_only_window_splits_at_assistant_boundary() {
+        // Pre-F1 this returned None (single-prompt chains could never
+        // compact). The window here is exactly the fallback shape: the cut
+        // lands on the assistant message right after a completed tool-result
+        // message, so the keep window starts a fresh step with pairs intact.
         let msgs = vec![
             user("p1"),
             asst("a1"),
@@ -575,7 +616,95 @@ mod tests {
             asst("a2"),
             tool_result("t2"),
         ];
-        assert!(find_split(&msgs, 3).is_none());
+        let split = find_split(&msgs, 3).expect("F1 fallback boundary");
+        assert_eq!(split, 3);
+        assert!(matches!(msgs[split].role, Role::Assistant));
+    }
+
+    // ========================================================================
+    // Single-prompt long tool chains (F1): the only plain prompt sits at
+    // index 0, so the plain-prompt scan from `len - keep_recent` never hits.
+    // Fall back to an assistant boundary right after a completed tool-result
+    // message: the paired-message protocol guarantees every tool_use result
+    // lands in the message following its assistant message, so cutting at an
+    // assistant start never splits a use/result pair.
+    // ========================================================================
+
+    #[test]
+    fn find_split_single_prompt_chain_falls_back_to_assistant_boundary() {
+        // u(prompt) [a(tool_use) u(tool_result)] * 8 — no plain prompt after 0.
+        let mut msgs = vec![user("the only prompt")];
+        for i in 0..8 {
+            msgs.push(tool_use(&format!("t{i}")));
+            msgs.push(tool_result(&format!("t{i}")));
+        }
+        let split = find_split(&msgs, 4).expect("single-prompt chain must split");
+        assert!(split > 0);
+        assert!(matches!(msgs[split].role, Role::Assistant));
+        assert!(matches!(
+            &msgs[split - 1].content,
+            MessageContent::Blocks(blocks)
+                if blocks.iter().all(|b| matches!(b, ContentBlock::ToolResult { .. }))
+        ));
+        // Keep window respects keep_recent as a lower bound.
+        assert!(split <= msgs.len() - 4);
+    }
+
+    #[test]
+    fn find_split_fallback_never_splits_tool_pair() {
+        // Interleave paired tool traffic with odd message counts to stress
+        // boundary choice: every tool_use's result must stay on the same side.
+        let mut msgs = vec![user("solo prompt")];
+        for i in 0..12 {
+            msgs.push(tool_use(&format!("u{i}")));
+            msgs.push(tool_result(&format!("u{i}")));
+            if i % 3 == 0 {
+                // Assistant text between pairs (still not a plain prompt).
+                msgs.push(asst(&format!("note {i}")));
+            }
+        }
+        let split = find_split(&msgs, 5).expect("chain long enough to split");
+        for (i, m) in msgs.iter().enumerate() {
+            if let MessageContent::Blocks(blocks) = &m.content {
+                for b in blocks {
+                    if let ContentBlock::ToolUse { id, .. } = b {
+                        let result_idx = msgs.iter().position(|c| {
+                            matches!(&c.content, MessageContent::Blocks(bs)
+                                if bs.iter().any(|x| matches!(x, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == id)))
+                        }).expect("every tool_use has a result");
+                        let same_side = (i < split) == (result_idx < split);
+                        assert!(
+                            same_side,
+                            "split {split} separated tool_use {id} (msg {i}) from its result (msg {result_idx})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn find_split_multi_prompt_still_prefers_plain_prompt() {
+        // Multi-prompt history: fallback must NOT hijack the existing
+        // plain-prompt preference (byte-identical behavior to pre-F1).
+        let msgs = vec![
+            user("p1"),
+            tool_use("t0"),
+            tool_result("t0"),
+            asst("a1"),
+            user("p2"),
+            asst("a2"),
+            tool_use("t1"),
+            tool_result("t1"),
+            user("p3"),
+        ];
+        // keep_recent = 4 → scan starts at index 5; plain prompt p3 at 8 is
+        // the only candidate ≥ 5, same as before.
+        assert_eq!(find_split(&msgs, 4), Some(8));
+        // keep_recent = 3 → scan from 6: candidates 6/7 are not plain prompts,
+        // p3 at 8 is. The plain-prompt pass must win over the fallback
+        // (assistant boundary at 6), keeping multi-prompt behavior unchanged.
+        assert_eq!(find_split(&msgs, 3), Some(8));
     }
 
     #[test]

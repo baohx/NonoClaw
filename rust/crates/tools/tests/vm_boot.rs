@@ -32,6 +32,7 @@ fn ctx<'a>(
         question: None,
         background_registry: None,
         environment: &nonoclaw_tools::environment::LocalEnvironment,
+        session_reader: None,
     }
 }
 

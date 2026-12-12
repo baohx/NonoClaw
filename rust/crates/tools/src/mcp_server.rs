@@ -140,6 +140,7 @@ async fn call_tool(
         question: None,
         background_registry: None,
         environment: &crate::environment::LocalEnvironment,
+        session_reader: None,
     };
 
     let outcome = tool.call(args, &ctx, cancel.clone()).await;
@@ -199,9 +200,10 @@ mod tests {
             .iter()
             .filter_map(|tool| tool["name"].as_str())
             .collect();
-        assert_eq!(names.len(), 23);
+        assert_eq!(names.len(), 24);
         assert!(names.contains(&"Read"));
         assert!(names.contains(&"VideoGenerate"));
+        assert!(names.contains(&"RecoverToolResult"));
         assert!(names.contains(&"TaskOutput"));
         assert!(names.contains(&"TaskStop"));
         assert!(!names.contains(&"Agent"));

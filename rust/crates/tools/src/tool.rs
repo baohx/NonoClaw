@@ -176,6 +176,27 @@ pub struct ToolCtx<'a> {
     /// Shell execution backend (local host or container). Defaults to the local
     /// environment; the engine injects a `DockerEnvironment` for sandboxed runs.
     pub environment: &'a dyn Environment,
+    /// Read-only accessor to the current session's persisted tool results
+    /// (set by the engine when the run owns a session file). `None` for
+    /// subagents/headless contexts without session persistence.
+    pub session_reader: Option<&'a dyn SessionReader>,
+}
+
+/// Read-only view over one session's persisted records, including entries
+/// before a compaction boundary. Implemented by the engine on top of the
+/// session JSONL; consumed by `RecoverToolResult` to restore pruned tool
+/// results without mutating history or re-executing tools.
+pub trait SessionReader: Send + Sync {
+    /// Original text of the persisted tool result for `tool_use_id`, with its
+    /// error flag. `None` when the id is unknown or nothing was persisted.
+    fn tool_result(&self, tool_use_id: &str) -> Option<RecoveredToolResult>;
+}
+
+/// A tool result as originally persisted, before any in-context pruning.
+#[derive(Debug, Clone)]
+pub struct RecoveredToolResult {
+    pub text: String,
+    pub is_error: bool,
 }
 
 impl<'a> ToolCtx<'a> {

@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex, OnceLock, Weak};
 
 use nonoclaw_core::Message;
+use nonoclaw_tools::{RecoveredToolResult, SessionReader};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
@@ -250,6 +251,15 @@ impl Session {
 
     pub fn path(&self) -> &Path {
         &self.inner.path
+    }
+
+    /// Read the session JSONL directly from disk (bypassing the writer actor)
+    /// and return the originally persisted text of the tool result for
+    /// `tool_use_id`, with its error flag. `None` when the id is unknown or
+    /// the file cannot be read. Used by `RecoverToolResult` to restore
+    /// pruned tool results without mutating history or re-executing tools.
+    pub fn tool_result(&self, tool_use_id: &str) -> Option<RecoveredToolResult> {
+        read_tool_result(self.path(), tool_use_id)
     }
 
     pub async fn snapshot(&self) -> SessionResult<SessionSnapshot> {
@@ -1325,6 +1335,54 @@ fn mutate_append(
     Ok(state.revision)
 }
 
+impl SessionReader for Session {
+    fn tool_result(&self, tool_use_id: &str) -> Option<RecoveredToolResult> {
+        Session::tool_result(self, tool_use_id)
+    }
+}
+
+/// Scan the session JSONL on disk for the tool-result block matching
+/// `tool_use_id`. Later lines win: if the same id was persisted twice (e.g.
+/// a repair rewrite), the last occurrence is the canonical one.
+fn read_tool_result(path: &Path, tool_use_id: &str) -> Option<RecoveredToolResult> {
+    use std::io::BufRead;
+    let file = std::fs::File::open(path).ok()?;
+    let found = std::io::BufReader::new(file)
+        .lines()
+        .map_while(Result::ok)
+        .filter_map(|line| serde_json::from_str::<SessionEntry>(&line).ok())
+        .filter_map(|entry| match entry {
+            SessionEntry::Message(Message {
+                content: nonoclaw_core::MessageContent::Blocks(blocks),
+                ..
+            }) => blocks.into_iter().find_map(|block| match block {
+                nonoclaw_core::ContentBlock::ToolResult {
+                    tool_use_id: id,
+                    content,
+                    is_error,
+                    ..
+                } if id == tool_use_id => Some(RecoveredToolResult {
+                    text: match content {
+                        nonoclaw_core::ToolResultContent::Text(s) => s,
+                        nonoclaw_core::ToolResultContent::Blocks(inner) => inner
+                            .into_iter()
+                            .filter_map(|b| match b {
+                                nonoclaw_core::ContentBlock::Text { text, .. } => Some(text),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    },
+                    is_error: is_error.unwrap_or(false),
+                }),
+                _ => None,
+            }),
+            _ => None,
+        })
+        .last();
+    found
+}
+
 fn append_value(path: &Path, value: &serde_json::Value) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -1438,6 +1496,62 @@ mod tests {
             sanitize_cwd(Path::new("/home/baohx/NonoClaw")),
             "home-baohx-NonoClaw"
         );
+    }
+
+    /// `RecoverToolResult` backing store: the persisted tool result for an id
+    /// is readable from the session JSONL — both content shapes, error flag,
+    /// last-write-wins on duplicate ids, and `None` for unknown ids.
+    #[tokio::test]
+    async fn tool_result_reads_persisted_entries_from_disk() {
+        use nonoclaw_core::{ContentBlock, MessageContent, Role, ToolResultContent};
+        let (path, session) = open_temp().await;
+        let result_block = |id: &str, text: &str| ContentBlock::ToolResult {
+            tool_use_id: id.to_string(),
+            content: ToolResultContent::Text(text.to_string()),
+            is_error: None,
+            cache_control: None,
+        };
+        session
+            .append(Message {
+                role: Role::User,
+                content: MessageContent::Blocks(vec![result_block("t1", "hello world")]),
+                ts: None,
+            })
+            .await
+            .unwrap();
+        session
+            .append(Message {
+                role: Role::User,
+                content: MessageContent::Blocks(vec![ContentBlock::ToolResult {
+                    tool_use_id: "t2".to_string(),
+                    content: ToolResultContent::Blocks(vec![ContentBlock::Text {
+                        text: "part-a".into(),
+                        cache_control: None,
+                    }]),
+                    is_error: Some(true),
+                    cache_control: None,
+                }]),
+                ts: None,
+            })
+            .await
+            .unwrap();
+        // Duplicate id: the later write must win.
+        session
+            .append(Message {
+                role: Role::User,
+                content: MessageContent::Blocks(vec![result_block("t1", "v2")]),
+                ts: None,
+            })
+            .await
+            .unwrap();
+        let t1 = session.tool_result("t1").expect("t1 persisted");
+        assert_eq!(t1.text, "v2");
+        assert!(!t1.is_error);
+        let t2 = session.tool_result("t2").expect("t2 persisted");
+        assert_eq!(t2.text, "part-a");
+        assert!(t2.is_error);
+        assert!(session.tool_result("missing").is_none());
+        drop(path);
     }
 
     /// Level-1 RL labels: run outcomes persist as metadata entries, are

@@ -504,6 +504,7 @@ mod tests {
             question: None,
             background_registry: None,
             environment: &crate::environment::LocalEnvironment,
+            session_reader: None,
         };
         let res = tool
             .call(

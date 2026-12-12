@@ -98,6 +98,7 @@ mod tests {
             question: None,
             background_registry: None,
             environment: &crate::environment::LocalEnvironment,
+            session_reader: None,
         };
 
         for _ in 0..2 {
