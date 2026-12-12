@@ -12,6 +12,10 @@ interface Props {
   onSetReasoningEffort: (effort: string | undefined) => void;
   disabled?: boolean;
   cancelling?: boolean;
+  /** The server queue accepts submissions while a run is active: the
+   * composer stays usable (submissions park as queued runs) even though the
+   * run-setting selectors remain locked by `disabled`. */
+  acceptsQueued?: boolean;
 }
 
 const ALLOWED_EXT = ".pdf,.docx,.doc,.txt,.md,.markdown,.png,.jpg,.jpeg";
@@ -21,7 +25,10 @@ function authenticatedApiUrl(path: string): string {
   return token ? `${path}?token=${encodeURIComponent(token)}` : path;
 }
 
-export default function InputBox({ onSubmit, onCancel, onSetPermissionMode, onSetModel, onSetReasoningEffort, disabled, cancelling }: Props) {
+export default function InputBox({ onSubmit, onCancel, onSetPermissionMode, onSetModel, onSetReasoningEffort, disabled, cancelling, acceptsQueued }: Props) {
+  // Text entry and attachment stay live when submissions can park in the
+  // server queue; everything run-scoped (settings, stop) keys off `disabled`.
+  const inputLocked = disabled && !acceptsQueued;
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const historyRef = useRef<string[]>([]);
@@ -165,7 +172,7 @@ export default function InputBox({ onSubmit, onCancel, onSetPermissionMode, onSe
 
   const submit = useCallback(() => {
     const text = draft.trim();
-    if (!text || disabled || attachments.some((attachment) => attachment.uploading)) return;
+    if (!text || inputLocked || attachments.some((attachment) => attachment.uploading)) return;
     historyRef.current.push(text);
     historyIdx.current = historyRef.current.length;
     draftRef.current = "";
@@ -188,7 +195,7 @@ export default function InputBox({ onSubmit, onCancel, onSetPermissionMode, onSe
     // Revoke URLs only for attachments that won't be shown in chat
     // (errored or duplicate). Chat-shown URLs are kept for the message lifetime.
     onSubmit(text, ready, previewUrls);
-  }, [attachments, clearAttachments, disabled, draft, onSubmit, setDraft]);
+  }, [attachments, clearAttachments, inputLocked, draft, onSubmit, setDraft]);
 
   const handleKeyDown = useCallback(
     (event: React.KeyboardEvent) => {
@@ -220,7 +227,7 @@ export default function InputBox({ onSubmit, onCancel, onSetPermissionMode, onSe
     [draft, setDraft, submit]
   );
 
-  const canSend = draft.trim().length > 0 && !disabled && !attachments.some((attachment) => attachment.uploading);
+  const canSend = draft.trim().length > 0 && !inputLocked && !attachments.some((attachment) => attachment.uploading);
 
   return (
     <div className="composer">
@@ -298,8 +305,8 @@ export default function InputBox({ onSubmit, onCancel, onSetPermissionMode, onSe
           value={draft}
           onKeyDown={handleKeyDown}
           onChange={(event) => setDraft(event.target.value)}
-          disabled={disabled}
-          placeholder={disabled ? "connecting…" : "message NonoClaw…"}
+          disabled={inputLocked}
+          placeholder={inputLocked ? "connecting…" : "message NonoClaw…"}
           rows={1}
         />
         <div className="composer__hint">
@@ -307,7 +314,7 @@ export default function InputBox({ onSubmit, onCancel, onSetPermissionMode, onSe
             <button
               className="composer__attach"
               onClick={() => fileInputRef.current?.click()}
-              disabled={disabled}
+              disabled={inputLocked}
               aria-label="Attach files"
               title="Attach files (PDF, DOCX, TXT, MD, images)"
             >

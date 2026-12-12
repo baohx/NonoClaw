@@ -1,6 +1,6 @@
 //! Canonical session registration and revisioned peer synchronization.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -9,7 +9,7 @@ use std::time::Duration;
 use nonoclaw_api::normalize_usage_to_anthropic_shape;
 use nonoclaw_engine::session::CumulativeUsageWire;
 use nonoclaw_engine::{ResolvedConfig, RunController, Session, SessionService};
-use tokio::sync::{watch, Mutex};
+use tokio::sync::{watch, Mutex, Notify};
 
 use super::protocol::{messages_loaded, send_msg_ok, Tx};
 
@@ -51,6 +51,10 @@ pub(super) struct RunLease {
     lease_id: u64,
     controller: Option<RunController>,
     done_tx: Option<watch::Sender<bool>>,
+    /// Woken whenever this session's run lease finishes, so connections can
+    /// drain queued runs. Per session: a global notify would let a waiter for
+    /// session B consume the wakeup meant for session A's queue.
+    drain_notify: Option<Arc<Notify>>,
     released: bool,
 }
 
@@ -84,6 +88,9 @@ impl RunLease {
         if let Some(done_tx) = self.done_tx.take() {
             let _ = done_tx.send(true);
         }
+        if let Some(notify) = self.drain_notify.take() {
+            notify.notify_waiters();
+        }
         self.released = true;
     }
 }
@@ -99,6 +106,7 @@ impl Drop for RunLease {
         let lease_id = self.lease_id;
         let controller = self.controller.take();
         let done_tx = self.done_tx.take();
+        let drain_notify = self.drain_notify.take();
         if let Some(controller) = &controller {
             controller.cancel("run owner dropped before completion");
         }
@@ -121,6 +129,9 @@ impl Drop for RunLease {
                 if let Some(done_tx) = done_tx {
                     let _ = done_tx.send(true);
                 }
+                if let Some(notify) = drain_notify {
+                    notify.notify_waiters();
+                }
             });
             return;
         }
@@ -140,6 +151,9 @@ impl Drop for RunLease {
                     let _ = done_tx.send(true);
                 }
             }
+            if let Some(notify) = drain_notify {
+                notify.notify_waiters();
+            }
         }
     }
 }
@@ -154,6 +168,39 @@ pub(super) struct SessionHub {
     /// values survive server restarts (reloaded from the session JSONL on
     /// reconnect).
     cumulative_usages: Mutex<HashMap<String, CumulativeUsageWire>>,
+    /// Bounded per-session FIFO of WS runs that arrived while the session was
+    /// busy. Replaces the old supersede-cancel contract: a busy session keeps
+    /// its active run and takes the new prompt as the next queued entry.
+    queued_runs: Mutex<HashMap<String, VecDeque<QueuedRun>>>,
+    /// Per-session drain notify, created lazily alongside the queue and kept
+    /// for the hub's lifetime (a Notify must outlive every lease that holds an
+    /// `Arc` clone of it, or a later wakeup would be lost).
+    drain_notifies: Mutex<HashMap<String, Arc<Notify>>>,
+}
+
+/// Upper bound of queued runs per session. The 17th Run is rejected with
+/// `queue_full` instead of silently growing without limit.
+pub(super) const MAX_QUEUED_RUNS: usize = 16;
+
+/// One WS `Run` message parked while its session was busy. Carries every
+/// field of the original message plus the project generation observed at
+/// enqueue time; dispatch re-checks it so a queued prompt never executes
+/// against a project the sender no longer sees.
+#[derive(Clone)]
+pub(super) struct QueuedRun {
+    pub prompt: String,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub max_turns: Option<u32>,
+    pub append_system_prompt: Option<String>,
+    pub arguments: Option<String>,
+    pub attachments: Option<Vec<super::protocol::AttachmentRef>>,
+    pub project_generation: u64,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum QueueError {
+    Full,
 }
 
 impl SessionHub {
@@ -191,12 +238,102 @@ impl SessionHub {
             lease_id,
             controller: lease_controller,
             done_tx: Some(done_tx),
+            drain_notify: Some(self.drain_notify_for(session_id).await),
             released: false,
         })
     }
 
     pub(super) async fn has_active_runs(&self) -> bool {
         !self.active_runs.lock().await.is_empty()
+    }
+
+    /// Park a Run that arrived while its session was busy. Returns the new
+    /// 1-based queue position, or `QueueError::Full` at the cap.
+    pub(super) async fn queue_run(
+        &self,
+        session_id: &str,
+        run: QueuedRun,
+    ) -> Result<usize, QueueError> {
+        let mut queues = self.queued_runs.lock().await;
+        let queue = queues.entry(session_id.to_string()).or_default();
+        if queue.len() >= MAX_QUEUED_RUNS {
+            return Err(QueueError::Full);
+        }
+        queue.push_back(run);
+        Ok(queue.len())
+    }
+
+    /// Take the next queued run for `session_id`. Single consumption: the
+    /// entry leaves the queue here, so two drains never dispatch it twice.
+    pub(super) async fn pop_queued(&self, session_id: &str) -> Option<QueuedRun> {
+        let mut queues = self.queued_runs.lock().await;
+        let run = queues.get_mut(session_id)?.pop_front();
+        if queues.get(session_id).is_some_and(VecDeque::is_empty) {
+            queues.remove(session_id);
+        }
+        run
+    }
+
+    /// Depth of `session_id`'s queue (None when it has no queue at all).
+    #[cfg(test)]
+    pub(super) async fn queue_len(&self, session_id: &str) -> Option<usize> {
+        self.queued_runs
+            .lock()
+            .await
+            .get(session_id)
+            .map(VecDeque::len)
+    }
+
+    /// Drop every pending run for `session_id` (project switch, session
+    /// clear). Returns how many entries were discarded. The notify stays: a
+    /// lease may still be holding an `Arc` to it and its `finish` must reach
+    /// the next waiter registered after the clear.
+    pub(super) async fn clear_queue(&self, session_id: &str) -> usize {
+        self.queued_runs
+            .lock()
+            .await
+            .remove(session_id)
+            .map_or(0, |queue| queue.len())
+    }
+
+    /// The per-session drain notify. Callers that must not lose a wakeup
+    /// register their waiter (`Notified::enable`) BEFORE checking the queue:
+    /// `notify_waiters` stores nothing, so a wakeup that lands before the
+    /// waiter exists would otherwise be lost forever.
+    pub(super) async fn drain_notify_for(&self, session_id: &str) -> Arc<Notify> {
+        Arc::clone(
+            self.drain_notifies
+                .lock()
+                .await
+                .entry(session_id.to_string())
+                .or_default(),
+        )
+    }
+
+    /// Pop the next queued run iff `session_id` has one and no active run
+    /// holds its slot. Returns None otherwise — callers loop back to waiting
+    /// on the per-session notify. Popping only when idle keeps FIFO order
+    /// intact: a run popped while the slot is still taken would have to be
+    /// re-queued behind later arrivals. The notify is not consumed here, so a
+    /// wakeup that arrives while the caller is busy stays pending until its
+    /// next check.
+    pub(super) async fn next_dispatchable(&self, session_id: &str) -> Option<QueuedRun> {
+        let queues = self.queued_runs.lock().await;
+        if queues.get(session_id).is_none_or(VecDeque::is_empty) {
+            return None;
+        }
+        // Fast path under the queue lock: the slot is free, so the head is
+        // dispatchable. Drop the queue guard before the active-run lock to
+        // keep the hub's lock order (queue -> active) deadlock-free.
+        if !self
+            .active_runs
+            .try_lock()
+            .is_ok_and(|active| !active.contains_key(session_id))
+        {
+            return None;
+        }
+        drop(queues);
+        self.pop_queued(session_id).await
     }
 
     pub(super) async fn cancel_run(&self, session_id: &str, reason: &str) -> CancelRunResult {
@@ -325,6 +462,7 @@ impl SessionHub {
     ) {
         let next_session_id = handle.session.id();
         let mut entries = self.entries.lock().await;
+        let mut abandoned = None;
         if let Some(previous) = previous_session_id.filter(|id| *id != next_session_id) {
             let remove = if let Some(entry) = entries.get_mut(previous) {
                 entry.peers.retain(|peer| !Arc::ptr_eq(peer, tx));
@@ -334,6 +472,9 @@ impl SessionHub {
             };
             if remove {
                 entries.remove(previous);
+                // No peer is left viewing this session, so nothing will ever
+                // drain its queued runs; drop them instead of leaking slots.
+                abandoned = Some(previous.to_string());
             }
         }
         if let Some(entry) = entries.get_mut(next_session_id) {
@@ -348,6 +489,10 @@ impl SessionHub {
                     peers: vec![tx.clone()],
                 },
             );
+        }
+        drop(entries);
+        if let Some(previous) = abandoned {
+            self.clear_queue(&previous).await;
         }
     }
 
@@ -548,6 +693,160 @@ mod tests {
         assert!(valid_session_id("abc-123"));
         assert!(!valid_session_id("../abc"));
         assert!(!valid_session_id(""));
+    }
+
+    fn queued(id: &str) -> QueuedRun {
+        QueuedRun {
+            prompt: format!("prompt-{id}"),
+            model: None,
+            reasoning_effort: None,
+            max_turns: None,
+            append_system_prompt: None,
+            arguments: None,
+            attachments: None,
+            project_generation: 7,
+        }
+    }
+
+    /// Await the per-session drain notification the way `connection.rs` does.
+    async fn drain_waiter(hub: &SessionHub, session_id: &str) {
+        hub.drain_notify_for(session_id).await.notified().await;
+    }
+
+    /// Bounded FIFO: enqueue reports 1-based positions, pops preserve order
+    /// and consume exactly once, and the cap rejects the 17th entry.
+    #[tokio::test]
+    async fn queued_runs_fifo_order_cap_and_single_consumption() {
+        let hub = SessionHub::new();
+        assert_eq!(hub.queue_run("s1", queued("a")).await, Ok(1));
+        assert_eq!(hub.queue_run("s1", queued("b")).await, Ok(2));
+        for i in 3..=MAX_QUEUED_RUNS {
+            let id = format!("q{i}");
+            assert_eq!(hub.queue_run("s1", queued(&id)).await, Ok(i));
+        }
+        assert_eq!(
+            hub.queue_run("s1", queued("overflow")).await,
+            Err(QueueError::Full),
+            "the 17th run must be rejected"
+        );
+        let popped = hub.pop_queued("s1").await.expect("non-empty queue");
+        assert_eq!(popped.prompt, "prompt-a", "FIFO order");
+        let popped = hub.pop_queued("s1").await.expect("non-empty queue");
+        assert_eq!(popped.prompt, "prompt-b", "FIFO order");
+        assert!(hub.pop_queued("missing").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn clear_queue_drops_every_pending_run() {
+        let hub = SessionHub::new();
+        hub.queue_run("s1", queued("a")).await.unwrap();
+        hub.queue_run("s1", queued("b")).await.unwrap();
+        assert_eq!(hub.clear_queue("s1").await, 2);
+        assert!(hub.pop_queued("s1").await.is_none());
+        assert_eq!(hub.clear_queue("s1").await, 0, "clearing twice is a no-op");
+    }
+
+    /// A finished run must wake the drain path exactly once per completion.
+    #[tokio::test]
+    async fn finish_notifies_the_drain_path() {
+        let hub = SessionHub::new();
+        let lease = hub.try_acquire_run("s1", None).await.unwrap();
+        let waiter = drain_waiter(&hub, "s1");
+        tokio::spawn(async move {
+            lease.finish().await;
+        });
+        tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("finish must trigger the drain notification");
+    }
+
+    /// The wakeup is scoped to the finished run's session: a connection
+    /// waiting on another session's queue must not be woken (and must not be
+    /// able to consume the wakeup meant for the finished session).
+    #[tokio::test]
+    async fn finish_wakes_only_the_finished_session() {
+        let hub = std::sync::Arc::new(SessionHub::new());
+        let lease = hub.try_acquire_run("s1", None).await.unwrap();
+
+        let other = {
+            let hub = std::sync::Arc::clone(&hub);
+            tokio::spawn(async move {
+                tokio::time::timeout(Duration::from_millis(200), drain_waiter(&hub, "s2"))
+                    .await
+                    .is_err()
+            })
+        };
+
+        let own = {
+            let hub = std::sync::Arc::clone(&hub);
+            tokio::spawn(async move {
+                tokio::time::timeout(Duration::from_secs(2), drain_waiter(&hub, "s1"))
+                    .await
+                    .is_ok()
+            })
+        };
+
+        tokio::task::yield_now().await;
+        lease.finish().await;
+        assert!(own.await.unwrap(), "s1 waiter must be woken");
+        assert!(other.await.unwrap(), "s2 waiter must stay asleep");
+    }
+
+    /// An aborted run releases its slot through Drop's supervisor; the queued
+    /// successor must still be woken or the queue stalls forever.
+    #[tokio::test]
+    async fn dropped_lease_still_notifies_the_drain_path() {
+        let hub = SessionHub::new();
+        let waiter = drain_waiter(&hub, "s1");
+        {
+            let lease = hub.try_acquire_run("s1", None).await.unwrap();
+            drop(lease);
+        }
+        tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("a dropped lease must trigger the drain notification");
+    }
+
+    /// `next_dispatchable` keeps FIFO order by popping only when the session
+    /// slot is free: while the predecessor run is still active the queue is
+    /// untouched, and once it finishes the head comes out exactly once.
+    #[tokio::test]
+    async fn next_dispatchable_waits_for_an_idle_slot() {
+        let hub = SessionHub::new();
+        let lease = hub.try_acquire_run("s1", None).await.unwrap();
+        hub.queue_run("s1", queued("a")).await.unwrap();
+        hub.queue_run("s1", queued("b")).await.unwrap();
+
+        assert!(
+            hub.next_dispatchable("s1").await.is_none(),
+            "must not pop while the session is busy"
+        );
+        assert_eq!(
+            hub.queue_len("s1").await,
+            Some(2),
+            "the busy check must leave the queue intact"
+        );
+
+        lease.finish().await;
+        let first = hub.next_dispatchable("s1").await.unwrap();
+        assert_eq!(first.prompt, "prompt-a", "FIFO head must dispatch first");
+
+        // The dispatching path acquires the slot before draining again; with
+        // the successor run active the remaining entry must stay parked.
+        let successor = hub.try_acquire_run("s1", None).await.unwrap();
+        assert!(
+            hub.next_dispatchable("s1").await.is_none(),
+            "must not pop while the dispatched successor holds the slot"
+        );
+        assert_eq!(hub.queue_len("s1").await, Some(1));
+        successor.finish().await;
+        let second = hub.next_dispatchable("s1").await.unwrap();
+        assert_eq!(second.prompt, "prompt-b", "remaining entry dispatches next");
+        assert_eq!(
+            hub.queue_len("s1").await,
+            None,
+            "queue is cleaned when empty"
+        );
     }
 
     #[test]

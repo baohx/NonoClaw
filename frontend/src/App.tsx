@@ -463,6 +463,7 @@ export default function App() {
               onSubmit={handleSubmit}
               onCancel={handleCancel}
               disabled={compacting || agentRunning}
+              acceptsQueued={agentRunning && !compacting}
               cancelling={cancelling}
               onSetPermissionMode={(mode) => {
                 useStore.getState().setPermissionMode(mode);

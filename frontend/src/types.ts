@@ -241,6 +241,15 @@ export interface InfoMsg {
   redact_history?: boolean;
 }
 
+/** The server parked this run because its session was busy; it dispatches
+ * automatically once the active run finishes. `position` is 1-based and a
+ * snapshot — later entries may dispatch before this frame is even drawn. */
+export interface RunQueuedMsg {
+  type: "run_queued";
+  session_id: string;
+  position: number;
+}
+
 export interface EventMsg extends RunWireMeta {
   type: "event";
   event: EngineEvent;
@@ -630,6 +639,7 @@ export type ServerMsg =
   | DoneResult
   | ErrorMsg
   | InfoMsg
+  | RunQueuedMsg
   | SessionListMsg
   | MessagesLoadedMsg
   | HistoryPageMsg

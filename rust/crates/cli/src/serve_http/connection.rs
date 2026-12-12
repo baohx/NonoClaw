@@ -61,7 +61,8 @@ use super::run_handler::{
     build_options, enrich_prompt_with_attachments, PermissionMap, QuestionMap, WsQuestionResolver,
 };
 use super::session_hub::{
-    create_new_session, resume_session, CancelRunResult, SessionHub, SharedHandle,
+    create_new_session, resume_session, CancelRunResult, QueueError, QueuedRun, SessionHub,
+    SharedHandle,
 };
 
 fn safe_provider_failure_message(reason: &str, status: Option<u16>) -> String {
@@ -1379,6 +1380,56 @@ async fn handle_ws(
                 .await;
                 break;
             }
+            // Dispatch the session's next queued prompt once its run slot is
+            // free. `notify_waiters()` stores nothing, so a finish that lands
+            // while this loop is processing another message would be lost if
+            // the branch only awaited the notify; checking the queue first on
+            // every poll closes that window.
+            Some(queued) = async {
+                let sid = shared_sid.clone()?;
+                let notify = state.session_hub.drain_notify_for(&sid).await;
+                loop {
+                    // Register the waiter before re-checking the queue: a
+                    // finish between the check and `notified()` would
+                    // otherwise leave this branch asleep with work pending.
+                    let notified = notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if let Some(run) = state.session_hub.next_dispatchable(&sid).await {
+                        if run.project_generation == project_generation {
+                            return Some(run);
+                        }
+                        // Queued against a project the sender no longer
+                        // sees; drop instead of executing in the wrong tree,
+                        // then keep draining — a stale head must not park the
+                        // valid entries behind it until a finish that never
+                        // comes.
+                        tracing::info!(
+                            prompt_chars = run.prompt.chars().count(),
+                            "dropped queued run from a stale project generation"
+                        );
+                        continue;
+                    }
+                    notified.await;
+                }
+            }, if shared_sid.is_some() => {
+                // Single consumption is guaranteed by pop_queued. ClientMsg is
+                // not Serialize, so the drain rebuilds the Run wire shape by
+                // hand and re-enters the normal Run path.
+                WsMessage::Text(
+                    serde_json::to_string(&serde_json::json!({
+                        "type": "run",
+                        "prompt": queued.prompt,
+                        "model": queued.model,
+                        "reasoning_effort": queued.reasoning_effort,
+                        "max_turns": queued.max_turns,
+                        "append_system_prompt": queued.append_system_prompt,
+                        "arguments": queued.arguments,
+                        "attachments": queued.attachments,
+                    }))
+                    .unwrap_or_default(),
+                )
+            }
             message = rx.next() => {
                 let Some(Ok(message)) = message else {
                     break;
@@ -2170,41 +2221,6 @@ async fn handle_ws(
                 };
                 let session_id = session_for_run.id().to_string();
 
-                // Preserve the WS supersede contract across every entry point:
-                // cancel the session's globally owned run, not merely a
-                // controller created by this connection.
-                let cancel_result = state
-                    .session_hub
-                    .cancel_run_and_wait(&session_id, "superseded by a new run")
-                    .await;
-                if matches!(
-                    cancel_result,
-                    CancelRunResult::NotCancellable | CancelRunResult::TimedOut
-                ) {
-                    send_msg(
-                        &tx,
-                        safe_error(
-                            ErrorCode::InvalidRequest,
-                            if cancel_result == CancelRunResult::TimedOut {
-                                "the previous run did not stop in time"
-                            } else {
-                                "the session is performing non-cancellable exclusive work"
-                            },
-                            true,
-                            "run_lease",
-                        ),
-                    )
-                    .await;
-                    continue;
-                }
-                if let Some(controller) = active_controller.lock().await.as_ref() {
-                    controller.cancel("superseded by a new run");
-                }
-                if let Some(handle) = run_handle.take() {
-                    let _ = handle.await;
-                }
-                *active_controller.lock().await = None;
-
                 // Serialize run startup with project replacement. The guard is
                 // released only after the controller is visible in SessionHub.
                 let project_transition = state.projects.lock_transition().await;
@@ -2214,6 +2230,9 @@ async fn handle_ws(
                     let _ = ensure_ws_project_generation(&state, &tx, project_generation).await;
                     continue;
                 }
+                // Bounded FIFO replaces the old supersede-cancel contract: a
+                // busy session keeps its active run and parks the new prompt
+                // as the next queued entry instead of cancelling current work.
                 let mut run_lease = match state.session_hub.try_acquire_run(&session_id, None).await
                 {
                     Ok(lease) => lease,
@@ -2222,18 +2241,35 @@ async fn handle_ws(
                         if !ensure_ws_project_generation(&state, &tx, project_generation).await {
                             continue;
                         }
-                        let _ = send_ws_project_msg(
-                            &state,
-                            &tx,
-                            project_generation,
-                            safe_error(
+                        let queued = state
+                            .session_hub
+                            .queue_run(
+                                &session_id,
+                                QueuedRun {
+                                    prompt,
+                                    model,
+                                    reasoning_effort,
+                                    max_turns,
+                                    append_system_prompt,
+                                    arguments,
+                                    attachments,
+                                    project_generation,
+                                },
+                            )
+                            .await;
+                        let msg = match queued {
+                            Ok(position) => ServerMsg::RunQueued {
+                                session_id: session_id.clone(),
+                                position,
+                            },
+                            Err(QueueError::Full) => safe_error(
                                 ErrorCode::InvalidRequest,
-                                "this session already has an active run",
-                                true,
-                                "run_lease",
+                                "the run queue for this session is full",
+                                false,
+                                "queue_full",
                             ),
-                        )
-                        .await;
+                        };
+                        let _ = send_ws_project_msg(&state, &tx, project_generation, msg).await;
                         continue;
                     }
                 };
@@ -3502,6 +3538,13 @@ async fn handle_ws(
                 };
                 drop(project_transition);
 
+                // A cleared conversation must not replay prompts that were
+                // parked while it was busy; drop them with the history.
+                let dropped = state.session_hub.clear_queue(&clear_session_id).await;
+                if dropped > 0 {
+                    tracing::info!(dropped, "cleared queued runs with the session");
+                }
+
                 if canonical.clear().await.is_err() {
                     tracing::warn!("failed to clear session (details redacted)");
                     send_msg(
@@ -4260,6 +4303,10 @@ mod characterization_tests {
                 error: AppError::new(ErrorCode::Internal, "error", false, "fixture")
                     .with_trace_id("trace-fixture"),
             },
+            ServerMsg::RunQueued {
+                session_id: "s".into(),
+                position: 1,
+            },
             ServerMsg::Info {
                 model: "m".into(),
                 session_id: "s".into(),
@@ -4308,6 +4355,7 @@ mod characterization_tests {
                 "question_required",
                 "done",
                 "error",
+                "run_queued",
                 "info",
                 "session_list",
                 "messages_loaded",

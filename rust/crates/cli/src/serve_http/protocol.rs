@@ -207,6 +207,13 @@ pub(super) enum ServerMsg {
         #[serde(flatten)]
         error: AppError,
     },
+    /// A WS `Run` arrived while its session was busy and was parked in the
+    /// bounded FIFO. `position` is the 1-based place at enqueue time; the
+    /// client shows it and keeps the composer enabled.
+    RunQueued {
+        session_id: String,
+        position: usize,
+    },
     #[serde(rename = "error")]
     RunError {
         protocol_version: u16,
