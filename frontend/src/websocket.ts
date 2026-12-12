@@ -542,6 +542,18 @@ export function dispatchServerMessage(message: ServerMsg): void {
       });
       break;
     }
+    case "run_queued": {
+      // Server-side bounded FIFO accepted this run. The position is a
+      // snapshot, so surface it as a one-off note instead of tracking a
+      // counter the client cannot keep truthful (entries ahead may dispatch
+      // before this frame is even rendered).
+      state.addMessage({
+        id: `queued-${Date.now()}`,
+        role: "system",
+        content: `⏳ queued — position ${message.position} (starts automatically when the current run finishes)`,
+      });
+      break;
+    }
     case "error": {
       flushDeltas();
       const safeMessage = sanitizeBrowserText(message.message || "operation failed");

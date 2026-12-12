@@ -128,6 +128,30 @@ function terminalFramesReleaseTheComposer(): void {
 
 terminalFramesReleaseTheComposer();
 
+// PR-B regression: a run_queued frame (server-side bounded FIFO accepted a
+// busy-session submission) must surface as a system note without touching
+// the running/compacting/cancelling flags of the active run.
+function runQueuedSurfacesWithoutDisturbingActiveRun(): void {
+  resetStore();
+  establishSession();
+  beginRun();
+  stuckRunFlags();
+  dispatchServerMessage({ type: "run_queued", session_id: "s", position: 3 });
+  const state = useStore.getState();
+  const note = state.messages[state.messages.length - 1];
+  assert(note?.role === "system", "queued note is a system message");
+  assert((note?.content ?? "").includes("position 3"), "note carries the queue position");
+  assert(state.agentRunning === true, "run_queued must not release the active run");
+  assert(state.compacting === true, "run_queued must not clear compacting");
+  // No terminal frame ends this scenario, so drain the module-level delta
+  // buffer explicitly — beginRun's "hello" would otherwise flush into the
+  // next test's streaming message.
+  discardPendingDeltas();
+  console.log("✓ run_queued surfaces a position note without releasing the active run");
+}
+
+runQueuedSurfacesWithoutDisturbingActiveRun();
+
 /** F2/F4 regression: token_budget_breakdown populates xrayBudget, and
  *  usage_updated overwrites (not accumulates) the four token totals. */
 function xrayAndUsageRealTime(): void {
