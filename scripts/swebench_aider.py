@@ -13,6 +13,8 @@ Usage: python3 swebench_aider.py <task_id>... [--timeout SECS]
 """
 import json, subprocess, sys, os, time, glob, shutil, re, shlex
 
+from swebench_patch import collect_patch
+
 CYAN='\033[0;36m'; GREEN='\033[0;32m'; RED='\033[0;31m'; YELLOW='\033[1;33m'; NC='\033[0m'
 def log(m, c=''): print(f"{c}{m}{NC}", flush=True)
 
@@ -125,7 +127,6 @@ for task_id in TASK_IDS:
     r_tp = sh(['git','apply',tp_file], cwd=work_dir)
     if r_tp is None or r_tp.returncode != 0:
         sh(['git','apply','--3way',tp_file], cwd=work_dir)
-    test_paths = re.findall(r'^diff --git a/\S+ b/(\S+)', test_patch, re.M)
     test_cmd = f"{shlex.quote(py)} -m pytest " + ' '.join(shlex.quote(t) for t in ftp) + ' -x --tb=short -q'
 
     prompt = (f"You are working on the {repo} repository (checked out in the current directory).\n\n"
@@ -146,17 +147,12 @@ for task_id in TASK_IDS:
         log(f"  ✗ aider TIMEOUT {at:.0f}s", RED); continue
     log(f"  aider rc={r.returncode}, {at:.0f}s, tokens: {toks}", GREEN if r.returncode==0 else YELLOW)
 
-    # restore test files to base so agent edits to test files are not part of
-    # the evaluated patch (official SWE-bench: modifying tests = failure)
-    for p in test_paths:
-        base_has = sh(['git','cat-file','-e',f'{base_commit}:{p}'], cwd=work_dir)
-        if base_has and base_has.returncode == 0:
-            sh(['git','checkout',base_commit,'--',p], cwd=work_dir)
-        else:
-            try: os.remove(os.path.join(work_dir,p))
-            except OSError: pass
-    diff = sh(['git','diff',base_commit], cwd=work_dir)
-    agent_patch = diff.stdout if diff else ''
+    try:
+        agent_patch = collect_patch(work_dir, base_commit, test_patch)
+    except (subprocess.SubprocessError, UnicodeError) as exc:
+        save_result({'task': task_id, 'resolved': False, 'error': 'patch_collection',
+                     'detail': str(exc)[-500:]})
+        continue
     agent_patch_file = f"{RES_ROOT}/{task_id}.agent.patch"
     open(agent_patch_file,'w').write(agent_patch)
 

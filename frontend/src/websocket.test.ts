@@ -40,7 +40,7 @@ function beginRun(): void {
   } satisfies ServerMsg);
 }
 
-function doneFrame(runId: string, sequence: number): ServerMsg {
+function doneFrame(runId: string, sequence: number): Extract<ServerMsg, { type: "done" }> {
   return {
     type: "done",
     protocol_version: 1,
@@ -83,22 +83,33 @@ function acceptedDoneClearsStuckFlags(): void {
   assertRunCleared("accepted done");
 }
 
-// Even a terminal frame the ordering guard rejects (duplicate/late done) must
-// release the composer. This mirrors the run-scoped error path: the guard
-// exists to deduplicate ordering bookkeeping, not to keep the UI on "stop".
-function rejectedDoneStillClearsStuckFlags(): void {
+function staleTerminalsLeaveTheComposerAlone(): void {
   resetStore();
   establishSession();
+  dispatchServerMessage(doneFrame("finished", 1));
+  stuckRunFlags();
+  dispatchServerMessage(doneFrame("finished", 1));
+  assert(useStore.getState().agentRunning, "duplicate done must not cancel an optimistic run");
+  useStore.getState().setCancelling(false);
   beginRun();
   stuckRunFlags();
-  dispatchServerMessage(doneFrame("run-1", 2)); // accepted — marks run-1 terminal
-  assertRunCleared("first done");
-  // Re-arm the stuck state (as if a stale terminal arrives while a fresh run
-  // is optimistically marked running) and replay the SAME done — the guard
-  // rejects the replay (`sequence <= runSequences[run-1]` + terminalRuns).
-  stuckRunFlags();
-  dispatchServerMessage(doneFrame("run-1", 2)); // rejected replay
-  assertRunCleared("rejected duplicate done");
+  const foreign = { ...doneFrame("run-1", 2), session_id: "other" };
+  const stale = [foreign, doneFrame("other-run", 2), doneFrame("run-1", 1)];
+  for (const frame of stale) {
+    dispatchServerMessage(frame);
+    dispatchServerMessage({ ...frame, type: "error", message: "old error" });
+  }
+  const current = useStore.getState();
+  assert(current.agentRunning && current.cancelling && current.compacting, "stale terminals must preserve flags");
+  assert(current.streamingIdx !== null, "stale terminals must not close the stream");
+  assert(current.messages.length === 2, "stale terminals must not add messages");
+  for (const operation of ["resume_session", "session_snapshot", "open_file"]) {
+    dispatchServerMessage({ type: "error", operation, message: "request failed" });
+    assert(useStore.getState().agentRunning, operation + " must not stop a run");
+  }
+  dispatchServerMessage(doneFrame("run-1", 2));
+  assertRunCleared("current run");
+  assert(useStore.getState().messages.some(m => m.content === "hello"), "current stream flushed");
 }
 
 // A run-scoped error frame must also clear the compacting indicator so the
@@ -119,13 +130,70 @@ function runErrorClearsCompacting(): void {
   assertRunCleared("run-scoped error");
 }
 
-function terminalFramesReleaseTheComposer(): void {
-  acceptedDoneClearsStuckFlags();
-  rejectedDoneStillClearsStuckFlags();
-  runErrorClearsCompacting();
-  console.log("✓ terminal frames always release the composer (agentRunning / compacting / cancelling)");
+function runSetupAfterManualCompaction(): void {
+  resetStore();
+  establishSession();
+  useStore.getState().setCompacting(true);
+  const meta = { protocol_version: 1, session_id: "session-1", run_id: "compact", session_revision: 1 };
+  dispatchServerMessage({ type: "event", ...meta, sequence: 1, event: { kind: "compacting" } });
+  dispatchServerMessage({ type: "event", ...meta, sequence: 2, event: { kind: "compacted" } });
+  assertRunCleared("manual compaction");
+  for (const operation of ["run", "run_lease", "queue_full", "build_model_client", "build_subagent_client"]) {
+    useStore.getState().setAgentRunning(true);
+    dispatchServerMessage({ type: "error", operation: "session_snapshot", message: "resume failed" });
+    assert(useStore.getState().agentRunning, "resume failure must preserve optimistic runs");
+    dispatchServerMessage({ type: "error", operation, message: "setup failed" });
+    assertRunCleared(operation);
+  }
 }
 
+function terminalFramesReleaseTheComposer(): void {
+  runSetupAfterManualCompaction();
+  acceptedDoneClearsStuckFlags();
+  staleTerminalsLeaveTheComposerAlone();
+  runErrorClearsCompacting();
+  console.log("✓ only matching terminal frames release the composer (agentRunning / compacting / cancelling)");
+}
+
+function usageCountsEachRunOnce(): void {
+  resetStore();
+  establishSession();
+  const usage = (n: number) => ({
+    input_tokens: n, output_tokens: n, cache_read_input_tokens: n, cache_creation_input_tokens: n,
+  });
+  for (const revision of [2, 3]) {
+    dispatchServerMessage({
+      type: "messages_loaded", protocol_version: 1, session_id: "session-1",
+      revision, messages: [], cumulative_usage: usage(revision * 50),
+    });
+  }
+  const check = (expected: number) => {
+    const s = useStore.getState();
+    assert([s.inputTokens, s.outputTokens, s.cacheReadTokens, s.cacheWriteTokens].every(n => n === expected),
+      `expected totals ${expected}, got input ${s.inputTokens}`);
+  };
+  check(150);
+  for (const sequence of [1, 2]) {
+    dispatchServerMessage({
+      type: "event", protocol_version: 1, run_id: "run-1", session_id: "session-1",
+      session_revision: 3, sequence,
+      event: { kind: "usage_updated", total: usage(sequence) },
+    });
+    check(150 + sequence);
+  }
+  dispatchServerMessage({ ...doneFrame("run-1", 3), session_revision: 3, usage: usage(2) });
+  check(152);
+  dispatchServerMessage({ ...doneFrame("run-2", 1), session_revision: 3, usage: usage(3) });
+  check(155);
+  const meta = { protocol_version: 1, session_id: "session-1", run_id: "run-3", session_revision: 3 };
+  dispatchServerMessage({ type: "event", ...meta, sequence: 1, event: { kind: "usage_updated", total: usage(9) } });
+  check(164);
+  dispatchServerMessage({ type: "error", ...meta, sequence: 2, message: "failed" });
+  check(155);
+  console.log("✓ snapshots, live updates and final usage count each completed run once");
+}
+
+usageCountsEachRunOnce();
 terminalFramesReleaseTheComposer();
 
 // PR-B regression: a run_queued frame (server-side bounded FIFO accepted a

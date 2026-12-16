@@ -11,6 +11,8 @@ Usage:
 """
 import json, os, re, shutil, subprocess, sys, time
 
+from swebench_patch import collect_patch
+
 CYAN='\033[0;36m'; GREEN='\033[0;32m'; RED='\033[0;31m'; YELLOW='\033[1;33m'; NC='\033[0m'
 def log(m, c=''): print(f"{c}{m}{NC}", flush=True)
 
@@ -70,7 +72,6 @@ def run_task(row):
     image = row['image']
     test_patch = row['test_patch']
     test_cmd = extract_test_cmd(row['eval_script'])
-    test_paths = re.findall(r'^diff --git a/\S+ b/(\S+)', test_patch, re.M)
     container = f"sbd-{task_id.lower().replace('_','-').replace('__','-')}"
 
     log(f"\n{'═'*72}", CYAN)
@@ -169,21 +170,12 @@ def run_task(row):
                 res['agent_turns'] = fin.get('turns')
         log(f"  agent done {res['agent_time_s']}s status={res.get('agent_status','?')}", GREEN)
 
-        # restore test files so test edits aren't part of evaluated patch
-        # (checkout from HEAD, not base_commit: HEAD == base content, but keeps
-        # wrapper-commit file modes so the diff stays clean)
-        for tp in test_paths:
-            base_has = docker_exec(container, f'git -C /testbed cat-file -e HEAD:{tp}')
-            if base_has and base_has.returncode == 0:
-                docker_exec(container, f'git -C /testbed checkout HEAD -- {tp}')
-            else:
-                docker_exec(container, f'rm -f /testbed/{tp}')
-
-        # Diff against HEAD (the wrapper commit), not base_commit: some official
-        # images have mode-only changes (100644->100755) between base_commit and
-        # the SWE-bench wrapper commit, which `core.fileMode=false` does not hide.
-        diff = docker_exec(container, 'git -C /testbed -c core.fileMode=false diff HEAD')
-        agent_patch = diff.stdout if diff and diff.stdout else ''
+        # HEAD is the image wrapper commit and preserves its file modes.
+        try:
+            agent_patch = collect_patch(None, "HEAD", test_patch, container=container)
+        except (subprocess.SubprocessError, UnicodeError) as exc:
+            res.update(error='patch_collection', detail=str(exc)[-500:])
+            return res
         res['patch_lines'] = len(agent_patch.splitlines())
         log(f"  patch: {res['patch_lines']} lines", GREEN if agent_patch else RED)
         patch_file = os.path.join(PATCH_ROOT, f'{task_id}.agent.patch')

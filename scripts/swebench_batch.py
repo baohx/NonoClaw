@@ -8,7 +8,9 @@ then each task runs: agent → patch → evaluate tests in the venv.
 Usage:
   python3 swebench_batch.py <task_id> [task_id2 ...] [--model MODEL] [--timeout SECS]
 """
-import json, subprocess, sys, os, time, shutil, shlex, re
+import json, subprocess, sys, os, time, shutil, shlex
+
+from swebench_patch import collect_patch
 
 CYAN='\033[0;36m'; GREEN='\033[0;32m'; RED='\033[0;31m'; YELLOW='\033[1;33m'; NC='\033[0m'
 def log(m, c=''): print(f"{c}{m}{NC}", flush=True)
@@ -182,7 +184,6 @@ for task_id in TASK_IDS:
     r = sh(['git','apply',tp_file], cwd=work_dir)
     if r is None or r.returncode != 0:
         sh(['git','apply','--3way',tp_file], cwd=work_dir)
-    test_paths = re.findall(r'^diff --git a/\S+ b/(\S+)', test_patch, re.M)
     test_cmd = f"{shlex.quote(py)} -m pytest " + ' '.join(shlex.quote(t) for t in ftp) + ' -x --tb=short -q'
 
     # ── Run agent ──
@@ -225,19 +226,12 @@ for task_id in TASK_IDS:
             agent_reason = fin.get('reason')
             agent_turns = fin.get('turns')
 
-    # restore test files to base so agent edits to test files are not part of
-    # the evaluated patch (official SWE-bench: modifying tests = failure)
-    for p in test_paths:
-        base_has = sh(['git','cat-file','-e',f'{base_commit}:{p}'], cwd=work_dir)
-        if base_has and base_has.returncode == 0:
-            sh(['git','checkout',base_commit,'--',p], cwd=work_dir)
-        else:
-            try: os.remove(os.path.join(work_dir,p))
-            except OSError: pass
-    diff = sh(['git','diff',base_commit], cwd=work_dir)
-    # Keep diff verbatim: stripping eats the trailing context blank line (' \n')
-    # and corrupts the hunk for git apply
-    agent_patch = diff.stdout if diff else ''
+    try:
+        agent_patch = collect_patch(work_dir, base_commit, test_patch)
+    except (subprocess.SubprocessError, UnicodeError) as exc:
+        save_result({'task': task_id, 'resolved': False, 'error': 'patch_collection',
+                     'detail': str(exc)[-500:]})
+        continue
     log(f"  agent {at:.0f}s, patch {len(agent_patch.splitlines())} lines", GREEN if agent_patch else RED)
 
     # ── Evaluate ──
@@ -246,7 +240,7 @@ for task_id in TASK_IDS:
     # then re-apply agent patch. Conflict with test patch => unresolved.
     agent_patch_file = f"{WORK_ROOT}/_patches/{task_id}.agent.patch"
     open(agent_patch_file,'w').write(agent_patch)
-    sh(['git','checkout','-f','--','.'], cwd=work_dir)
+    sh(['git','reset','--hard',base_commit], cwd=work_dir)
     sh(['git','clean','-fd'], cwd=work_dir)
     r = sh(['git','apply',tp_file], cwd=work_dir)
     if r is None or r.returncode != 0:

@@ -2289,7 +2289,7 @@ async fn handle_ws(
                                 ErrorCode::Storage,
                                 "session snapshot is unavailable",
                                 true,
-                                "session_snapshot",
+                                "run",
                             ),
                         )
                         .await;
@@ -3713,7 +3713,7 @@ async fn handle_ws(
                                 ErrorCode::Storage,
                                 "session snapshot is unavailable",
                                 true,
-                                "session_snapshot",
+                                "compact_session",
                             ),
                         )
                         .await;

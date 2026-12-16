@@ -48,6 +48,7 @@ import {
   type ConnectionState,
   type QueuedClientMessage,
   type SessionOrderingState,
+  type UsageState,
 } from "./transitions";
 
 export type ConnectionStatus = "connecting" | "connected" | "disconnected";
@@ -92,7 +93,8 @@ export interface SessionSlice {
   setSessions: (sessions: SessionInfoWire[]) => void;
   acceptSnapshot: (sessionId: string, revision: number) => boolean;
   acceptLegacySnapshot: () => boolean;
-  prepareSessionSwitch: (sessionId?: string) => void;
+  requestResume: (id: string, send: (message: ClientMsg) => void) => void;
+  prepareNewSession: () => void;
   loadMessages: (messages: unknown[], total?: number) => void;
   /** Replace traceEntries from persisted per-run batches (session replay). */
   loadPersistedTraces: (batches: TraceBatchWire[] | undefined) => void;
@@ -146,9 +148,8 @@ export interface RunSlice {
   addTaskChange: (change: TaskChange) => void;
   addTraceEntry: (entry: TraceEntry) => void;
   clearTrace: () => void;
-  addUsage: (run: { input: number; output: number; cacheRead: number; cacheWrite: number }) => void;
-  /** Overwrite all four token totals (engine sends cumulative `total` in
-   * UsageUpdated every turn — additive would double-count). */
+  runUsageBase: UsageState | null;
+  setRunUsage: (run: { input: number; output: number; cacheRead: number; cacheWrite: number }, phase: "live" | "final") => void;
   setUsageTotal: (t: { input: number; output: number; cacheRead: number; cacheWrite: number }) => void;
 }
 
@@ -294,6 +295,7 @@ function orderingState(state: AppState): SessionOrderingState {
 function boundaryCleanup(state: AppState, sessionId: string): Partial<AppState> {
   return {
     ...prepareSessionBoundary(orderingState(state), sessionId),
+    locatedMessageId: null,
     messages: [],
     historyRawMessages: [],
     streamingIdx: null,
@@ -309,6 +311,7 @@ function boundaryCleanup(state: AppState, sessionId: string): Partial<AppState> 
     taskChanges: [],
     traceEntries: [],
     trajectoryTraceEntries: [],
+    runUsageBase: null,
     inputTokens: 0,
     outputTokens: 0,
     cacheReadTokens: 0,
@@ -438,7 +441,12 @@ export const createSessionSlice: Slice<SessionSlice> = (set, get) => ({
     });
     return accepted;
   },
-  prepareSessionSwitch: (sessionId) => set((state) => boundaryCleanup(state, sessionId ?? state.sessionId)),
+  requestResume: (id, send) => {
+    // Only the server's successful snapshot commits a resume. On failure the
+    // existing transcript and its event ordering remain valid.
+    if (id !== get().sessionId) send({ type: "resume_session", id });
+  },
+  prepareNewSession: () => set((state) => boundaryCleanup(state, "")),
   loadPersistedTraces: (batches) => {
     const entries: TraceEntry[] = [];
     const rootEntries: TraceEntry[] = [];
@@ -639,8 +647,15 @@ export const createRunSlice: Slice<RunSlice> = (set, get) => ({
     trajectoryTraceEntries: appendTrajectoryTraceEntry(state.trajectoryTraceEntries, entry),
   })),
   clearTrace: () => set({ traceEntries: [], trajectoryTraceEntries: [] }),
-  addUsage: (run) => set((state) => accumulateUsage(state, run)),
+  runUsageBase: null,
+  setRunUsage: (run, phase) => set((state) => {
+    // Live updates and done both report the whole run, including earlier turns.
+    const { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens } = state;
+    const base = state.runUsageBase ?? { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens };
+    return { ...accumulateUsage(base, run), runUsageBase: phase === "live" ? base : null };
+  }),
   setUsageTotal: (t) => set({
+    runUsageBase: null,
     inputTokens: t.input,
     outputTokens: t.output,
     cacheReadTokens: t.cacheRead,

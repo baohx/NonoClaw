@@ -5,6 +5,7 @@ import type { ClientMsg, SessionInfoWire } from "../types";
 interface Props {
   sessions: SessionInfoWire[];
   currentId: string;
+  onResume: (id: string) => void;
   send: (msg: ClientMsg) => void;
   collapsed?: boolean;
   onToggleCollapsed?: () => void;
@@ -39,7 +40,7 @@ function sessionLabel(session: SessionInfoWire): string {
  * expanding one lazily fetches the first user prompt of each run. Clicking a
  * prompt resumes that session and locates the matching message in ChatView.
  */
-export default function SessionRail({ sessions, currentId, send, collapsed, onToggleCollapsed }: Props) {
+export default function SessionRail({ sessions, currentId, onResume, send, collapsed, onToggleCollapsed }: Props) {
   const sessionPrompts = useStore((s) => s.sessionPrompts);
   const [expandedId, setExpandedId] = useState<string | null>(null);
 
@@ -86,10 +87,8 @@ export default function SessionRail({ sessions, currentId, send, collapsed, onTo
     if (sessionId === currentId) {
       locate();
     } else {
-      state.prepareSessionSwitch(sessionId);
-      send({ type: "resume_session", id: sessionId });
-      // Wait until the resumed snapshot has loaded (sessionId flips on Info,
-      // messages land via MessagesLoaded) before locating.
+      state.requestResume(sessionId, send);
+      // Locate only after the resumed snapshot has loaded.
       let attempts = 0;
       const timer = window.setInterval(() => {
         attempts += 1;
@@ -133,7 +132,10 @@ export default function SessionRail({ sessions, currentId, send, collapsed, onTo
             <div key={s.id} className={`sessionrail__item${s.id === currentId ? " sessionrail__item--current" : ""}`}>
               <button
                 className="sessionrail__row"
-                onClick={() => setExpandedId(expanded ? null : s.id)}
+                onClick={() => {
+                  onResume(s.id);
+                  setExpandedId(expanded ? null : s.id);
+                }}
                 title={s.id}
               >
                 <span className="sessionrail__caret">{expanded ? "▾" : "▸"}</span>
@@ -183,13 +185,7 @@ export default function SessionRail({ sessions, currentId, send, collapsed, onTo
                     key={s.id}
                     className="sessionrail__prompt"
                     title={s.id}
-                    onClick={() => {
-                      // Machine sessions resume from the top (message index 0
-                      // of their ledger); no prompt preview is fetched.
-                      if (s.id === currentId) return;
-                      useStore.getState().prepareSessionSwitch(s.id);
-                      send({ type: "resume_session", id: s.id });
-                    }}
+                    onClick={() => onResume(s.id)}
                   >
                     <span className="sessionrail__prompt-num">{s.tag === "dream" ? "✿" : "◇"}</span>
                     <span className="sessionrail__prompt-text">

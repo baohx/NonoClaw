@@ -26,9 +26,7 @@ async function forkAtMessage(msg: ChatMessage, send: (m: ClientMsg) => void) {
       throw new Error(body.error || `fork failed (${res.status})`);
     }
     const body = await res.json() as { session_id: string };
-    state.prepareSessionSwitch(body.session_id);
-    // Same resume path as the session rail; messages arrive via MessagesLoaded.
-    send({ type: "resume_session", id: body.session_id });
+    state.requestResume(body.session_id, send);
   } catch (reason) {
     window.alert(reason instanceof Error ? reason.message : "fork failed");
   }
