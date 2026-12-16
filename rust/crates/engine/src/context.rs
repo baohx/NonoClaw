@@ -716,7 +716,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("nc_test_empty_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
-        let uc = get_user_context(&tmp, &[]);
+        let uc = user_context_with_home(&tmp, &[], usize::MAX, None);
         assert!(
             uc.nonoclaw_md.is_empty(),
             "no NONOCLAW.md → empty string, got\n{}",
@@ -774,7 +774,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("nc_test_nofiles_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
-        let uc = get_user_context(&tmp, &[]);
+        let uc = user_context_with_home(&tmp, &[], usize::MAX, None);
         assert!(uc.system_md_override.is_none());
         assert!(uc.append_system_md.is_none());
         let _ = std::fs::remove_dir_all(&tmp);
