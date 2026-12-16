@@ -805,12 +805,12 @@ export const createBreathSlice: Slice<BreathSlice> = (set) => ({
 });
 
 export const createUiSlice: Slice<UiSlice> = (set) => ({
-  leftRailCollapsed: false,
-  insightCollapsed: false,
+  leftRailCollapsed: typeof window !== "undefined" && window.innerWidth <= 760,
+  insightCollapsed: true,
   permissionMode: "auto",
   locatedMessageId: null,
   xrayBudget: null,
-  toolsHidden: false,
+  toolsHidden: true,
   showApiLog: false,
   showVmScreen: false,
   showGovernance: false,

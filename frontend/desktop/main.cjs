@@ -462,7 +462,11 @@ function createWindow(url) {
     height: 900,
     minWidth: 960,
     minHeight: 600,
-    backgroundColor: "#f5f5f7",
+    backgroundColor: "#212121",
+    ...(process.platform === "darwin" ? {} : {
+      titleBarStyle: "hidden",
+      titleBarOverlay: { color: "#212121", symbolColor: "#dddddd", height: 44 },
+    }),
     autoHideMenuBar: true,
     show: false,
     webPreferences: {

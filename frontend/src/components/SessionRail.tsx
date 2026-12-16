@@ -1,3 +1,5 @@
+import { sessionLabel } from "../sessionLabel";
+import { Icon } from "./Icon";
 import { useEffect, useMemo, useState } from "react";
 import { useStore } from "../store";
 import type { ClientMsg, SessionInfoWire } from "../types";
@@ -27,12 +29,12 @@ function formatSessionDate(started: string | null): string {
   if (!started) return "Undated";
   const date = new Date(started);
   if (isNaN(date.getTime())) return "Undated";
-  const sameYear = date.getFullYear() === new Date().getFullYear();
-  return date.toLocaleDateString("en-US", { month: "short", day: "numeric", ...(sameYear ? {} : { year: "numeric" }) });
-}
-
-function sessionLabel(session: SessionInfoWire): string {
-  return session.title?.trim() || session.summary.trim() || formatSessionDate(session.started);
+  const now = new Date();
+  if (date.toDateString() === now.toDateString()) {
+    return date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
+  }
+  return date.toLocaleDateString("zh-CN", { month: "numeric", day: "numeric",
+    ...(date.getFullYear() === now.getFullYear() ? {} : { year: "2-digit" }) });
 }
 
 /**
@@ -112,17 +114,14 @@ export default function SessionRail({ sessions, currentId, onResume, send, colla
         title={collapsed ? "Expand sessions" : "Collapse sessions"}
       >
         <span className="sessionrail__head-caret">{collapsed ? "▸" : "▾"}</span>
-        <span className="sessionrail__title">Conversations</span>
+        <span className="sessionrail__title">最近对话</span>
         <span className="sessionrail__head-count">{conversations.length}</span>
       </button>
       {!collapsed && (
       <div className="sessionrail__list">
         {conversations.length === 0 && machine.length === 0 && (
           <div className="sessionrail__empty sessionrail__empty--guide">
-            <span className="sessionrail__empty-icon">◌</span>
-            你的对话会按创建时间列在这里
-            <br />
-            展开一个 session 可以看到每轮的第一个问题
+            还没有对话
           </div>
         )}
         {conversations.map((s) => {
@@ -130,26 +129,21 @@ export default function SessionRail({ sessions, currentId, onResume, send, colla
           const prompts = sessionPrompts[s.id];
           return (
             <div key={s.id} className={`sessionrail__item${s.id === currentId ? " sessionrail__item--current" : ""}`}>
-              <button
-                className="sessionrail__row"
-                onClick={() => {
-                  onResume(s.id);
-                  setExpandedId(expanded ? null : s.id);
-                }}
-                title={s.id}
-              >
-                <span className="sessionrail__caret">{expanded ? "▾" : "▸"}</span>
-                <span className="sessionrail__session-title">{sessionLabel(s)}</span>
-                <span className="sessionrail__session-meta">
+              <div className="session-line">
+                <button className="sessionrail__row" onClick={() => onResume(s.id)} title={sessionLabel(s)}>
+                  <span className="sessionrail__session-title">{sessionLabel(s)}</span>
                   <span className="sessionrail__session-date">{formatSessionDate(s.started)}</span>
-                  <span className="sessionrail__session-count">{s.message_count} messages</span>
-                </span>
-              </button>
+                </button>
+                <button className="session-expand" title="查看各轮问题" aria-expanded={expanded}
+                  onClick={() => setExpandedId(expanded ? null : s.id)}>
+                  <Icon name="down" size={15}/>
+                </button>
+              </div>
               {expanded && (
                 <div className="sessionrail__prompts">
-                  {prompts === undefined && <div className="sessionrail__empty">loading…</div>}
+                  {prompts === undefined && <div className="sessionrail__empty">加载中…</div>}
                   {prompts !== undefined && prompts.length === 0 && (
-                    <div className="sessionrail__empty">no prompts</div>
+                    <div className="sessionrail__empty">暂无问题</div>
                   )}
                   {prompts?.map((p, i) => (
                     <button

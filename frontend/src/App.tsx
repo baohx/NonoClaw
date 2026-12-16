@@ -1,3 +1,5 @@
+import "./desktop.css";
+import { Icon } from "./components/Icon";
 import { useRef, useEffect, useLayoutEffect, useCallback, useState } from "react";
 import { breathController } from "./breath";
 import { useStore } from "./store";
@@ -28,7 +30,6 @@ import type { AttachmentRef } from "./types";
 export default function App() {
   const { send } = useWebSocket(WS_URL);
   const connectionStatus = useStore((s) => s.connectionStatus);
-  const model = useStore((s) => s.model);
   const sessionId = useStore((s) => s.sessionId);
   const sessions = useStore((s) => s.sessions);
   const showSessionPicker = useStore((s) => s.showSessionPicker);
@@ -55,8 +56,6 @@ export default function App() {
   const projectInfo = useStore((s) => s.projectInfo);
   const leftRailCollapsed = useStore((s) => s.leftRailCollapsed);
   const insightCollapsed = useStore((s) => s.insightCollapsed);
-  const toggleLeftRail = useStore((s) => s.toggleLeftRail);
-  const toggleInsight = useStore((s) => s.toggleInsight);
   const setBreathState = useStore((s) => s.setBreathState);
   const locatedMessageId = useStore((s) => s.locatedMessageId);
   const setLocatedMessage = useStore((s) => s.setLocatedMessage);
@@ -64,7 +63,11 @@ export default function App() {
   const [everConnected, setEverConnected] = useState(false);
   const [showSurfacing, setShowSurfacing] = useState(false);
   const toolsHidden = useStore((s) => s.toolsHidden);
-  const setToolsHidden = useStore((s) => s.setToolsHidden);
+  const empty = useStore(s => s.messages.length === 0);
+  const [workspace, setWorkspace] = useState(false);
+  const [projectsOpen, setProjectsOpen] = useState(false);
+  const projectPath = fileTreeRoot || projectInfo?.cwd || "";
+  const projectName = projectPath.split(/[\\/]/).filter(Boolean).pop() || "本地项目";
   const [railSections, setRailSections] = useState<{ files: boolean; sessions: boolean; git: boolean }>(() => {
     try {
       const raw = localStorage.getItem("nonoclaw:rail-sections");
@@ -189,14 +192,14 @@ export default function App() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && useStore.getState().agentRunning) {
+      if (e.key === "Escape" && !e.defaultPrevented && !projectsOpen && !showSessionPicker && useStore.getState().agentRunning) {
         e.preventDefault();
         handleCancel();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleCancel]);
+  }, [handleCancel, projectsOpen, showSessionPicker]);
 
   // Multi-model sequencing is owned by the run slice. The timer is scoped to
   // this mounted app and is cancelled on unmount or any session boundary.
@@ -360,6 +363,8 @@ export default function App() {
 
   const handleResume = useCallback(
     (id: string) => {
+      setWorkspace(false);
+      if (window.innerWidth <= 760) useStore.getState().setLeftRailCollapsed(true);
       if (id === sessionId) {
         setLocatedMessage(null);
         userScrolledUp.current = false;
@@ -374,10 +379,29 @@ export default function App() {
   );
 
   const handleNew = useCallback(() => {
+    setWorkspace(false);
+    if (window.innerWidth <= 760) useStore.getState().setLeftRailCollapsed(true);
     useStore.getState().prepareNewSession();
     send({ type: "new_session" });
     setShowSessionPicker(false);
   }, [send, setShowSessionPicker]);
+
+  useEffect(() => {
+    const shortcuts = (e: KeyboardEvent) => {
+      if (e.isComposing || e.repeat) return;
+      if (e.key === "Escape") setProjectsOpen(false);
+      if (projectsOpen || showSessionPicker || pendingPermission || pendingQuestion) return;
+      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;
+      const key = e.key.toLowerCase();
+      if (key === "k" || key === "n") {
+        e.preventDefault();
+        if (key === "k") setShowSessionPicker(true);
+        else handleNew();
+      }
+    };
+    window.addEventListener("keydown", shortcuts);
+    return () => window.removeEventListener("keydown", shortcuts);
+  }, [handleNew, setShowSessionPicker, projectsOpen, showSessionPicker, pendingPermission, pendingQuestion]);
 
   const handleOpenFile = useCallback(
     (path: string, forceCode: boolean) => {
@@ -398,71 +422,60 @@ export default function App() {
     <>
       <div className="app-root">
         <StatusBar
-          model={model}
-          sessionId={sessionId}
-          connectionStatus={connectionStatus}
+          onNew={handleNew}
           onOpenSessions={() => setShowSessionPicker(true)}
-          compacting={compacting}
-          leftRailCollapsed={leftRailCollapsed}
-          insightCollapsed={insightCollapsed}
-          onToggleLeftRail={toggleLeftRail}
-          onToggleInsight={toggleInsight}
-          onToggleApiLog={() => setShowApiLog(true)}
-          onToggleVmScreen={() => setShowVmScreen(true)}
-          onToggleGovernance={() => setShowGovernance(true)}
-          onOpenVideoStudio={() => setShowVideoStudio(true)}
           onShowQr={() => setShowQr(true)}
+          onWorkspace={() => { useStore.getState().setLeftRailCollapsed(false); setWorkspace(true); }}
         />
         <div className={bodyClass}>
+          {!leftRailCollapsed && <button className="rail-shade" aria-label="关闭侧栏" onClick={() => useStore.getState().toggleLeftRail()} />}
           <aside className="rail">
-            <div className="rail__projects">
-              <ProjectTree
-                projects={projects}
-                activePath={fileTreeRoot}
-                send={send}
-                busy={agentRunning || compacting}
-              />
-            </div>
-            <div className={`rail__files${railSections.files ? "" : " rail__files--collapsed"}`}>
-              <FileTree
-                root={fileTreeRoot}
-                entries={fileTree}
-                onOpen={handleOpenFile}
-                onRefresh={() => send({ type: "file_tree" })}
-                onSwitchProject={(path) => send({ type: "switch_project", path })}
-                collapsed={!railSections.files}
-                onToggleCollapsed={() => toggleRailSection("files")}
-              />
-            </div>
-            <div className={`rail__sessions${railSections.sessions ? "" : " rail__section--collapsed"}`}>
-              <SessionRail
-                sessions={sessions}
-                currentId={sessionId}
-                onResume={handleResume}
-                send={send}
-                collapsed={!railSections.sessions}
-                onToggleCollapsed={() => toggleRailSection("sessions")}
-              />
-            </div>
-            <div className={`rail__git${railSections.git ? "" : " rail__section--collapsed"}`}>
-              <GitPane
-                git={projectInfo?.git ?? null}
-                onRefresh={() => { useStore.getState().beginInsightRefresh(); send({ type: "project_info_refresh" }); }}
-                onShow={(sha) => send({ type: "git_show", sha })}
-                collapsed={!railSections.git}
-                onToggleCollapsed={() => toggleRailSection("git")}
-              />
-            </div>
-          </aside>
-          <main className="stage">
-            <button
-              className="chat-refresh"
-              onClick={() => setToolsHidden(!toolsHidden)}
-              title={toolsHidden ? "Show tool boxes" : "Hide tool boxes"}
-              aria-label="Toggle tool boxes"
-            >
-              {toolsHidden ? "◈" : "◇"}
+            <nav className="desk-nav">
+              <button onClick={handleNew}><Icon name="write"/>新对话<kbd>Ctrl N</kbd></button>
+              <button onClick={() => setShowSessionPicker(true)}><Icon name="search"/>搜索对话<kbd>Ctrl K</kbd></button>
+              <button onClick={() => setWorkspace(!workspace)}>
+                <Icon name={workspace ? "back" : "files"}/>{workspace ? "返回对话" : "文件与 Git"}
+              </button>
+            </nav>
+            {workspace && <>
+              <div className={`rail__files${railSections.files ? "" : " rail__files--collapsed"}`}>
+                <FileTree
+                  root={fileTreeRoot}
+                  entries={fileTree}
+                  onOpen={handleOpenFile}
+                  onRefresh={() => send({ type: "file_tree" })}
+                  onSwitchProject={(path) => send({ type: "switch_project", path })}
+                  collapsed={!railSections.files}
+                  onToggleCollapsed={() => toggleRailSection("files")}
+                />
+              </div>
+              <div className={`rail__git${railSections.git ? "" : " rail__section--collapsed"}`}>
+                <GitPane
+                  git={projectInfo?.git ?? null}
+                  onRefresh={() => { useStore.getState().beginInsightRefresh(); send({ type: "project_info_refresh" }); }}
+                  onShow={(sha) => send({ type: "git_show", sha })}
+                  collapsed={!railSections.git}
+                  onToggleCollapsed={() => toggleRailSection("git")}
+                />
+              </div>
+            </>}
+            {!workspace && (
+              <div className={`rail__sessions${railSections.sessions ? "" : " rail__section--collapsed"}`}>
+                <SessionRail
+                  sessions={sessions}
+                  currentId={sessionId}
+                  onResume={handleResume}
+                  send={send}
+                  collapsed={!railSections.sessions}
+                  onToggleCollapsed={() => toggleRailSection("sessions")}
+                />
+              </div>
+            )}
+            <button className="desk-project" title={projectPath} onClick={() => setProjectsOpen(true)}>
+              <Icon name="project"/><span>{projectName}</span><Icon name="down" size={15}/>
             </button>
+          </aside>
+          <main className={empty ? "stage is-empty" : "stage"}>
             <div ref={chatRef} className="chat-scroll" onScroll={handleScroll}>
               <div ref={transcriptRef}>
                 <ChatView toolsHidden={toolsHidden} send={send} />
@@ -485,8 +498,13 @@ export default function App() {
               }}
               onSetReasoningEffort={(effort) => useStore.getState().setReasoningEffort(effort)}
             />
+            <div className="desk-context">
+              {leftRailCollapsed && <button onClick={() => setProjectsOpen(true)} title={projectPath}><Icon name="files" size={15}/>{projectName}<Icon name="down" size={13}/></button>}
+              {projectInfo?.git?.branch && <span><Icon name="branch" size={14}/>{projectInfo.git.branch}</span>}
+              <small>Ctrl / ⌘ + Enter 发送</small>
+            </div>
           </main>
-          <aside className="insight">
+          {!insightCollapsed && <aside className="insight">
             <InsightRail
               info={projectInfo}
               onOpen={handleOpenFile}
@@ -494,10 +512,22 @@ export default function App() {
               onTrajectoryOpen={hydrateTrajectoryHistory}
               send={send}
             />
-          </aside>
+          </aside>}
         </div>
       </div>
 
+      {projectsOpen && (
+        <div className="dialog-overlay top" onClick={() => setProjectsOpen(false)}>
+          <div className="dialog" role="dialog" aria-label="切换项目" onClick={e => e.stopPropagation()}>
+            <ProjectTree projects={projects} activePath={projectPath} busy={agentRunning || compacting}
+              send={message => {
+                send(message);
+                if (message.type === "switch_project") setProjectsOpen(false);
+              }} />
+            <div className="dialog__actions"><button className="btn btn--ghost" onClick={() => setProjectsOpen(false)}>关闭</button></div>
+          </div>
+        </div>
+      )}
       {showSurfacing && <ConnectingOverlay />}
       {showSessionPicker && (
         <SessionPicker
@@ -549,7 +579,7 @@ function ConnectingOverlay() {
   return (
     <div className="connect-overlay">
       <div className="connect-orb" />
-      <div className="connect-label">surfacing…</div>
+      <div className="connect-label">正在连接 NonoClaw…</div>
     </div>
   );
 }
