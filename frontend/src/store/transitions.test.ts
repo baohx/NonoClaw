@@ -1,3 +1,4 @@
+import { useStore } from "../store.ts";
 import type { ClientMsg, EngineEvent, QuestionRequired, ScopedSubagentEvent } from "../types.ts";
 import { createDialogSlice, engineMessagesToChat } from "./slices.ts";
 import { checkTraceStateInvariants } from "../trace.test.ts";
@@ -303,7 +304,6 @@ subagentTransitionChecks();
 scopedEnvelopeGateChecks();
 questionQueueRegression();
 checkTraceStateInvariants();
-console.log("frontend transition checks passed");
 
 function scopedEnvelopeGateChecks(): void {
   const gate = {
@@ -401,3 +401,30 @@ function questionQueueRegression() {
   slice.setPendingQuestion(null);
   assert(get().pendingQuestions.length === 0, "null must clear the question queue");
 }
+
+function resumeKeepsHistoryUntilConfirmed() {
+  const state = useStore.getState;
+  useStore.setState(useStore.getInitialState(), true);
+  state().acceptSnapshot("A", 4);
+  state().loadMessages([{ role: "user", content: "original" }]);
+  const commands: ClientMsg[] = [];
+  const send = (command: ClientMsg) => commands.push(command);
+
+  state().requestResume("A", send);
+  assert(state().messages[0]?.content === "original" && !state().awaitingSnapshot,
+    "selecting the current conversation keeps it readable");
+  assert(!commands.length, "selecting the current conversation sends no request");
+
+  state().requestResume("B", send);
+  assert(commands[0]?.type === "resume_session" && commands[0].id === "B", "requests the chosen conversation");
+  assert(state().sessionId === "A" && state().messages[0]?.content === "original" && !state().awaitingSnapshot,
+    "an unconfirmed resume leaves the active conversation usable");
+  assert(state().acceptSnapshot("B", 1), "a different session can start at an earlier revision");
+  state().loadMessages([{ role: "user", content: "replacement" }]);
+  state().setInfo("model", "B");
+  assert(state().sessionId === "B" && state().messages[0]?.content === "replacement",
+    "the confirmed snapshot replaces history and survives the following info frame");
+}
+
+resumeKeepsHistoryUntilConfirmed();
+console.log("frontend transition checks passed");

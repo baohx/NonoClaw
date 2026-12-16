@@ -259,6 +259,11 @@ function acceptRunMessage(
   terminal: boolean,
 ): boolean {
   if (!supportsProtocol(message.protocol_version)) return false;
+  if (terminal) {
+    const { activeRunId, sessionId } = useStore.getState();
+    if (message.session_id !== undefined && sessionId && message.session_id !== sessionId) return false;
+    if (activeRunId && message.run_id !== activeRunId) return false;
+  }
   if (message.run_id === undefined
     || message.session_id === undefined
     || message.session_revision === undefined
@@ -353,7 +358,7 @@ export function dispatchServerMessage(message: ServerMsg): void {
         // survives a page refresh. These are real API token counts accumulated
         // across all completed runs in this session.
         if (message.cumulative_usage) {
-          state.addUsage({
+          state.setUsageTotal({
             input: message.cumulative_usage.input_tokens ?? 0,
             output: message.cumulative_usage.output_tokens ?? 0,
             cacheRead: message.cumulative_usage.cache_read_input_tokens ?? 0,
@@ -417,7 +422,9 @@ export function dispatchServerMessage(message: ServerMsg): void {
         }
         break;
       }
-      if (!acceptRunMessage(message, false)) break;
+      // Manual compact has its own synthetic run ID and no subsequent done.
+      const manualCompactDone = event.kind === "compacted" && state.compacting && !state.agentRunning;
+      if (!acceptRunMessage(message, manualCompactDone)) break;
       if (
         useStore.getState().cancelling
         && (event.kind === "text_delta" || event.kind === "thinking_delta")
@@ -487,12 +494,12 @@ export function dispatchServerMessage(message: ServerMsg): void {
           const total = event.total;
           if (total && typeof total === "object") {
             const n = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
-            state.setUsageTotal({
+            state.setRunUsage({
               input: n((total as Record<string, unknown>).input_tokens),
               output: n((total as Record<string, unknown>).output_tokens),
               cacheRead: n((total as Record<string, unknown>).cache_read_input_tokens),
               cacheWrite: n((total as Record<string, unknown>).cache_creation_input_tokens),
-            });
+            }, "live");
           }
           break;
         }
@@ -508,18 +515,10 @@ export function dispatchServerMessage(message: ServerMsg): void {
       breathController.consumePrompt("question", true);
       break;
     case "done": {
+      if (!acceptRunMessage(message, true)) break;
       flushDeltas();
-      // A run-scoped done means that run is over. Clear running/cancelling/
-      // compacting state before the ordering guard — even if this frame is
-      // rejected as a duplicate/late terminal, the UI must not stay stuck on
-      // "stop" (mirrors the run-scoped error path below). completeRun() still
-      // owns multi-model sequencing and usage accounting for the accepted
-      // (first) terminal.
       state.finishStreaming();
       state.setCompacting(false);
-      state.setAgentRunning(false);
-      state.setCancelling(false);
-      if (!acceptRunMessage(message, true)) break;
       breathController.consumeTerminal("success", message.stop_reason ?? undefined);
       state.addTraceEntry(traceTerminalEntry(message, "done", {
         usage: message.usage,
@@ -531,7 +530,7 @@ export function dispatchServerMessage(message: ServerMsg): void {
       const output = message.usage.output_tokens ?? 0;
       const cacheRead = message.usage.cache_read_input_tokens ?? 0;
       const cacheWrite = message.usage.cache_creation_input_tokens ?? 0;
-      state.addUsage({ input, output, cacheRead, cacheWrite });
+      state.setRunUsage({ input, output, cacheRead, cacheWrite }, "final");
       const parts = [`in ${input.toLocaleString()}`, `out ${output.toLocaleString()}`];
       if (cacheRead) parts.push(`cache read ${cacheRead.toLocaleString()}`);
       if (cacheWrite) parts.push(`cache write ${cacheWrite.toLocaleString()}`);
@@ -555,17 +554,24 @@ export function dispatchServerMessage(message: ServerMsg): void {
       break;
     }
     case "error": {
-      flushDeltas();
-      const safeMessage = sanitizeBrowserText(message.message || "operation failed");
-      // A run-scoped error means that run is over. Reset running/cancelling
-      // state before the ordering guard: even if this frame is rejected as a
-      // duplicate/late terminal, the UI must not stay stuck on "stop".
-      state.finishStreaming();
-      state.setAgentRunning(false);
-      state.setCancelling(false);
-      state.setCompacting(false);
-      state.cancelMultiRun();
       if (!acceptRunMessage(message, message.run_id !== undefined)) break;
+      const safeMessage = sanitizeBrowserText(message.message || "operation failed");
+      const setupFailed = !state.activeRunId && (
+        !message.operation || ["run", "run_lease", "queue_full", "build_model_client", "build_subagent_client"].includes(message.operation)
+      );
+      if (message.run_id !== undefined || setupFailed) {
+        flushDeltas();
+        state.finishStreaming();
+        state.setAgentRunning(false);
+        state.setCancelling(false);
+        state.setCompacting(false);
+        state.cancelMultiRun();
+        if (state.runUsageBase) {
+          state.setRunUsage({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, "final");
+        }
+      } else if (message.operation === "compact_session") {
+        state.setCompacting(false);
+      }
       if (message.run_id !== undefined) {
         state.addTraceEntry(traceTerminalEntry(message, "wire_error", { message: safeMessage }));
         breathController.consumeTerminal("error", safeMessage);

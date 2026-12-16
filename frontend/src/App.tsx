@@ -1,4 +1,4 @@
-import { useRef, useEffect, useCallback, useState } from "react";
+import { useRef, useEffect, useLayoutEffect, useCallback, useState } from "react";
 import { breathController } from "./breath";
 import { useStore } from "./store";
 import { discardPendingDeltas, useWebSocket } from "./websocket";
@@ -121,24 +121,24 @@ export default function App() {
   }, [connectionStatus, send]);
 
   const userScrolledUp = useRef(false);
-  // Stick-to-bottom follows the store directly (delta coalescing means the
-  // component re-renders once per frame, not once per delta) — no [messages]
-  // subscription here keeps App.tsx out of the streaming hot path.
-  useEffect(() => {
-    let lastLen = 0;
-    return useStore.subscribe((state) => {
-      const len = state.messages.length;
-      const streaming = state.streamingIdx !== null;
-      if (len !== lastLen) {
-        lastLen = len;
-        if (!userScrolledUp.current && chatRef.current) {
-          chatRef.current.scrollTop = chatRef.current.scrollHeight;
-        }
-      } else if (streaming && !userScrolledUp.current && chatRef.current) {
-        chatRef.current.scrollTop = chatRef.current.scrollHeight;
-      }
-    });
-  }, []);
+  const transcriptRef = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    const chat = chatRef.current;
+    const transcript = transcriptRef.current;
+    if (!chat || !transcript) return;
+
+    userScrolledUp.current = false;
+    const followLatest = () => {
+      if (!userScrolledUp.current) chat.scrollTop = chat.scrollHeight;
+    };
+    followLatest();
+    // Both streaming content and a smaller viewport can move the bottom.
+    const observer = new ResizeObserver(followLatest);
+    observer.observe(transcript);
+    observer.observe(chat);
+    return () => observer.disconnect();
+  }, [sessionId]);
 
   // Locate a message jumped to from the session rail: scroll into view and
   // briefly highlight it, then release the marker.
@@ -360,15 +360,21 @@ export default function App() {
 
   const handleResume = useCallback(
     (id: string) => {
-      useStore.getState().prepareSessionSwitch(id);
-      send({ type: "resume_session", id });
+      if (id === sessionId) {
+        setLocatedMessage(null);
+        userScrolledUp.current = false;
+        const chat = chatRef.current;
+        if (chat) chat.scrollTop = chat.scrollHeight;
+      } else {
+        useStore.getState().requestResume(id, send);
+      }
       setShowSessionPicker(false);
     },
-    [send, setShowSessionPicker]
+    [send, sessionId, setLocatedMessage, setShowSessionPicker]
   );
 
   const handleNew = useCallback(() => {
-    useStore.getState().prepareSessionSwitch("");
+    useStore.getState().prepareNewSession();
     send({ type: "new_session" });
     setShowSessionPicker(false);
   }, [send, setShowSessionPicker]);
@@ -432,6 +438,7 @@ export default function App() {
               <SessionRail
                 sessions={sessions}
                 currentId={sessionId}
+                onResume={handleResume}
                 send={send}
                 collapsed={!railSections.sessions}
                 onToggleCollapsed={() => toggleRailSection("sessions")}
@@ -457,7 +464,9 @@ export default function App() {
               {toolsHidden ? "◈" : "◇"}
             </button>
             <div ref={chatRef} className="chat-scroll" onScroll={handleScroll}>
-              <ChatView toolsHidden={toolsHidden} send={send} />
+              <div ref={transcriptRef}>
+                <ChatView toolsHidden={toolsHidden} send={send} />
+              </div>
             </div>
             <InputBox
               onSubmit={handleSubmit}
