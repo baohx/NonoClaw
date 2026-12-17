@@ -3,6 +3,7 @@ import react from "@vitejs/plugin-react";
 
 export default defineConfig({
   plugins: [react()],
+  optimizeDeps: { esbuildOptions: { target: "es2022" } },
   server: {
     proxy: {
       "/api/auth": {
@@ -20,5 +21,15 @@ export default defineConfig({
     outDir: "dist",
     emptyOutDir: true,
     target: "es2022",
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          react: ["react", "react-dom"],
+          math: ["rehype-katex"],
+          highlight: ["rehype-highlight"],
+          markdown: ["react-markdown", "remark-gfm", "remark-math"],
+        },
+      },
+    },
   },
 });

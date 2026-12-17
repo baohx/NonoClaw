@@ -35,7 +35,7 @@ A **Rust rewrite** of [Claude Code](https://claude.ai/code) (Anthropic's agent C
 
 ### Requirements and installation paths
 
-- Rust 1.82+ (`cargo`), Node.js and npm. The installer checks these commands, requires the committed `package-lock.json`, runs `npm ci`, and builds the `nonoclaw` Cargo package with `--locked`.
+- Rust 1.82+ (`cargo`), Node.js 22.12+ and npm. The installer checks these commands, requires the committed `package-lock.json`, runs `npm ci`, and builds the `nonoclaw` Cargo package with `--locked`.
 - An Anthropic API key or a compatible configured endpoint (DeepSeek, GLM, etc.).
 - Optional: `ripgrep` for the Grep tool and `cloudflared` for `--tunnel` ([installation guide](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)).
 
@@ -73,12 +73,17 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 `nonoclaw` backend:
 
 ```bash
-bash install.sh --electron          # Linux desktop shell (~/.local/bin/nonoclaw-desktop)
+bash install.sh                     # Includes the Linux desktop shell by default
+bash install.sh --verbose           # Stream the full build log
 bash install.sh --win               # additionally cross-compile a Windows NSIS installer
                                     # (requires mingw-w64 + wine for rcedit; exe lands in
                                     #  frontend/desktop/release/)
 bash install.sh --no-electron       # CLI + Web UI only
 ```
+
+The installer prints the build log path at startup. If a build step fails, it prints the last 30 lines of that step and exits with the failing command’s status.
+
+On Linux x64 the installer reuses the configured Chromium sandbox when its contents match. On first setup or a helper change it verifies the pinned SHA-256 and uses sudo with system Python 3 to install the helper as root (4755). Review the checksum in `rust/install.sh` when upgrading Electron. Declining sudo leaves CLI and Web available.
 
 Default working directories for the packaged desktop app:
 
@@ -1209,7 +1214,7 @@ NonoClaw 是 [Claude Code](https://claude.ai/code)（Anthropic 的智能体 CLI�
 
 ### 环境要求与安装路径
 
-- Rust 1.82+（`cargo`）、Node.js 和 npm。安装器会检查这些命令，要求仓库中已提交的 `package-lock.json`，使用 `npm ci`，并以 `--locked` 构建 `nonoclaw` package。
+- Rust 1.82+（`cargo`）、Node.js 22.12+ 和 npm。安装器会检查这些命令，要求仓库中已提交的 `package-lock.json`，使用 `npm ci`，并以 `--locked` 构建 `nonoclaw` package。
 - Anthropic API Key，或已配置的兼容端点（DeepSeek、GLM 等）。
 - 可选：Grep 工具所需的 `ripgrep`；`--tunnel` 所需的 `cloudflared`（[安装指南](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)）。
 
@@ -1240,7 +1245,13 @@ XDG_DATA_HOME="$HOME/.local/share" bash install.sh
 powershell -ExecutionPolicy Bypass -File install.ps1
 ```
 
+默认安装 CLI、Web 和 Linux 桌面端。只需 CLI 和 Web 时加 `--no-electron`。安装开始时会显示构建日志路径，失败时会显示该步骤最后 30 行。加 `--verbose` 可实时查看完整构建输出。
+
 安装器复制 release 二进制，不链接 Cargo target；它在目标目录中暂存二进制后原子替换，并验证已安装的可执行文件与 `frontend/dist/index.html`。重复运行会安全替换之前的安装。`NONOCLAW_HOME` 控制运行时设置与 sessions（默认 `~/.nonoclaw`），不等同于 Web 静态资源安装目录。
+
+Linux x64 桌面安装会复用内容相同且权限正确的 Chromium 沙箱。首次配置或文件变化时，脚本会校验 SHA-256，再通过 sudo 和系统 Python 3 设置 root 所有权及 4755 权限。升级 Electron 时需核对 `rust/install.sh` 中的校验值。取消授权仍可使用 CLI 和 Web。
+
+Linux 主显卡为 Intel 且未检测到 iHD 或 i965 驱动时，桌面版会自动使用软件视频解码，保留 GPU 界面合成。安装对应驱动后重启即可重新检测。
 
 ### 首次运行与 Web 安全边界
 

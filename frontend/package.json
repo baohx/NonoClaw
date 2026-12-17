@@ -1,6 +1,8 @@
 {
   "name": "nonoclaw-frontend",
   "private": true,
+  "description": "NonoClaw desktop and web client",
+  "author": "NonoClaw contributors",
   "version": "0.23.4",
   "type": "module",
   "main": "desktop/main.cjs",
@@ -16,44 +18,54 @@
     "test:thinking": "node --experimental-strip-types --loader ./src/ts-extension-loader.mjs src/store/thinking.test.ts",
     "test:export": "node --experimental-strip-types src/export.test.ts",
     "test:format": "node --experimental-strip-types src/format.test.ts",
+    "test:cleanup": "node --test desktop/temp-cleanup/cleanup.test.cjs",
     "preview": "vite preview",
     "desktop": "electron .",
     "desktop:pack": "npm run build && electron-builder --dir",
-    "desktop:dist": "npm run build && electron-builder"
+    "desktop:dist": "npm run build && electron-builder",
+    "predesktop": "node node_modules/electron/install.js"
   },
   "dependencies": {
-    "@codemirror/lang-markdown": "^6.3.1",
-    "@codemirror/state": "^6.5.0",
-    "@codemirror/view": "^6.36.0",
     "@novnc/novnc": "^1.7.0",
-    "@types/qrcode": "^1.5.6",
-    "codemirror": "^6.0.1",
     "html2canvas": "1.4.1",
-    "katex": "^0.17.0",
+    "katex": "^0.19.1",
     "qrcode": "^1.5.4",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "react-markdown": "^9.0.1",
     "rehype-highlight": "^7.0.0",
     "rehype-katex": "^7.0.1",
-    "rehype-mathjax": "^7.1.0",
     "remark-gfm": "^4.0.0",
     "remark-math": "^6.0.0",
-    "ws": "^8.21.0",
     "zustand": "^4.5.5"
   },
   "devDependencies": {
     "@types/react": "^18.3.12",
     "@types/react-dom": "^18.3.1",
     "@vitejs/plugin-react": "^4.3.4",
-    "electron": "^33.4.11",
+    "electron": "45.8.0",
     "electron-builder": "^26.18.0",
     "typescript": "~5.6.2",
-    "vite": "^6.0.0"
+    "vite": "^6.0.0",
+    "@types/qrcode": "^1.5.6",
+    "rimraf": "file:desktop/temp-cleanup"
   },
   "allowScripts": {
-    "electron@33.4.11": true,
     "esbuild": true,
     "electron-winstaller": true
+  },
+  "overrides": {
+    "katex": "$katex",
+    "@electron/asar": "4.3.4",
+    "minimatch@>=7 <11.0.8": "11.0.13",
+    "semver@>=7 <7.8.6": "7.8.6",
+    "tar": "8.1.9",
+    "global-agent": "4.1.10",
+    "temp@0.9.4": {
+      "rimraf": "0.0.0-local"
+    }
+  },
+  "engines": {
+    "node": ">=22.12.0"
   }
 }

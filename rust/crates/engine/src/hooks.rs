@@ -617,7 +617,7 @@ async fn execute_command(
     // even though the hook succeeded. The exit status — not the stdin
     // write — is the hook's verdict, so EPIPE here is ignored.
     let stdin_task = tokio::spawn(async move {
-        if let Some(mut stdin) = stdin.as_mut() {
+        if let Some(stdin) = stdin.as_mut() {
             let _ = stdin.write_all(&payload).await;
             let _ = stdin.shutdown().await;
         }
