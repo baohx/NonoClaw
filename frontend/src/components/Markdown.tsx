@@ -1,3 +1,4 @@
+import { useTheme } from "../theme";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
@@ -32,6 +33,7 @@ function hardenRenderedDiagram(root: HTMLElement) {
 
 /** Render Mermaid from inert text after mount. */
 function MermaidBlock({ source }: { source: string }) {
+  const theme = useTheme();
   const ref = useRef<HTMLDivElement>(null);
   const [failed, setFailed] = React.useState(false);
 
@@ -59,9 +61,7 @@ function MermaidBlock({ source }: { source: string }) {
       try {
         win.mermaid.initialize({
           startOnLoad: false,
-          theme: document.documentElement.getAttribute("data-color-scheme") === "dark"
-            ? "dark"
-            : "neutral",
+          theme: theme === "dark" ? "dark" : "neutral",
           securityLevel: "strict",
           htmlLabels: false,
         });
@@ -80,7 +80,7 @@ function MermaidBlock({ source }: { source: string }) {
       disposed = true;
       el.replaceChildren();
     };
-  }, [source]);
+  }, [source, theme]);
 
   return (
     <div className="mermaid-container">

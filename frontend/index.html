@@ -3,11 +3,12 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#101214" />
+    <meta name="theme-color" content="#212121" />
     <meta
       http-equiv="Content-Security-Policy"
       content="default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; script-src-attr 'none'; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; font-src 'self' data:; img-src 'self' data: blob: https:; connect-src 'self' ws: wss:; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-src 'none'"
     />
+    <script src="/assets/theme-init-v1.js"></script>
     <link rel="manifest" href="/manifest.json" />
     <title>NonoClaw</title>
     <style>
@@ -2444,7 +2445,7 @@
       .toolcard__name { font-family: var(--font-mono); font-size: 11px; }
       .thinking { border-radius: var(--radius-sm); background: transparent; border-color: var(--border); }
       .markdown-body { font-size: 14px; line-height: 1.8; }
-      .markdown-body pre { border-radius: var(--radius-md); background: #0c0e10; box-shadow: none; }
+      .markdown-body pre { border-radius: var(--radius-md); background: var(--bg-deep); box-shadow: none; }
       .welcome { text-align: left; padding: clamp(44px, 10vh, 104px) 0 32px; color: var(--muted); }
       .welcome__eyebrow { display: flex; align-items: center; gap: 9px; font-size: 9px; font-family: var(--font-mono); text-transform: uppercase; letter-spacing: .09em; color: var(--faint); }
       .welcome__eyebrow-line { width: 20px; height: 1px; background: var(--accent); }

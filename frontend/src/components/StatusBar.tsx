@@ -1,3 +1,4 @@
+import { toggleTheme, useTheme } from "../theme";
 import { sessionLabel } from "../sessionLabel";
 import { useEffect, useRef, useState } from "react";
 import { useStore } from "../store";
@@ -11,6 +12,8 @@ interface Props {
 }
 
 export default function StatusBar({ onNew, onOpenSessions, onShowQr, onWorkspace }: Props) {
+  const dark = useTheme() === "dark";
+  const themeLabel = dark ? "切换到浅色主题" : "切换到深色主题";
   const [open, setOpen] = useState(false);
   const menu = useRef<HTMLDivElement>(null);
   const toggle = useRef<HTMLButtonElement>(null);
@@ -52,6 +55,9 @@ export default function StatusBar({ onNew, onOpenSessions, onShowQr, onWorkspace
     {status !== "connected" || compacting || (label && label !== "idle" && label !== "Ready") ?
       <span className="desk-state">{status !== "connected" ? "正在连接…" : compacting ? "压缩中…" : label}</span> : null}
     {leftHidden && <button title="新对话" onClick={onNew}><Icon name="write"/></button>}
+    <button title={themeLabel} aria-label={themeLabel} onClick={toggleTheme}>
+      <Icon name={dark ? "sun" : "moon"}/>
+    </button>
     <button title="运行详情" aria-label="运行详情" aria-pressed={!rightHidden} onClick={() => state().toggleInsight()}><Icon name="panel"/></button>
     <div ref={menu} className="desk-more">
       <button ref={toggle} title="更多" aria-label="更多" aria-expanded={open} onClick={() => setOpen(!open)}><Icon name="more"/></button>

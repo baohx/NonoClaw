@@ -477,6 +477,17 @@ function createWindow(url) {
     },
   });
 
+  // Chromium reports the page's theme-color on load and on theme switches.
+  win.webContents.on("did-change-theme-color", (_event, color) => {
+    if (win.isDestroyed()) return;
+    const light = color?.toLowerCase() === "#ffffff";
+    const background = light ? "#ffffff" : "#212121";
+    win.setBackgroundColor(background);
+    if (process.platform !== "darwin") {
+      win.setTitleBarOverlay({ color: background, symbolColor: light ? "#333333" : "#dddddd", height: 44 });
+    }
+  });
+
   // External links (docs, QR help, etc.) open in the system browser,
   // never hijack the app window. Only explicitly safe schemes are allowed.
   win.webContents.setWindowOpenHandler(({ url: target }) => {
@@ -539,6 +550,27 @@ function createWindow(url) {
 // ---------------------------------------------------------------------------
 // App lifecycle
 // ---------------------------------------------------------------------------
+// Chromium probes VA-API on startup even when the app never plays video.
+// Keep GPU compositing and respect custom drivers and explicit GPU choices.
+function missingIntelVideoDriver() {
+  if (process.platform !== "linux" || process.env.LIBVA_DRIVER_NAME ||
+      process.env.LIBVA_DRIVERS_PATH || process.env.DRI_PRIME ||
+      process.env.__NV_PRIME_RENDER_OFFLOAD) return false;
+  try {
+    if (fs.readFileSync("/sys/class/drm/renderD128/device/vendor", "utf8").trim() !== "0x8086") return false;
+    const paths = ["/usr/lib/x86_64-linux-gnu/dri", "/usr/lib64/dri", "/usr/lib/dri",
+      "/usr/local/lib/dri", "/run/opengl-driver/lib/dri"];
+    return !paths.some(dir => ["iHD", "i965"].some(driver =>
+      fs.existsSync(path.join(dir, driver + "_drv_video.so"))));
+  } catch {
+    return false;
+  }
+}
+
+if (missingIntelVideoDriver()) {
+  app.commandLine.appendSwitch("disable-accelerated-video-decode");
+}
+
 // Chromium GPU compositing is a frequent black-window failure mode on
 // domain-managed Windows 11 machines, Remote Desktop, VMs, and older drivers.
 // Portable mode favors reliable software rendering over GPU acceleration.
