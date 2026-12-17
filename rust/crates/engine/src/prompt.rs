@@ -721,13 +721,13 @@ includes top facts and active beads."#;
 
 const WIKI_GUIDE: &str = r#"## Wiki (LLM Wiki — structured knowledge compilation)
 
-Structured, interlinked Markdown pages in `.nonoclaw/wiki/` (not vectors). You act \
+Structured, interlinked Markdown pages in the global vault `$NONOCLAW_HOME/wiki/` (default `~/.nonoclaw/wiki/`). You act \
 as a compiler: raw sources → wiki pages. Layout: `WIKI.md` (schema), `index.md` \
 (catalog), `log.md` (ingest log), page dirs by type — `concepts/`, `entities/`, \
-`comparisons/`, `decisions/`, `sources/` — plus `.nonoclaw/raw/` for immutable \
+`comparisons/`, `decisions/`, `sources/` — plus `raw/` inside the vault for immutable \
 source documents.
 
-Operations: **Ingest** — place source in `raw/`, call `Memory wiki_ingest <path>`, \
+Never publish private project content to the shared vault without consent. Operations: **Ingest** — place source in `raw/`, call `Memory wiki_ingest <path>`, \
 update affected pages + `index.md` + `log.md`. **Query** — `Memory wiki_search` \
 (index is injected at session start). **Lint** — `Memory wiki_lint` for untagged \
 pages, unsourced claims, low-confidence info.
@@ -881,13 +881,13 @@ includes top facts and active beads.
 
 ## Wiki (LLM Wiki — structured knowledge compilation)
 
-Structured, interlinked Markdown pages in `.nonoclaw/wiki/` (not vectors). You act \
+Structured, interlinked Markdown pages in the global vault `$NONOCLAW_HOME/wiki/` (default `~/.nonoclaw/wiki/`). You act \
 as a compiler: raw sources → wiki pages. Layout: `WIKI.md` (schema), `index.md` \
 (catalog), `log.md` (ingest log), page dirs by type — `concepts/`, `entities/`, \
-`comparisons/`, `decisions/`, `sources/` — plus `.nonoclaw/raw/` for immutable \
+`comparisons/`, `decisions/`, `sources/` — plus `raw/` inside the vault for immutable \
 source documents.
 
-Operations: **Ingest** — place source in `raw/`, call `Memory wiki_ingest <path>`, \
+Never publish private project content to the shared vault without consent. Operations: **Ingest** — place source in `raw/`, call `Memory wiki_ingest <path>`, \
 update affected pages + `index.md` + `log.md`. **Query** — `Memory wiki_search` \
 (index is injected at session start). **Lint** — `Memory wiki_lint` for untagged \
 pages, unsourced claims, low-confidence info.

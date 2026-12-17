@@ -50,6 +50,8 @@ pub struct ProjectInfo {
     pub context_window: Option<usize>,
     /// Effective auto-compact threshold (tokens).
     pub compact_threshold: usize,
+    pub runtime_budget: serde_json::Value,
+    pub wiki_pages: usize,
     /// Public URL for QR-code mobile access, if set via --public-url.
     pub public_url: Option<String>,
     /// API balances for configured billing providers (query per-insight refresh).
@@ -213,6 +215,7 @@ pub async fn gather(
     model: &str,
     registry: &ToolRegistry,
     config: &ResolvedConfig,
+    runtime_config: &ResolvedConfig,
     system: nonoclaw_engine::RuntimeProbeReport,
     public_url: Option<String>,
     skills: &[Skill],
@@ -256,9 +259,17 @@ pub async fn gather(
                 .count();
             McpServerInfo {
                 name: name.clone(),
-                command: command_source(&cfg.command, cfg.args.len()),
+                command: if cfg.url.is_some() {
+                    "Streamable HTTP".into()
+                } else {
+                    command_source(&cfg.command, cfg.args.len())
+                },
                 config_source: mcp_sources.get(name).cloned(),
-                connected: tool_count > 0,
+                connected: registry.extension_descriptors().iter().any(|d| {
+                    d.kind == ExtensionKind::Mcp
+                        && d.name == *name
+                        && d.status == nonoclaw_core::ExtensionStatus::Active
+                }),
                 tool_count,
             }
         })
@@ -365,7 +376,31 @@ pub async fn gather(
         .iter()
         .map(ConfigDiagnosticInfo::from)
         .collect();
-    let (context_window, compact_threshold) = config.model_budget(model);
+    let options = runtime_config
+        .resolve_run(nonoclaw_engine::RunConfigOverrides {
+            model: Some(model.into()),
+            ..Default::default()
+        })
+        .options;
+    let context_window = options.context_window;
+    let compact_threshold = options.compact_threshold_tokens;
+    use nonoclaw_engine::{compact, loop_::prefire_limit};
+    let runtime_budget = serde_json::json!({
+        "auto": options.auto_compact,
+        "model": options.compact_model.as_deref().unwrap_or(model),
+        "summaryOutput": options.compact_max_tokens,
+        "mode": format!("{:?}", options.token_mode),
+        "profile": format!("{:?}", options.prompt_profile),
+        "disclosure": format!("{:?}", options.skill_disclosure),
+        "output": options.max_tokens, "charsPerToken": options.chars_per_token,
+        "prefire": prefire_limit(compact_threshold),
+        "history": options.history_budget(),
+        "historyPrefire": prefire_limit(options.history_budget()),
+        "limits": options.context_budget,
+        "micro": compact::MICRO_THRESHOLD_CHARS, "recent": compact::MICRO_PROTECT_RECENT,
+        "aging": compact::AGING_FOLD_FROM, "prune": compact::PRUNE_THRESHOLD_CHARS,
+        "keep": compact::KEEP_RECENT_TURNS,
+    });
     let git = git_info(cwd).await;
     let model_providers = crate::billing::model_provider_map(config.all_models());
 
@@ -390,6 +425,8 @@ pub async fn gather(
         git,
         context_window,
         compact_threshold,
+        runtime_budget,
+        wiki_pages: nonoclaw_tools::memory::load_wiki_pages(cwd).len(),
         public_url,
         provider_balances,
         model_providers,
@@ -445,6 +482,7 @@ mod video_tests {
 fn cli_reference() -> Vec<ReferenceItem> {
     let mut reference = crate::Cli::command()
         .get_arguments()
+        .filter(|argument| !argument.is_hide_set())
         .filter_map(|argument| {
             let id = argument.get_id().as_str();
             let positional = argument.is_positional();

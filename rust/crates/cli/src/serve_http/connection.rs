@@ -4254,6 +4254,8 @@ mod characterization_tests {
             git: None,
             context_window: None,
             compact_threshold: 80_000,
+            runtime_budget: serde_json::Value::Null,
+            wiki_pages: 0,
             public_url: None,
             provider_balances: vec![],
             model_providers: vec![],

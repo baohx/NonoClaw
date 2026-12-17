@@ -146,3 +146,9 @@
 [data-color-scheme="light"] :is(.ledger-turn-head__meta--retry, .ledger-row__kind--thinking, .ledger-row__kind--compacted) { color: var(--amber); }
 [data-color-scheme="light"] .ledger-row__kind--assistant { color: var(--green); }
 [data-color-scheme="light"] .ledger-row__kind--tool { color: var(--violet); }
+
+.section-heading { display:flex; align-items:center; }
+.section-heading .acc-head { flex:1; min-width:0; }
+.section-heading .acc-head__extra { margin-right:10px; }
+.insight .kv__v { overflow-wrap:anywhere; white-space:normal; }
+.insight .trace__summary b { white-space:normal; overflow-wrap:anywhere; }

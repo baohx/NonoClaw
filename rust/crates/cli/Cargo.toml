@@ -11,6 +11,8 @@ name = "nonoclaw"
 path = "src/main.rs"
 
 [dependencies]
+serde_path_to_error = "0.1"
+schemars = { workspace = true }
 nonoclaw-core = { workspace = true }
 nonoclaw-api = { workspace = true }
 nonoclaw-tools = { workspace = true }

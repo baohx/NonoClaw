@@ -164,6 +164,7 @@ impl ProjectService {
             model,
             &self.registry,
             config,
+            project.config(),
             system,
             self.public_url.clone(),
             &skills,

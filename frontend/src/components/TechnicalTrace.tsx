@@ -36,7 +36,7 @@ function cacheHitRateOf(usage: TraceEntry | undefined): number | null {
   const input = usage?.details.total_in;
   const cacheRead = usage?.details.total_cache_read;
   const cacheWrite = usage?.details.total_cache_write;
-  if (typeof input !== "number" || input <= 0) return null;
+  if (typeof input !== "number" || input < 0) return null;
   const base = input
     + (typeof cacheRead === "number" ? cacheRead : 0)
     + (typeof cacheWrite === "number" ? cacheWrite : 0);
@@ -107,10 +107,17 @@ export default function TechnicalTrace() {
   const context = lastMatching(summaryRun?.entries, (entry) => entry.kind === "context_prepared");
   const budget = lastMatching(summaryRun?.entries, (entry) => entry.kind === "token_budget_breakdown");
   const model = lastMatching(summaryRun?.entries, (entry) => entry.kind === "model_resolved" || entry.kind === "model_info");
-  const usage = lastMatching(summaryRun?.entries, (entry) => entry.category === "usage" || entry.kind === "run_finished" || entry.kind === "done");
+  const usage = lastMatching(summaryRun?.entries, (entry) => typeof entry.details.total_in === "number");
   const turnEntry = lastMatching(summaryRun?.entries, (entry) => typeof entry.details.turn === "number" || typeof entry.details.turns === "number");
   const turn = turnEntry?.details.turn ?? turnEntry?.details.turns;
-  const contextPercent = contextUsagePercent(context?.details.estimated_tokens, context?.details.context_window);
+  const latestPrompt = lastMatching(summaryRun?.entries, entry =>
+    typeof entry.details.estimated_tokens === "number" ||
+    (entry.kind === "usage_updated" && typeof entry.details.turn_in === "number"));
+  const reported = latestPrompt?.kind === "usage_updated";
+  const prompt = reported
+    ? Number(latestPrompt.details.turn_in) + Number(latestPrompt.details.turn_cache_read ?? 0) + Number(latestPrompt.details.turn_cache_write ?? 0)
+    : latestPrompt?.details.estimated_tokens;
+  const contextPercent = contextUsagePercent(prompt, context?.details.context_window);
   const cacheHitRate = cacheHitRateOf(usage);
 
   return (
@@ -119,7 +126,7 @@ export default function TechnicalTrace() {
         <div title={summaryRun ? summaryRun.runId : "尚无数据"}><span>run</span><b className={`trace-status trace-status--${summaryRun?.status ?? "info"}`}>{summaryRun ? `${summaryRun.runId.slice(0, 8)} · ${summaryRun.status}` : "— · idle"}</b></div>
         <div title={model?.summary ?? "尚无数据"}><span>model</span><b>{model?.summary ?? "—"}</b></div>
         <div title={turn === undefined ? "尚无数据" : undefined}><span>turn</span><b>{turn ?? "—"}</b></div>
-        <div title={context?.summary ?? "尚无数据"}><span>context</span><b>{context?.details.estimated_tokens?.toLocaleString?.() ?? "—"}{contextPercent !== null ? ` · ${contextPercent.toFixed(1)}%` : ""}</b></div>
+        <div title={reported ? "最近一轮输入，含缓存" : "请求输入估算"}><span>context</span><b>{typeof prompt === "number" ? (reported ? "" : "≈") + prompt.toLocaleString() : "—"}{contextPercent !== null ? ` · ${contextPercent.toFixed(1)}%` : ""}</b></div>
         <div title={budget?.summary ?? "尚无分项数据"}><span>payload chars</span><b>{budget ? `sys ${budget.details.system_chars ?? 0} · tools ${budget.details.tools_chars ?? 0} · msg ${budget.details.messages_chars ?? 0}` : "—"}</b></div>
         <div title={usage ? undefined : "尚无数据"}><span>tokens</span><b>{usage ? `in ${usage.details.total_in ?? 0} · out ${usage.details.total_out ?? 0} · r ${usage.details.total_cache_read ?? 0} · w ${usage.details.total_cache_write ?? 0}` : "—"}</b></div>
         <div title={cacheHitRate === null ? "尚无数据" : undefined}><span>cache</span><b>{cacheHitRate === null ? "—" : `${cacheHitRate.toFixed(1)}% hit`}</b></div>

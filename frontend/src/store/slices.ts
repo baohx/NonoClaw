@@ -311,6 +311,7 @@ function boundaryCleanup(state: AppState, sessionId: string): Partial<AppState> 
     taskChanges: [],
     traceEntries: [],
     trajectoryTraceEntries: [],
+    xrayBudget: null,
     runUsageBase: null,
     inputTokens: 0,
     outputTokens: 0,
@@ -450,6 +451,7 @@ export const createSessionSlice: Slice<SessionSlice> = (set, get) => ({
   loadPersistedTraces: (batches) => {
     const entries: TraceEntry[] = [];
     const rootEntries: TraceEntry[] = [];
+    const budgets = new Map<string, import("../types").EngineEvent>();
     const scopedEvents: ScopedSubagentEvent[] = [];
 
     for (const batch of batches ?? []) {
@@ -466,7 +468,10 @@ export const createSessionSlice: Slice<SessionSlice> = (set, get) => ({
         });
         if (entry) {
           entries.push(entry);
-          if (envelopeRunId === batch.run_id) rootEntries.push(entry);
+          if (envelopeRunId === batch.run_id) {
+            rootEntries.push(entry);
+            if (envelope.event.kind === "token_budget_breakdown") budgets.set(entry.id, envelope.event);
+          }
         }
         if (envelope.event.kind === "subagent_event") {
           scopedEvents.push(envelope.event as ScopedSubagentEvent);
@@ -500,7 +505,10 @@ export const createSessionSlice: Slice<SessionSlice> = (set, get) => ({
       ).state;
     }
 
+    const lastBudget = rootEntries.slice().reverse().find(entry =>
+      entry.kind === "run_started" || budgets.has(entry.id));
     set({
+      xrayBudget: lastBudget ? budgets.get(lastBudget.id) ?? null : null,
       traceEntries: trimTraceEntries(entries),
       trajectoryTraceEntries: selectTrajectoryTraceEntries(rootEntries),
       ...childState,
@@ -579,6 +587,7 @@ export const createSessionSlice: Slice<SessionSlice> = (set, get) => ({
     childIdsByParentToolId: {},
     traceEntries: [],
     trajectoryTraceEntries: [],
+    xrayBudget: null,
     historyOlderRemaining: 0,
     historyTotal: 0,
     historyLoading: false,
@@ -646,7 +655,7 @@ export const createRunSlice: Slice<RunSlice> = (set, get) => ({
     traceEntries: appendTraceEntry(state.traceEntries, entry),
     trajectoryTraceEntries: appendTrajectoryTraceEntry(state.trajectoryTraceEntries, entry),
   })),
-  clearTrace: () => set({ traceEntries: [], trajectoryTraceEntries: [] }),
+  clearTrace: () => set({ xrayBudget: null, traceEntries: [], trajectoryTraceEntries: [] }),
   runUsageBase: null,
   setRunUsage: (run, phase) => set((state) => {
     // Live updates and done both report the whole run, including earlier turns.

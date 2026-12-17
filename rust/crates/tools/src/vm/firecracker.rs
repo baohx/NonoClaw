@@ -62,7 +62,10 @@ impl VmSupervisor for FirecrackerBackend {
         bridge_host_proxy(&tap_ip, proxy).await;
         // NFSv4 mounts the export's own root, so the guest must be handed the
         // full `<tap_ip>:<dir>` spec — not just the server.
-        let nfs_spec = export_workspace(&tap_ip, cwd).await;
+        let nfs_spec = if crate::vm::backend::load_vm_settings().workspace_mode.as_deref() == Some("isolated") {
+        tracing::info!("VM isolated workspace enabled, skipping NFS export");
+        String::new()
+    } else { export_workspace(&tap_ip, cwd).await };
         // Guest HTTP clients get the bridge (not the host's loopback port). Absent
         // when no proxy runs, in which case the guest uses direct NAT.
         let proxy_arg = match proxy {

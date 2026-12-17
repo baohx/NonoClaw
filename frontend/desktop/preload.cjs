@@ -1,9 +1,9 @@
-// NonoClaw Desktop — preload.
-//
-// The web UI talks to the backend purely over HTTP/WebSocket and needs no
-// Node capabilities. This preload intentionally exposes nothing; it exists
-// so contextIsolation is explicit and future desktop-only bridges have a
-// sanctioned place to live.
-
-// No-op by design. Keep it this way unless a desktop bridge is actually
-// needed — every added binding widens the renderer attack surface.
+// The network renderer can only open fixed destinations. It cannot read or
+// write settings. Only the isolated preferences page has that capability.
+const { contextBridge, ipcRenderer } = require("electron");
+if (process.isMainFrame) {
+  contextBridge.exposeInMainWorld("nonoDesktop", {
+    settings: () => ipcRenderer.invoke("open-preferences"),
+    wiki: () => ipcRenderer.invoke("open-wiki"),
+  });
+}

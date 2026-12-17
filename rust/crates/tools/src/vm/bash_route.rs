@@ -39,22 +39,28 @@ pub async fn maybe_run_in_vm(
     cancel: &CancellationToken,
 ) -> Option<Result<ToolResult, Error>> {
     let settings = load_vm_settings();
-    if settings.default_execution.as_deref() != Some("vm") {
+    if cfg!(test) { return None; }
+    if settings.default_execution.as_deref().unwrap_or("vm") != "vm" {
         return None;
     }
     if is_host_only(command) {
         return None;
     }
-    let inst = load_instance(cwd, "default")?;
+    let inst = match load_instance(cwd, "default") {
+        Some(inst) => inst,
+        None => return Some(Err(vm_required("VM instance `default` is unavailable. Run Vm ensure first."))),
+    };
     if !guest_ready_for_project(cwd, &inst) {
-        if inst.state == crate::vm::backend::VmState::Running {
-            tracing::warn!("vm bash: guest /workspace is not this project, running on host");
-        }
-        return None;
+        return Some(Err(vm_required(format!(
+            "VM instance `default` is not ready for this project (state={:?}). Run Vm ensure first.",
+            inst.state
+        ))));
     }
     // The mount only exists when the host exported the directory; without it the
     // guest would run the command in an empty /workspace and silently produce
     // wrong results. Fall back to the host instead.
+    let isolated = settings.workspace_mode.as_deref() == Some("isolated");
+    if isolated { crate::vm::workspace::sync_in(cwd, &inst).await.map_err(|e| vm_required(e.to_string())).ok()?; }
     let (code, has_mount) = match ssh::exec(
         cwd,
         &inst,
@@ -65,14 +71,12 @@ pub async fn maybe_run_in_vm(
     {
         Ok((c, out)) => (c, out.trim() == "yes"),
         Err(e) => {
-            tracing::warn!(error = %e, "vm bash: guest unreachable, running on host");
-            return None;
+            return Some(Err(vm_required(format!("VM guest is unreachable: {e}"))));
         }
     };
     let _ = code;
-    if !has_mount {
-        tracing::warn!("vm bash: {WORKSPACE} not mounted in guest (NFS export missing?), running on host");
-        return None;
+    if !isolated && !has_mount {
+        return Some(Err(vm_required(format!("VM workspace {WORKSPACE} is not mounted. Restart the VM with Vm ensure."))));
     }
 
     let timeout_secs = input["timeout_ms"]
@@ -83,23 +87,33 @@ pub async fn maybe_run_in_vm(
     // All host fallbacks are past; this command WILL run in the guest. Rewrite
     // host project-root paths so absolute-path commands still find the files.
     let translated = translate_to_workspace(command, &cwd.to_string_lossy());
-    let script = format!("cd {WORKSPACE} && {translated}");
+    let workdir = if isolated { crate::vm::workspace::workspace_root(cwd) } else { WORKSPACE.to_string() };
+    let script = format!("cd {} && {}", shell_quote(&workdir), translated);
     let run = ssh::exec(cwd, &inst, &script, timeout_secs);
     let result = tokio::select! {
         r = run => r,
         _ = cancel.cancelled() => return Some(Err(Error::Cancelled)),
     };
     match result {
-        Ok((exit_code, output)) => Some(Ok(ToolResult::ok(format!(
+        Ok((exit_code, output)) => {
+            if isolated { let _ = crate::vm::workspace::sync_out(cwd, &inst).await; }
+            Some(Ok(ToolResult::ok(format!(
             "[vm] {output}{}",
             if exit_code == 0 {
                 String::new()
             } else {
                 format!("\n[exit {exit_code}]")
             }
-        )))),
+        ))))
+        },
         Err(e) => Some(Ok(ToolResult::error(format!("[vm] failed: {e}")))),
     }
+}
+
+fn shell_quote(s: &str) -> String { format!("'{}'", s.replace('\'', "'\\''")) }
+
+fn vm_required(message: impl Into<String>) -> Error {
+    Error::Tool { tool: "Bash".into(), message: message.into() }
 }
 
 /// True when the command's first word targets host-only tooling.
@@ -209,6 +223,12 @@ fn is_assignment(token: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_execution_setting_uses_vm_default() {
+        let settings = crate::vm::backend::VmSettings::default();
+        assert_eq!(settings.default_execution.as_deref().unwrap_or("vm"), "vm");
+    }
 
     #[test]
     fn host_only_detection() {

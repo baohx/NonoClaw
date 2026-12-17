@@ -37,7 +37,28 @@ pub const DEFAULT_MODEL: &str = "claude-sonnet-4-5-20250929";
 pub const DEFAULT_MAX_TURNS: u32 = 99_999;
 pub const DEFAULT_MAX_TOKENS: u32 = 8192;
 pub const DEFAULT_COMPACT_THRESHOLD: usize = 150_000;
-const COMPACT_SAFETY_MARGIN: usize = 2048;
+pub const COMPACT_SAFETY_MARGIN: usize = 2048;
+
+/// An explicit threshold may tighten but never consume the response reserve.
+pub fn compact_limit(window: Option<usize>, output: u32, requested: Option<usize>) -> usize {
+    let safe = window.map(|w| {
+        w.saturating_sub(output as usize)
+            .saturating_sub(COMPACT_SAFETY_MARGIN)
+            .max(1)
+    });
+    match (requested.filter(|n| *n > 0), safe) {
+        (Some(limit), Some(cap)) => limit.min(cap),
+        (limit, cap) => limit.or(cap).unwrap_or(DEFAULT_COMPACT_THRESHOLD),
+    }
+}
+
+#[test]
+fn compact_limit_preserves_headroom_and_tighter_user_limits() {
+    assert_eq!(compact_limit(Some(32768), 8192, Some(150000)), 22528);
+    assert_eq!(compact_limit(Some(32768), 8192, Some(12000)), 12000);
+    assert_eq!(compact_limit(None, 8192, None), 150000);
+    assert_eq!(compact_limit(Some(32768), 8192, Some(0)), 22528);
+}
 
 /// Shared settings metadata used by diagnostics, the Web Insight reference,
 /// and user-facing documentation. Values and credentials are never included.
@@ -212,7 +233,7 @@ pub fn config_reference() -> &'static [ConfigFieldReference] {
 
 /// A single settings source file's content. Unknown top-level fields are kept
 /// in `extra` so they can be diagnosed without discarding otherwise-valid data.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Serialize, Deserialize)]
 pub struct SettingsFile {
     pub model: Option<String>,
     #[serde(rename = "maxTurns")]
@@ -332,7 +353,7 @@ pub struct SettingsFile {
 }
 
 /// Jev (TypeSafe AI System One) integration settings.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Default, Serialize, Deserialize)]
 pub struct JevSettings {
     /// API key from console.typesafe.ai. Absent ⇒ Jev disabled.
     #[serde(rename = "apiKey", default)]
@@ -374,7 +395,7 @@ impl JevSettings {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ExecutableEntrySetting {
     #[serde(default)]
     pub path: Option<String>,
@@ -382,7 +403,7 @@ pub struct ExecutableEntrySetting {
     pub version: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RustExecutableSettings {
     #[serde(default)]
     pub rustc: Option<ExecutableEntrySetting>,
@@ -392,7 +413,7 @@ pub struct RustExecutableSettings {
     pub rustup: Option<ExecutableEntrySetting>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NodeExecutableSettings {
     #[serde(default)]
     pub node: Option<ExecutableEntrySetting>,
@@ -404,7 +425,7 @@ pub struct NodeExecutableSettings {
     pub corepack: Option<ExecutableEntrySetting>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PythonExecutableSettings {
     #[serde(default)]
     pub python: Option<ExecutableEntrySetting>,
@@ -414,7 +435,7 @@ pub struct PythonExecutableSettings {
     pub require_virtual_env: Option<bool>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ExecutableSettings {
     #[serde(default)]
     pub rust: Option<RustExecutableSettings>,
@@ -584,7 +605,7 @@ impl Default for SettingsFile {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum DocModelSetting {
     Full(DocModelConfig),
@@ -595,7 +616,7 @@ pub enum DocModelSetting {
 /// Seedance). These are asynchronous content-generation APIs, not chat
 /// models, so they live outside `models[]` and are consumed by the video
 /// service rather than the chat registry.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Serialize, Deserialize)]
 pub struct VideoModelProfile {
     /// Generation model ID sent to the provider (must be the versioned full
     /// name, e.g. `doubao-seedance-2-0-mini-260615`).
@@ -630,7 +651,7 @@ impl fmt::Debug for VideoModelProfile {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Serialize, Deserialize)]
 pub struct ModelProfile {
     pub name: String,
     #[serde(default)]
@@ -756,7 +777,7 @@ fn deserialize_roles<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Strin
     d.deserialize_any(RoleVisitor)
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Serialize, Deserialize)]
 pub struct DocModelConfig {
     pub provider: String,
     pub model: String,
@@ -813,13 +834,13 @@ impl DocModelConfig {
 
 /// Configuration for querying API balances from LLM providers.
 /// Each entry maps a provider key to its balance-check endpoint + credentials.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProviderBilling {
     /// Named provider billing entries (e.g. "kimi", "deepseek", "glm", "jiekou").
     pub providers: Option<HashMap<String, ProviderBillingEntry>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderBillingEntry {
     /// URL for the provider's balance/usage query endpoint.
     #[serde(rename = "balanceUrl")]
@@ -843,7 +864,7 @@ pub struct ProviderBalance {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PermissionsSection {
     #[serde(default)]
     pub allow: Option<Vec<String>>,
@@ -1475,15 +1496,7 @@ impl ResolvedConfig {
         let context_window = profile
             .and_then(|profile| profile.context_window)
             .or(self.settings.context_window);
-        let threshold = self
-            .settings
-            .compact_threshold
-            .or_else(|| {
-                context_window.map(|window| {
-                    window.saturating_sub(max_tokens as usize + COMPACT_SAFETY_MARGIN)
-                })
-            })
-            .unwrap_or(DEFAULT_COMPACT_THRESHOLD);
+        let threshold = compact_limit(context_window, max_tokens, self.settings.compact_threshold);
         (context_window, threshold)
     }
 
@@ -1530,15 +1543,13 @@ impl ResolvedConfig {
                 "contextWindow",
             );
         }
-        let compact_threshold_tokens = overrides
-            .compact_threshold
-            .or(self.settings.compact_threshold)
-            .or_else(|| {
-                context_window.map(|window| {
-                    window.saturating_sub(max_tokens as usize + COMPACT_SAFETY_MARGIN)
-                })
-            })
-            .unwrap_or(DEFAULT_COMPACT_THRESHOLD);
+        let compact_threshold_tokens = compact_limit(
+            context_window,
+            max_tokens,
+            overrides
+                .compact_threshold
+                .or(self.settings.compact_threshold),
+        );
         if overrides.compact_threshold.is_some() {
             set_scalar_source(&mut sources, "compactThreshold", overrides.source.clone());
         } else if self.settings.compact_threshold.is_none() && context_window.is_some() {
@@ -2444,6 +2455,18 @@ fn load_agent_profiles(resolved: &mut ResolvedConfig) {
     }
 }
 
+/// Validate an isolated draft without applying environment variables or launching tools.
+pub fn draft_diagnostics(settings: &SettingsFile) -> Vec<ConfigDiagnostic> {
+    let mut diagnostics = Vec::new();
+    validate_settings(
+        settings,
+        &ConfigEnvironment::capture(),
+        &BTreeMap::new(),
+        &mut diagnostics,
+    );
+    diagnostics
+}
+
 fn validate_settings(
     settings: &SettingsFile,
     environment: &ConfigEnvironment,
@@ -2456,6 +2479,15 @@ fn validate_settings(
             .and_then(|sources| sources.last())
             .cloned()
     };
+    if settings.compact_threshold == Some(0) {
+        diagnostics.push(ConfigDiagnostic::error(
+            "invalid_compact_threshold",
+            "compactThreshold must be greater than zero",
+            Some("compactThreshold".into()),
+            source("compactThreshold"),
+            "Use autoCompact=false to disable automatic compaction.",
+        ));
+    }
     if settings.chars_per_token == 0 {
         diagnostics.push(ConfigDiagnostic::error(
             "invalid_chars_per_token",

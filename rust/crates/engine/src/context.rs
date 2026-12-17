@@ -316,9 +316,6 @@ pub fn load_memory_prompt_with_partitions(
         return None;
     }
     let mem_dir = cwd.join(".nonoclaw/memory");
-    if !mem_dir.is_dir() {
-        return None;
-    }
 
     let mut buf = String::new();
     let beads = nonoclaw_tools::memory::load_beads(cwd);
@@ -349,12 +346,17 @@ pub fn load_memory_prompt_with_partitions(
         }
     }
 
-    if buf.chars().count() < total_chars && wiki_chars > 0 {
+    // Include framing in this partition so even tiny budgets preserve the
+    // space reserved for the project's own MEMORY.md.
+    const HEADER: &str = "## Knowledge Base (Wiki Index)\n\n";
+    const FOOTER: &str = "\n\n---\n\n";
+    let preview_limit = wiki_chars.saturating_sub(HEADER.len() + FOOTER.len());
+    if buf.chars().count() < total_chars && preview_limit > 0 {
         if let Some(wiki_index) = nonoclaw_tools::memory::load_wiki_index(cwd) {
-            let preview = truncate_chars(&wiki_index, wiki_chars);
-            buf.push_str("## Knowledge Base (Wiki Index)\n\n");
+            let preview = truncate_chars(&wiki_index, preview_limit);
+            buf.push_str(HEADER);
             buf.push_str(&preview);
-            buf.push_str("\n\n---\n\n");
+            buf.push_str(FOOTER);
         }
     }
 
@@ -782,10 +784,7 @@ mod tests {
 
     #[test]
     fn user_nonoclaw_md_loads_from_data_dir_root() {
-        let root = std::env::temp_dir().join(format!(
-            "nonoclaw-user-md-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let root = std::env::temp_dir().join(format!("nonoclaw-user-md-{}", uuid::Uuid::new_v4()));
         let data = root.join("data");
         let project = root.join("project");
         std::fs::create_dir_all(data.join(".nonoclaw/rules")).unwrap();

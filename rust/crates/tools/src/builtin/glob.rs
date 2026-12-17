@@ -60,6 +60,14 @@ impl Tool for GlobTool {
             .map(|p| ctx.environment.resolve_user_path(ctx.cwd, p))
             .unwrap_or_else(|| ctx.environment.effective_cwd(ctx.cwd));
 
+        if let Some(result) = crate::vm::workspace::run(ctx.cwd, json!({
+            "op": "glob", "base": crate::vm::workspace::project_path(ctx.cwd, input["path"].as_str().unwrap_or("."))?, "pattern": pattern
+        }), &CancellationToken::new()).await? {
+            let body = result["paths"].as_array().into_iter().flatten().filter_map(Value::as_str)
+                .map(|p| p.strip_prefix("/workspace/").unwrap_or(p)).collect::<Vec<_>>().join("\n");
+            return Ok(ToolResult::ok(if body.is_empty() { "No files matched.".into() } else { body }));
+        }
+
         let mut found = ctx.environment.glob(&base, pattern).await?;
 
         // Sort most-recent first; files with no mtime sort last.

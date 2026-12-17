@@ -107,6 +107,8 @@ enum OutputFormat {
     )
 )]
 struct Cli {
+    #[arg(long, hide = true, value_parser = ["schema", "validate", "wiki"])]
+    desktop_config: Option<String>,
     /// The prompt. If omitted, read from stdin.
     #[arg(help_heading = "Input & headless")]
     prompt: Vec<String>,
@@ -341,6 +343,9 @@ struct Cli {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Some(action) = cli.desktop_config.as_deref() {
+        return desktop_config(action);
+    }
     // `--print` is a preserved explicit-headless compatibility flag. All
     // non-server local invocations are headless, so reading it is sufficient.
     let _explicit_headless = cli.print;
@@ -510,7 +515,8 @@ async fn main() -> Result<()> {
         options.environment = Some(Arc::new(docker_env));
     }
 
-    let (context_window, compact_threshold_tokens) = resolved.model_budget(&model);
+    let context_window = options.context_window;
+    let compact_threshold_tokens = options.compact_threshold_tokens;
     tracing::info!(
         context_window,
         compact_threshold = compact_threshold_tokens,
@@ -854,7 +860,7 @@ fn handle_event(json: bool, envelope: &EventEnvelope) {
                 eprintln!("\n▶ {name}");
             }
         }
-        EngineEvent::ToolResult { id, ok, preview } => {
+        EngineEvent::ToolResult { id, ok, preview, .. } => {
             if json {
                 emit_json(&json!({"type":"tool_result","id":id,"ok":ok,"preview":preview}));
             } else {
@@ -953,4 +959,40 @@ fn usage_json(u: &Usage) -> serde_json::Value {
         "cache_creation_input_tokens": u.cache_creation_input_tokens,
         "cache_read_input_tokens": u.cache_read_input_tokens,
     })
+}
+
+/// Local-only integration for the isolated Electron preferences window.
+/// Never start project hooks, resolve credentials or contact a model here.
+fn desktop_config(action: &str) -> Result<()> {
+    use nonoclaw_engine::SettingsFile;
+    use nonoclaw_tools::vm::backend::VmSettings;
+    let output = match action {
+        "schema" => {
+            let mut schema = serde_json::to_value(schemars::schema_for!(SettingsFile))?;
+            schema["properties"]["vm"] = serde_json::to_value(schemars::schema_for!(VmSettings))?;
+            json!({"schema": schema, "reference": nonoclaw_engine::config_reference()})
+        }
+        "validate" => {
+            let value: serde_json::Value = serde_json::from_reader(std::io::stdin().lock())?;
+            let result: std::result::Result<SettingsFile, _> =
+                serde_path_to_error::deserialize(&value);
+            match result {
+                Err(e) => json!({"error": format!("字段类型不正确或缺少必填项 · {}", e.path())}),
+                Ok(_)
+                    if value.get("vm").is_some_and(|vm| {
+                        !vm.is_null() && serde_json::from_value::<VmSettings>(vm.clone()).is_err()
+                    }) =>
+                {
+                    json!({"error": "vm 参数类型不正确"})
+                }
+                Ok(settings) => {
+                    json!({"diagnostics": nonoclaw_engine::settings::draft_diagnostics(&settings)})
+                }
+            }
+        }
+        "wiki" => json!({"path": nonoclaw_tools::memory::ensure_wiki()?}),
+        _ => unreachable!(),
+    };
+    println!("{output}");
+    Ok(())
 }

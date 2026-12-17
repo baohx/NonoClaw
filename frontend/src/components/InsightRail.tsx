@@ -34,6 +34,7 @@ export default function InsightRail({ info, onOpen, onRefresh, onTrajectoryOpen,
   };
 
   const tools = info?.tools ?? [];
+  const diagnostics = info?.config_diagnostics ?? [];
   const builtin = tools.filter((t) => t.kind === "builtin");
   const mcpTools = tools.filter((t) => t.kind === "mcp");
 
@@ -56,7 +57,20 @@ export default function InsightRail({ info, onOpen, onRefresh, onTrajectoryOpen,
         </span>
       </div>
       <TechnicalTrace />
+      <ExecutionLocation />
       <div className="acc">
+        {!info && <div className="acc-empty">正在等待项目快照…</div>}
+        <Section id="limits" label="上下文与压缩" count={null} open={open.has("limits")} onToggle={toggle}>
+          <BudgetDetails info={info}/>
+        </Section>
+        <Section id="diagnostics" label="配置诊断" count={diagnostics.length} open={open.has("diagnostics")} onToggle={toggle}>
+          {info && diagnostics.length === 0 && <div className="acc-empty">没有配置诊断</div>}
+          {diagnostics.map((d,i) => <div className="insight-row" key={i}>
+            <strong>{d.severity} · {d.field || d.code}</strong>
+            <div>{d.message}</div><div>{d.suggestion}</div>
+            <div className="insight-row__meta">{[d.source,d.related_source].filter(Boolean).join(" · ")}</div>
+          </div>)}
+        </Section>
         <Section
           id="xray"
           label="Context X-Ray"
@@ -112,7 +126,7 @@ export default function InsightRail({ info, onOpen, onRefresh, onTrajectoryOpen,
         >
           {(info?.mcp_servers.length ?? 0) === 0 ? (
             <div className="acc-empty">
-              none configured — add via settings.json <code>mcpServers</code> or --mcp-config
+              当前没有配置服务 · settings.json <code>mcpServers</code> or --mcp-config
             </div>
           ) : (
             info?.mcp_servers.map((s) => (
@@ -124,7 +138,7 @@ export default function InsightRail({ info, onOpen, onRefresh, onTrajectoryOpen,
                 <div className="insight-row__top">
                   <span className={`dot ${s.connected ? "on" : "bad"}`} />
                   <span className="insight-row__name">{s.name}</span>
-                  <span className="tag">{s.tool_count} tool{s.tool_count === 1 ? "" : "s"}</span>
+                  <span className="tag">{s.connected ? "已注册" : "未注册"} · {s.tool_count} tool{s.tool_count === 1 ? "" : "s"}</span>
                 </div>
                 <div className="insight-row__meta">$ {s.command}</div>
                 {s.config_source && (
@@ -137,6 +151,9 @@ export default function InsightRail({ info, onOpen, onRefresh, onTrajectoryOpen,
 
         <ModelsSection open={open.has("models")} onToggle={() => toggle("models")} send={send} />
 
+        <Section id="wiki" label="全局知识库" count={info?.wiki_pages ?? null} open={open.has("wiki")} onToggle={toggle}>
+          <div className="insight-row">统计带有效元数据的知识页，不含原始资料、目录和日志。项目记忆独立保存。</div>
+        </Section>
         <Section
           id="cache"
           label="Cache"
@@ -209,7 +226,7 @@ export default function InsightRail({ info, onOpen, onRefresh, onTrajectoryOpen,
 
         <Section
           id="extension-diagnostics"
-          label="Extension diagnostics"
+          label="扩展诊断与来源"
           count={info?.extension_diagnostics.length ?? 0}
           open={open.has("extension-diagnostics")}
           onToggle={toggle}
@@ -235,7 +252,12 @@ export default function InsightRail({ info, onOpen, onRefresh, onTrajectoryOpen,
           )}
           {(info?.extensions.length ?? 0) > 0 && (
             <div className="acc-empty" style={{ marginTop: 8 }}>
-              higher precedence wins; shadowed and failed sources remain visible for diagnosis
+              扩展来源与实际加载状态
+              {info?.extensions.map((item,i) => <div key={i} className="insight-row">
+                <strong>{item.kind} · {item.name} · {item.status}</strong>
+                <div title={item.source} className="insight-row__meta">{item.source}</div>
+                {item.shadowed_by && <div>被 {item.shadowed_by} 覆盖</div>}
+              </div>)}
             </div>
           )}
         </Section>
@@ -252,7 +274,7 @@ export default function InsightRail({ info, onOpen, onRefresh, onTrajectoryOpen,
 
         <Section
           id="facts"
-          label="Memory facts"
+          label="项目记忆 · Facts"
           count={info?.facts.length ?? 0}
           open={open.has("facts")}
           onToggle={toggle}
@@ -368,18 +390,19 @@ function Section({
 }) {
   return (
     <div className="acc-section">
-      <button className="acc-head" onClick={() => onToggle(id)}>
+      <div className="section-heading"><button className="acc-head" aria-expanded={open} onClick={() => onToggle(id)}>
         <span className="acc-head__caret">{open ? "▾" : "▸"}</span>
         <span className="acc-head__label">{label}</span>
         {count !== null && (
           <span className={`acc-head__count${count === 0 ? " zero" : ""}`}>{count}</span>
         )}
+        </button>
         {headerExtra && (
           <span className="acc-head__extra" onClick={(e) => e.stopPropagation()}>
             {headerExtra}
           </span>
         )}
-      </button>
+      </div>
       {open && <div className="acc-body">{children}</div>}
     </div>
   );
@@ -406,7 +429,7 @@ function ToolRow({ t }: { t: ToolInfo }) {
       {t.description && !open && <div className="insight-row__meta">{t.description}</div>}
       {open && (
         <div className="schema">
-          {t.prompt_preview && (
+          {t.prompt_preview && t.prompt_preview !== "[tool prompt hidden]" && (
             <>
               <div className="schema__label">prompt</div>
               <div className="schema__prompt">{t.prompt_preview}</div>
@@ -601,7 +624,7 @@ function ModelsSection({ open, onToggle, send }: { open: boolean; onToggle: () =
     .filter((h) => /^(ocr|video) · /.test(h.name))
     .sort((a, b) => a.name.localeCompare(b.name));
 
-  if (models.length === 0) return null;
+
   return (
     <Section id="models" label="Models" count={models.length + auxServices.length} open={open} onToggle={onToggle}
       headerExtra={
@@ -618,17 +641,15 @@ function ModelsSection({ open, onToggle, send }: { open: boolean; onToggle: () =
       }
     >
       <div className="acc-body">
+        {models.length === 0 && <div className="acc-empty">当前模型 · {active || projectInfo?.model || "—"}</div>}
+        {balances.filter(b => !b.ok).map(b => <div key={b.provider} className="acc-empty">{b.provider} · 余额暂不可用</div>)}
         {models.map((m) => {
           const prov = providerForModel.get(m.name);
           const bal = prov ? balanceMap.get(prov) : undefined;
           const h = health[m.name];
           const isActive = m.name === active;
-          // Dot color: active keeps its green "on"; others show probe outcome
-          // (blue = ok + latency, red = fail, faint = untested).
-          const dotClass = isActive ? "on" : h ? (h.ok ? "probe-ok" : "bad") : (checking ? "probe-pending" : "off");
-          const dotTitle = isActive
-            ? "active model"
-            : h
+          const dotClass = h ? (h.ok ? "probe-ok" : "bad") : (checking ? "probe-pending" : "off");
+          const dotTitle = h
               ? (h.ok ? `连通 · ${h.latency_ms}ms` : `失败 · ${h.error || "unknown"}`)
               : (checking ? "排队测速中…" : "未测速");
           return (
@@ -638,7 +659,7 @@ function ModelsSection({ open, onToggle, send }: { open: boolean; onToggle: () =
               <span className="insight-row__name">{m.label || m.name}</span>
               {isActive && <span className="tag mcp">active</span>}
               {prov && <span className="tag">{prov}</span>}
-              {h?.ok && !isActive && <span className="tag" title={dotTitle}>{h.latency_ms}ms</span>}
+              {h?.ok && <span className="tag" title={dotTitle}>{h.latency_ms}ms</span>}
               {h && !h.ok && h.error && (
                 <span className="tag" style={{ color: "var(--rose)" }} title={h.error}>
                   {/^HTTP (\d+)/.exec(h.error)?.[1] ?? "fail"}
@@ -693,7 +714,7 @@ function CacheSection() {
   const cacheRead = useStore((s) => s.cacheReadTokens);
   const cacheWrite = useStore((s) => s.cacheWriteTokens);
 
-  if (input <= 0 && output <= 0) {
+  if (input + output + cacheRead + cacheWrite === 0) {
     return (
       <div className="cache">
         <div className="cache__empty">
@@ -718,7 +739,7 @@ function CacheSection() {
       <div className="cache__head">
         <span className="cache__head-label">session totals</span>
         <span className={`cache__pct${hitRate === 0 ? " zero" : ""}`}>
-          {hitRate.toFixed(1)}% hit
+          {base ? hitRate.toFixed(1) + "% hit" : "—"}
         </span>
       </div>
       <div className="cache__bar">
@@ -738,7 +759,7 @@ function CacheSection() {
         </span>
       </div>
       <div className="insight-row__meta" style={{ marginTop: 2 }}>
-        in {fmt(input)} · out {fmt(output)} · cache r/w {fmt(cacheRead)}/{fmt(cacheWrite)}
+        总计 {fmt(base + output)} · 输入 {fmt(base)} · 输出 {fmt(output)}
       </div>
     </div>
   );
@@ -899,6 +920,30 @@ function ConfigRef({ items }: { items: { name: string; description: string }[] }
 
 // ── Project summary (reads live session/token state from the store) ──────────
 
+
+function ExecutionLocation() {
+  const entries = useStore((s) => s.traceEntries);
+  const recent = entries.filter((entry) => entry.kind === "tool_result" && entry.details.execution_location).slice(-12).reverse();
+  const counts = recent.reduce<Record<string, number>>((all, entry) => {
+    const location = String(entry.details.execution_location);
+    all[location] = (all[location] ?? 0) + 1;
+    return all;
+  }, {});
+  return (
+    <div className="technical-trace execution-location">
+      <div className="technical-trace__head"><span>执行位置</span><span className="tag">最近 {recent.length} 次</span></div>
+      <div className="technical-trace__summary">
+        {Object.entries(counts).map(([location, count]) => <span key={location}>{location.toUpperCase()} {count}</span>)}
+        {recent.length === 0 && <span>等待工具执行</span>}
+      </div>
+      {recent.slice(0, 4).map((entry) => <div className="technical-trace__row" key={entry.id}>
+        <span>{String(entry.details.execution_location).toUpperCase()}</span>
+        <span>{entry.summary}</span>
+      </div>)}
+    </div>
+  );
+}
+
 function SystemSection({ info }: { info: ProjectInfo | null }) {
   const system = info?.system;
   if (!system) return <div className="acc-empty">runtime probe has not completed</div>;
@@ -952,7 +997,7 @@ function SystemSection({ info }: { info: ProjectInfo | null }) {
 
 function ProjectKv({ info }: { info: ProjectInfo | null }) {
   const sessionId = useStore((s) => s.sessionId);
-  const inputTokens = useStore((s) => s.inputTokens);
+  const inputTokens = useStore((s) => s.inputTokens + s.cacheReadTokens + s.cacheWriteTokens);
   const outputTokens = useStore((s) => s.outputTokens);
   const cwd = info?.cwd ?? "—";
   const proxy = info?.proxy;
@@ -967,6 +1012,12 @@ function ProjectKv({ info }: { info: ProjectInfo | null }) {
         </span>
       </div>
       <div className="kv__row">
+        <span className="kv__k">model</span><span className="kv__v">{info?.model ?? "—"}</span>
+      </div>
+      <div className="kv__row">
+        <span className="kv__k">视频任务</span><span className="kv__v">{info?.video_tasks_in_flight ?? "—"}</span>
+      </div>
+      <div className="kv__row">
         <span className="kv__k">window</span>
         <span className="kv__v">
           {info?.context_window ? `${info.context_window.toLocaleString()} tok` : "—"}
@@ -975,7 +1026,7 @@ function ProjectKv({ info }: { info: ProjectInfo | null }) {
       <div className="kv__row">
         <span className="kv__k">compact at</span>
         <span className="kv__v">
-          {info?.compact_threshold.toLocaleString()} tok
+          {info?.runtime_budget?.auto === false ? "已关闭" : info ? info.compact_threshold.toLocaleString() + " tok" : "—"}
         </span>
       </div>
       <div className="kv__row">
@@ -1024,4 +1075,29 @@ function ProjectKv({ info }: { info: ProjectInfo | null }) {
       )}
     </div>
   );
+}
+
+const limitNames: Record<string,string> = {
+  systemPromptTokens:"系统提示",toolSchemaTokens:"工具定义",skillIndexTokens:"技能索引",
+  projectRulesTokens:"项目规则",memoryTokens:"记忆总额",memoryBeadsTokens:"任务记忆",
+  memoryFactsTokens:"事实记忆",memoryWikiTokens:"知识库",memoryIndexTokens:"记忆索引",
+  gitTokens:"Git",singleToolResultTokens:"单次工具结果",historyTokens:"历史配置上限",attachmentTokens:"附件",
+};
+function BudgetDetails({info}: {info:ProjectInfo | null}) {
+  const b = info?.runtime_budget;
+  if (!b || !info) return <div className="acc-empty">暂无运行预算</div>;
+  const rows: [string, string | number][] = [
+    ["当前模型",info.model],["上下文窗口",info.context_window ?? "未声明"],["输出上限",b.output],
+    ["自动压缩",b.auto ? "开启" : "关闭"],["总量预压缩 / 强制",b.prefire.toLocaleString()+" / "+info.compact_threshold.toLocaleString()],
+    ["历史预压缩 / 强制",b.historyPrefire.toLocaleString()+" / "+b.history.toLocaleString()],
+    ["摘要模型",b.model],["摘要输出上限",b.summaryOutput],["保留最近轮数",b.keep],
+    ["微压缩 / 裁剪（超过）",b.micro+" / "+b.prune+" 字符"],["保护区 / 区外老化距离",b.recent+" / "+b.aging+" 条"],
+    ["字符 / token",b.charsPerToken],["预算 / 提示",b.mode+" / "+b.profile],["技能披露",b.disclosure],
+    ...Object.entries(b.limits).map(([k,v]): [string,number]=>[limitNames[k] ?? k,v]),
+  ];
+  return <div className="kv">
+    <div className="acc-empty">预算单位为 token。{b.auto ? "总量或历史任一达到阈值即进入对应阶段。" : "自动压缩已关闭，以下为配置值。"}微压缩保护最近消息，老化距离从保护区边界计算。历史发送上限仍生效。</div>
+    {rows.map(([key,value])=><div className="kv__row" key={key}><span className="kv__k">{key}</span>
+      <span className="kv__v" title={String(value)}>{value.toLocaleString()}</span></div>)}
+  </div>;
 }

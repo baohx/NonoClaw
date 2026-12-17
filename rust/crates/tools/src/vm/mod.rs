@@ -20,6 +20,7 @@ pub mod qemu;
 pub mod ssh;
 pub mod tools;
 pub mod usage;
+pub mod workspace;
 
 pub use backend::{
     guest_ip_for, instances_dir, load_vm_settings, same_dir, scan_instances, vm_root, VmBackend,

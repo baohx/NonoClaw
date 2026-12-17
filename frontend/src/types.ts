@@ -50,6 +50,7 @@ export interface EngineEvent {
   input?: unknown;
   ok?: boolean;
   preview?: string;
+  execution_location?: "vm" | "host" | "blocked" | "fallback";
   removed?: number;
   kept?: number;
   tokens_before?: number;
@@ -490,7 +491,16 @@ export interface RuntimeProbeReport {
     suggestion: string | null;
   };
 }
+export interface RuntimeBudget {
+  auto: boolean; model: string; mode: string; profile: string; disclosure: string;
+  summaryOutput: number; output: number; charsPerToken: number;
+  prefire: number; history: number; historyPrefire: number; limits: Record<string, number>;
+  micro: number; recent: number; aging: number; prune: number; keep: number;
+}
+
 export interface ProjectInfo {
+  runtime_budget?: RuntimeBudget;
+  wiki_pages?: number;
   cwd: string;
   model: string;
   tools: ToolInfo[];

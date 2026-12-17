@@ -7,6 +7,7 @@ license.workspace = true
 description = "Agentic query loop, system prompt assembly, and context for NonoClaw"
 
 [dependencies]
+schemars = { workspace = true }
 nonoclaw-core = { workspace = true }
 nonoclaw-api = { workspace = true }
 nonoclaw-tools = { workspace = true }

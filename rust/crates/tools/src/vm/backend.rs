@@ -266,17 +266,15 @@ pub struct VmSettings {
     /// is injected into the system prompt as policy, not hard-enforced; host
     /// tools stay available and host write operations still require approval.
     pub default_execution: Option<String>,
+    /// Project workspace policy: shared NFS or isolated guest copy.
+    pub workspace_mode: Option<String>,
 }
 
 pub fn load_vm_settings() -> VmSettings {
-    // Same convention as engine's `nonoclaw_config_dir`: `<cwd>/.nonoclaw/`
-    // then `~/.nonoclaw/` (tools crate keeps it simple: home layer only,
-    // engine merges project layer on top).
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let Some(home) = home else {
+    let Some(home) = nonoclaw_core::nonoclaw_data_dir() else {
         return VmSettings::default();
     };
-    let path = home.join(".nonoclaw/settings.json");
+    let path = home.join("settings.json");
     let Ok(raw) = fs::read_to_string(path) else {
         return VmSettings::default();
     };

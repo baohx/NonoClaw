@@ -25,7 +25,7 @@ impl TokenMode {
 }
 
 /// Partial per-partition token limits as represented in settings files.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextBudgetSettings {
     #[serde(rename = "systemPromptTokens", default)]
     pub system_prompt_tokens: Option<usize>,
@@ -105,7 +105,8 @@ impl ContextBudgetSettings {
 /// Fully resolved limits used by the engine. Values are in estimated tokens;
 /// conversion to character caps happens at the final payload boundary using
 /// the active model's `charsPerToken` value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ContextBudget {
     pub system_prompt_tokens: usize,
     pub tool_schema_tokens: usize,

@@ -496,6 +496,9 @@ function createWindow(url) {
   });
 
   const appOrigin = new URL(url).origin;
+  const env = PORTABLE_ROOT ? portableBackendEnv(resolvePortableHome()) : backendEnv();
+  const configHome = env.NONOCLAW_HOME || path.join(env.HOME || app.getPath("home"), ".nonoclaw");
+  require("./preferences/window.cjs")(win, appOrigin, resolveNonoclawBin(), env, configHome);
   win.webContents.on("will-navigate", (event, target) => {
     try {
       if (new URL(target).origin === appOrigin) return;
