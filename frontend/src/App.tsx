@@ -1,3 +1,4 @@
+import { openDesktop } from "./desktop";
 import "./desktop.css";
 import { Icon } from "./components/Icon";
 import { useRef, useEffect, useLayoutEffect, useCallback, useState } from "react";
@@ -436,6 +437,10 @@ export default function App() {
               <button onClick={() => setWorkspace(!workspace)}>
                 <Icon name={workspace ? "back" : "files"}/>{workspace ? "返回对话" : "文件与 Git"}
               </button>
+              {window.nonoDesktop && <>
+                <button onClick={() => openDesktop("wiki")} title="在 Obsidian 中打开全局知识库"><Icon name="book"/>知识库</button>
+                <button onClick={() => openDesktop("settings")}><Icon name="settings"/>全局设置</button>
+              </>}
             </nav>
             {workspace && <>
               <div className={`rail__files${railSections.files ? "" : " rail__files--collapsed"}`}>

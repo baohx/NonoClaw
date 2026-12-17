@@ -76,6 +76,25 @@ impl Tool for EditTool {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
+        let mut remote_edit = json!({
+            "op": "edit", "path": crate::vm::workspace::project_path(ctx.cwd, file_path)?,
+            "old_string": input["old_string"].as_str().unwrap_or_default(),
+            "new_string": new_string, "replace_all": input["replace_all"].as_bool().unwrap_or(false)
+        });
+        if let Some(target_hash) = input["hash_line"].as_str() {
+            let snapshot = crate::vm::workspace::run(ctx.cwd, json!({
+                "op": "read", "path": crate::vm::workspace::project_path(ctx.cwd, file_path)?, "offset": 1, "limit": 2000
+            }), &cancel).await?.ok_or_else(|| Error::Tool { tool: "VmWorkspace".into(), message: "VM workspace is required for hash_line edits".into() })?;
+            let raw = snapshot["raw"].as_str().unwrap_or_default();
+            let index = raw.lines().position(|line| hash_line(line) == target_hash).ok_or_else(|| Error::Tool {
+                tool: "Edit".into(), message: format!("hash_line '{target_hash}' not found. Re-read the file to get current line hashes.")
+            })?;
+            remote_edit["line_index"] = serde_json::json!(index);
+        }
+        if let Some(result) = crate::vm::workspace::run(ctx.cwd, remote_edit, &cancel).await? {
+            if !result["ok"].as_bool().unwrap_or(false) { return Ok(ToolResult::error(result["error"].as_str().unwrap_or("VM edit failed"))); }
+            return Ok(ToolResult::ok(format!("Successfully edited {} [vm]", path.display())));
+        }
 
         let bytes = ctx.environment.read_bytes(&path).await?;
         let content = String::from_utf8(bytes).map_err(|e| Error::Tool {

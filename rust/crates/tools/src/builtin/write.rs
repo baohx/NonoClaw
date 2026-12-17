@@ -8,6 +8,8 @@ use tokio_util::sync::CancellationToken;
 use crate::builtin::read::require_str;
 use crate::tool::{Tool, ToolCtx, ToolResult};
 
+fn hex_content(value: &str) -> String { value.as_bytes().iter().map(|b| format!("{b:02x}")).collect() }
+
 const PROMPT: &str = "Writes a file to the local filesystem.\n\nUsage:\n- This tool will overwrite the existing file if there is one at the provided path.\n- If this is an existing file, you MUST use the Read tool first to read the file's contents. This tool will fail if you did not read the file first.\n- Prefer the Edit tool for modifying existing files — it only sends the diff. Only use this tool to create new files or for complete rewrites.\n- NEVER create documentation files (*.md) or README files unless explicitly requested by the User.\n- Only use emojis if the user explicitly requests it. Avoid writing emojis to files unless asked.";
 
 pub struct WriteTool;
@@ -63,6 +65,13 @@ impl Tool for WriteTool {
 
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
+        }
+        if let Some(result) = crate::vm::workspace::run(ctx.cwd, json!({
+            "op": "write", "path": crate::vm::workspace::project_path(ctx.cwd, file_path)?,
+            "content": hex_content(content)
+        }), &cancel).await? {
+            if !result["ok"].as_bool().unwrap_or(false) { return Ok(ToolResult::error(result["error"].as_str().unwrap_or("VM write failed"))); }
+            return Ok(ToolResult::ok(format!("Successfully wrote {} bytes to {} [vm]", content.len(), path.display())));
         }
 
         ctx.environment

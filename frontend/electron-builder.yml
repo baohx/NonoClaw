@@ -16,6 +16,7 @@ files:
   - dist/**/*
   - desktop/main.cjs
   - desktop/preload.cjs
+  - desktop/preferences/**/*
 
 extraResources:
   # nonoclaw binary → resources/nonoclaw/bin/

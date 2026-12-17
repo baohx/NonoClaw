@@ -248,6 +248,17 @@ function xrayAndUsageRealTime(): void {
   assert(xray !== null && xray.kind === "token_budget_breakdown", "xrayBudget captures the breakdown");
   assert(Array.isArray(xray.system) && xray.system.length === 1, "xrayBudget keeps verbatim arrays");
 
+  dispatchServerMessage({
+    type: "event", protocol_version: 1, run_id: "run-x", session_id: "session-1",
+    session_revision: 1, sequence: 2,
+    event: { ...xray, estimated_tokens: 53, messages_chars: 102,
+      system: [{ name: "provider_request_system", chars: 80, estimated_tokens: 20 }] },
+  });
+  const updated = useStore.getState().xrayBudget;
+  assert(updated?.estimated_tokens === 53 && updated.system?.[0].name === "base_prompt",
+    "provider payload updates counts without losing matching system details");
+  useStore.getState().clearTrace();
+  assert(useStore.getState().xrayBudget === null, "clearing trace also resets the budget");
   // usage_updated: cumulative total overwrites the counters.
   dispatchServerMessage({
     type: "event",
@@ -255,7 +266,7 @@ function xrayAndUsageRealTime(): void {
     run_id: "run-x",
     session_id: "session-1",
     session_revision: 1,
-    sequence: 2,
+    sequence: 3,
     event: {
       kind: "usage_updated",
       turn: 1,
@@ -279,7 +290,7 @@ function xrayAndUsageRealTime(): void {
     run_id: "run-x",
     session_id: "session-1",
     session_revision: 1,
-    sequence: 3,
+    sequence: 4,
     event: {
       kind: "usage_updated",
       turn: 2,

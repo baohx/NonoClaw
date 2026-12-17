@@ -82,6 +82,8 @@ pub enum RunEvent {
         id: String,
         ok: bool,
         preview: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        execution_location: Option<String>,
     },
     AssistantDone {
         text: String,

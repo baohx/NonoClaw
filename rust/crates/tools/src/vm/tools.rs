@@ -480,17 +480,17 @@ impl Tool for VmExecTool {
         }
         // The project is NFS-mounted at /workspace when the host exported it, so
         // land there by default; fall back to root's home if the mount failed.
+        let isolated = load_vm_settings().workspace_mode.as_deref() == Some("isolated");
+        if isolated { super::workspace::sync_in(ctx.cwd, &inst).await?; }
+        let workdir = if isolated { super::workspace::workspace_root(ctx.cwd) } else { super::firecracker::WORKSPACE_MOUNT.to_string() };
         let cmdline = format!(
             "bash -lc {}",
-            shell_quote(&format!(
-                "cd {} 2>/dev/null || true\n{command}",
-                super::firecracker::WORKSPACE_MOUNT
-            ))
+            shell_quote(&format!("cd {} 2>/dev/null || true\n{command}", workdir))
         );
-        match ssh::exec(ctx.cwd, &inst, &cmdline, timeout_ms / 1000).await {
-            Ok((code, out)) => Ok(ToolResult::ok(format!(
-                "[exit {code}]\n{out}"
-            ))),
+        let result = ssh::exec(ctx.cwd, &inst, &cmdline, timeout_ms / 1000).await;
+        if isolated { let _ = super::workspace::sync_out(ctx.cwd, &inst).await; }
+        match result {
+            Ok((code, out)) => Ok(ToolResult::ok(format!("[exit {code}]\n{out}"))),
             Err(e) => Ok(ToolResult::error(e)),
         }
     }

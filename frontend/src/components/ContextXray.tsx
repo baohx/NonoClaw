@@ -32,23 +32,23 @@ function SectionList({ title, comps, color, charsPerToken }: {
     () => [...comps].sort((a, b) => b.chars - a.chars || a.name.localeCompare(b.name)),
     [comps]
   );
-  const total = sorted.reduce((s, c) => s + c.chars, 0) || 1;
+  const total = sorted.reduce((s, c) => s + c.chars, 0);
   return (
     <div className="xray-section">
       <div className="xray-section__head">
         <span className="xray-section__dot" style={{ background: color }} />
         <strong>{title}</strong>
         <span className="xray-section__sum">
-          {compact(total)} chars ≈ {compact(Math.round(total / (charsPerToken || 4)))} tok
+          {compact(total)} chars ≈ {compact(Math.ceil(total / (charsPerToken || 4)))} tok
         </span>
       </div>
       {sorted.map((c) => {
-        const pct = (c.chars / total) * 100;
+        const pct = total ? (c.chars / total) * 100 : 0;
         return (
           <div key={c.name} className="xray-row" title={`${c.name}: ${c.chars} chars`}>
             <span className="xray-row__name">{c.name}</span>
             <span className="xray-row__bar">
-              <span className="xray-row__fill" style={{ width: `${Math.max(pct, 0.5)}%`, background: color }} />
+              <span className="xray-row__fill" style={{ width: `${pct ? Math.max(pct, 0.5) : 0}%`, background: color }} />
             </span>
             <span className="xray-row__val">{compact(c.chars)}</span>
           </div>
@@ -118,7 +118,7 @@ export default function ContextXray() {
   return (
     <div className="xray-root">
       <div className="xray-total">
-        <span>合计 {compact(grand)} chars ≈ {compact(budget.estimated_tokens ?? Math.round(grand / cpt))} tokens</span>
+        <span>合计 {compact(grand)} chars ≈ {compact(budget.estimated_tokens ?? Math.ceil(grand / cpt))} tokens</span>
         <span className="xray-total__legend">
           {(["system", "tools", "messages"] as const).map((g) => (
             <span key={g}>

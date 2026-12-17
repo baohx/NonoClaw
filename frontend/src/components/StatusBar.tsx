@@ -1,3 +1,4 @@
+import { openDesktop } from "../desktop";
 import { toggleTheme, useTheme } from "../theme";
 import { sessionLabel } from "../sessionLabel";
 import { useEffect, useRef, useState } from "react";
@@ -28,7 +29,7 @@ export default function StatusBar({ onNew, onOpenSessions, onShowQr, onWorkspace
   const compacting = useStore(s => s.compacting);
   const mobile = useStore(s => s.hasMobileAccessToken);
   const hidden = useStore(s => s.toolsHidden);
-  const tokens = useStore(s => s.inputTokens + s.outputTokens);
+  const tokens = useStore(s => s.inputTokens + s.cacheReadTokens + s.cacheWriteTokens + s.outputTokens);
   const state = useStore.getState;
   useEffect(() => {
     if (!open) return;
@@ -71,6 +72,11 @@ export default function StatusBar({ onNew, onOpenSessions, onShowQr, onWorkspace
         <button onClick={() => state().setShowVmScreen(true)}><Icon name="screen"/>虚拟机屏幕</button>
         <button onClick={() => state().setShowVideoStudio(true)}><Icon name="video"/>视频工作室</button>
         {mobile && <button onClick={onShowQr}><Icon name="phone"/>手机连接</button>}
+        {window.nonoDesktop && <>
+          <hr/>
+          <button onClick={() => openDesktop("wiki")}><Icon name="book"/>知识库</button>
+          <button onClick={() => openDesktop("settings")}><Icon name="settings"/>全局设置</button>
+        </>}
         <hr/><small>本次会话 · {tokens.toLocaleString()} tokens</small>
       </div>}
     </div>

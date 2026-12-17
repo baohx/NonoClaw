@@ -701,15 +701,56 @@ pub fn strip_frontmatter(s: &str) -> String {
 
 // ── Wiki (LLM Wiki — Karpathy-style structured knowledge) ──────────────────
 
-/// A structured wiki page in `.nonoclaw/wiki/`.
+/// Only Wiki is shared. Facts, beads and session transcripts remain project-local.
+pub fn wiki_root() -> std::io::Result<std::path::PathBuf> {
+    nonoclaw_core::nonoclaw_data_dir()
+        .map(|p| p.join("wiki"))
+        .ok_or_else(|| std::io::Error::other("No NonoClaw home directory"))
+}
+
+pub fn ensure_wiki() -> std::io::Result<std::path::PathBuf> {
+    let root = wiki_root()?;
+    initialize_wiki(&root)?;
+    Ok(root)
+}
+
+fn initialize_wiki(root: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+    for folder in [
+        ".obsidian",
+        "raw",
+        "sources",
+        "concepts",
+        "entities",
+        "comparisons",
+        "decisions",
+    ] {
+        std::fs::create_dir_all(root.join(folder))?;
+    }
+    for (name, body) in [
+        ("index.md", "# 全局知识库\n\n[[WIKI|维护规范]] · [[log|更新日志]]\n\n## 来源\n\n## 概念与实体\n\n## 比较与决策\n"),
+        ("log.md", "# 更新日志\n"),
+        ("WIKI.md", "# 知识库维护规范\n\n原始材料保存在 raw/，不要改写。每次导入先检索已有笔记，再生成 sources/ 来源摘要和 concepts/、entities/、comparisons/、decisions/ 主题页。记录可追溯的引用、冲突与不确定性，用 [[双链]] 连接相关页面。同步更新 index.md，按日期追加 log.md。查询时引用原始出处，定期运行 Memory wiki_lint。不要收录密钥、私密对话或未经授权的项目资料。\n\n页面示例\n\n```yaml\n---\ntitle: 页面标题\ntype: concept\ndomain: 领域\nsummary: 一句话摘要\nconfidence: medium\ntags: []\nsources: []\n---\n```\n"),
+    ] {
+        match std::fs::File::create_new(root.join(name)) {
+            Ok(mut file) => file.write_all(body.as_bytes())?,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// A Markdown note. Filename and body are not required YAML metadata.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WikiPage {
     /// Page filename without extension (used as slug for `[[links]]`).
+    #[serde(skip)]
     pub name: String,
     /// Human-readable title.
     pub title: String,
     /// Page type: concept, entity, comparison, decision, source.
-    #[serde(default)]
+    #[serde(default, rename = "type", alias = "page_type")]
     pub page_type: WikiType,
     /// Knowledge domain this page belongs to.
     #[serde(default)]
@@ -718,6 +759,7 @@ pub struct WikiPage {
     #[serde(default)]
     pub summary: String,
     /// Full markdown body.
+    #[serde(skip)]
     pub content: String,
     /// Confidence in the claims made.
     #[serde(default)]
@@ -771,9 +813,8 @@ impl WikiPage {
         Some(page)
     }
 
-    pub fn save(&self, cwd: &Path) -> std::io::Result<()> {
-        let dir = cwd.join(".nonoclaw/wiki");
-        std::fs::create_dir_all(&dir)?;
+    pub fn save(&self, _cwd: &Path) -> std::io::Result<()> {
+        let dir = ensure_wiki()?;
         let path = dir.join(format!("{}.md", sanitize_filename(&self.name)));
         let mut out = String::new();
         let fm = serde_yaml::to_string(&serde_json::to_value(self).unwrap_or_default())
@@ -789,9 +830,16 @@ impl WikiPage {
     }
 }
 
-/// Walk `.nonoclaw/wiki/**/*.md` recursively, parse each as a WikiPage.
+/// Legacy vaults remain available until a global vault is created.
+fn readable_wiki(cwd: &Path) -> std::path::PathBuf {
+    wiki_root()
+        .ok()
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| cwd.join(".nonoclaw/wiki"))
+}
+
 pub fn load_wiki_pages(cwd: &Path) -> Vec<WikiPage> {
-    let wiki_dir = cwd.join(".nonoclaw/wiki");
+    let wiki_dir = readable_wiki(cwd);
     walk_wiki(&wiki_dir)
 }
 
@@ -802,20 +850,27 @@ fn walk_wiki(dir: &Path) -> Vec<WikiPage> {
     let mut out = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_symlink() || entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        if kind.is_dir() && entry.file_name() != "raw" {
             out.append(&mut walk_wiki(&path));
-        } else if path.extension().and_then(|e| e.to_str()) == Some("md") {
+        } else if kind.is_file() && path.extension().and_then(|e| e.to_str()) == Some("md") {
             if let Some(page) = WikiPage::from_file(&path) {
                 out.push(page);
             }
         }
     }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
     out
 }
 
 /// Load `wiki/index.md` as plain text for context injection.
 pub fn load_wiki_index(cwd: &Path) -> Option<String> {
-    let path = cwd.join(".nonoclaw/wiki/index.md");
+    let path = readable_wiki(cwd).join("index.md");
     let raw = std::fs::read_to_string(&path).ok()?;
     let body = strip_frontmatter(&raw);
     if body.trim().is_empty() {
@@ -839,47 +894,48 @@ pub fn search_wiki<'a>(pages: &'a [WikiPage], query: &str, limit: usize) -> Vec<
     if terms.is_empty() {
         return pages.iter().take(limit).collect();
     }
-    let mut scored: Vec<(f64, &WikiPage)> = pages
+    let documents: Vec<_> = pages
         .iter()
         .map(|p| {
-            let text = format!(
-                "{} {} {} {} {}",
+            format!(
+                "{} {} {} {} {} {}",
                 p.name,
                 p.title,
+                p.domain,
                 p.summary,
                 p.content,
                 p.tags.join(" ")
             )
-            .to_lowercase();
-            let mut score = 0.0f64;
-            for term in &terms {
-                let count = text.matches(term.as_str()).count() as f64;
-                let df = pages
-                    .iter()
-                    .filter(|p2| {
-                        let t2 = format!(
-                            "{} {} {} {} {}",
-                            p2.name,
-                            p2.title,
-                            p2.summary,
-                            p2.content,
-                            p2.tags.join(" ")
-                        )
-                        .to_lowercase();
-                        t2.contains(term.as_str())
-                    })
-                    .count() as f64;
-                let idf = ((pages.len() as f64 + 1.0) / (df + 0.5)).ln();
-                score += count * idf;
-            }
-            match p.confidence {
-                Confidence::High => score *= 1.2,
-                Confidence::Low => score *= 0.8,
-                Confidence::Medium => {}
-            }
-            (score, p)
+            .to_lowercase()
         })
-        .filter(|(s, _)| *s > 0.0)
+        .collect();
+    let mut scores = vec![0.0; pages.len()];
+    for term in terms {
+        let counts: Vec<_> = documents
+            .iter()
+            .map(|text| text.matches(&term).count())
+            .collect();
+        let df = counts.iter().filter(|&&n| n > 0).count() as f64;
+        let idf = ((pages.len() as f64 + 1.0) / (df + 0.5)).ln();
+        for (score, count) in scores.iter_mut().zip(counts) {
+            *score += count as f64 * idf;
+        }
+    }
+    let mut scored: Vec<_> = scores
+        .into_iter()
+        .zip(pages)
+        .filter(|(score, _)| *score > 0.0)
+        .map(|(score, p)| {
+            (
+                score
+                    * match p.confidence {
+                        Confidence::High => 1.2,
+                        Confidence::Low => 0.8,
+                        Confidence::Medium => 1.0,
+                    },
+                p,
+            )
+        })
         .collect();
     scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
     scored.into_iter().take(limit).map(|(_, p)| p).collect()
@@ -1292,4 +1348,24 @@ mod tests {
         assert!(ctx.contains("Fix timeout"));
         assert!(ctx.contains("pip use tsinghua"));
     }
+}
+
+#[test]
+fn wiki_handles_obsidian_pages_and_preserves_existing_index() {
+    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    initialize_wiki(&root).unwrap();
+    std::fs::write(root.join("index.md"), "custom").unwrap();
+    initialize_wiki(&root).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("index.md")).unwrap(),
+        "custom"
+    );
+    let note = "---\ntitle: 知识库\ntype: source\n---\n原文";
+    std::fs::write(root.join("sources/note.md"), note).unwrap();
+    std::fs::write(root.join("raw/ignored.md"), note).unwrap();
+    let pages = walk_wiki(&root);
+    assert_eq!(pages.len(), 1);
+    assert_eq!(pages[0].page_type, WikiType::Source);
+    assert_eq!(search_wiki(&pages, "原文", 1)[0].name, "note");
+    std::fs::remove_dir_all(root).unwrap();
 }

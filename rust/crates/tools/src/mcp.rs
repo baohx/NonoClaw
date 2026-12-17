@@ -38,7 +38,7 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 const MCP_HTTP_PROTOCOL_VERSION: &str = "2025-03-26";
 
 /// One MCP server config entry.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Serialize, Deserialize)]
 pub struct McpServerConfig {
     #[serde(rename = "type", default = "default_stdio")]
     pub kind: String,
@@ -143,7 +143,9 @@ impl McpClient {
                 http: reqwest::Client::builder()
                     .timeout(CALL_TIMEOUT)
                     .build()
-                    .map_err(|e| Error::Config(format!("mcp server `{server_name}`: http client: {e}")))?,
+                    .map_err(|e| {
+                        Error::Config(format!("mcp server `{server_name}`: http client: {e}"))
+                    })?,
                 url: expand_placeholders(url),
                 headers: cfg
                     .headers
@@ -154,7 +156,8 @@ impl McpClient {
             }
         } else {
             let mut command = Command::new(expand_placeholders(&cfg.command));
-            let expanded_args: Vec<String> = cfg.args.iter().map(|a| expand_placeholders(a)).collect();
+            let expanded_args: Vec<String> =
+                cfg.args.iter().map(|a| expand_placeholders(a)).collect();
             command.args(&expanded_args);
             for (k, v) in &cfg.env {
                 command.env(k, expand_placeholders(v));
@@ -316,7 +319,9 @@ impl McpClient {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let req = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
         match &self.transport {
-            Transport::Stdio { writer, pending, .. } => {
+            Transport::Stdio {
+                writer, pending, ..
+            } => {
                 let (otx, orx) = oneshot::channel();
                 pending.lock().expect("pending lock").insert(id, otx);
                 let line = serde_json::to_string(&req).map_err(|e| Error::Tool {
@@ -352,13 +357,19 @@ impl McpClient {
                     }
                     Ok(Err(_)) => Err(Error::Tool {
                         tool: "MCP".into(),
-                        message: format!("server `{}` closed the response channel", self.server_name),
+                        message: format!(
+                            "server `{}` closed the response channel",
+                            self.server_name
+                        ),
                     }),
                     Err(_) => {
                         pending.lock().expect("pending lock").remove(&id);
                         Err(Error::Tool {
                             tool: "MCP".into(),
-                            message: format!("timeout calling `{method}` on `{}`", self.server_name),
+                            message: format!(
+                                "timeout calling `{method}` on `{}`",
+                                self.server_name
+                            ),
                         })
                     }
                 }
@@ -566,11 +577,8 @@ impl McpClient {
                 "method":"initialize",
                 "params": self.initialize_params()
             });
-            let init = tokio::time::timeout(
-                INIT_TIMEOUT,
-                self.http_post(&init_req, Some(init_id)),
-            )
-            .await;
+            let init =
+                tokio::time::timeout(INIT_TIMEOUT, self.http_post(&init_req, Some(init_id))).await;
             match init {
                 Ok(Ok(r)) => {
                     if let Some(sid) = r.session_id {
@@ -984,10 +992,9 @@ mod tests {
     #[test]
     fn config_deserializes_stdio_and_http_shapes() {
         // Legacy stdio shape: no type / url / headers.
-        let stdio: McpServerConfig = serde_json::from_str(
-            r#"{"command": "npx", "args": ["-y", "some-server"]}"#,
-        )
-        .expect("stdio shape");
+        let stdio: McpServerConfig =
+            serde_json::from_str(r#"{"command": "npx", "args": ["-y", "some-server"]}"#)
+                .expect("stdio shape");
         assert_eq!(stdio.kind, "stdio");
         assert_eq!(stdio.command, "npx");
         assert!(stdio.url.is_none());
@@ -999,7 +1006,10 @@ mod tests {
         .expect("http shape");
         assert_eq!(http.kind, "http");
         assert_eq!(http.url.as_deref(), Some("https://mcp.example.com/mcp"));
-        assert_eq!(http.headers.get("Authorization").map(String::as_str), Some("Bearer t"));
+        assert_eq!(
+            http.headers.get("Authorization").map(String::as_str),
+            Some("Bearer t")
+        );
         assert_eq!(http.command, ""); // url-only config needs no command
 
         // url alone (no type) also selects http.
@@ -1069,7 +1079,9 @@ mod tests {
         let init_count = std::sync::Arc::new(AtomicUsize::new(0));
         let init_counter = std::sync::Arc::clone(&init_count);
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
         let addr = listener.local_addr().expect("addr");
         let server = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.expect("accept");
@@ -1108,7 +1120,8 @@ mod tests {
 
                 let presented_sid = head_str.lines().find_map(|l| {
                     let (k, v) = l.split_once(':')?;
-                    k.eq_ignore_ascii_case("mcp-session-id").then(|| v.trim().to_string())
+                    k.eq_ignore_ascii_case("mcp-session-id")
+                        .then(|| v.trim().to_string())
                 });
 
                 if id.is_none() {
@@ -1180,7 +1193,8 @@ mod tests {
                         false,
                     ),
                 };
-                let sid_header = format!("Mcp-Session-Id: {}\r\n", session.as_deref().unwrap_or(""));
+                let sid_header =
+                    format!("Mcp-Session-Id: {}\r\n", session.as_deref().unwrap_or(""));
                 let head = if is_sse {
                     format!(
                         "HTTP/1.1 200 OK\r\n{sid_header}Content-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
@@ -1193,7 +1207,9 @@ mod tests {
                     )
                 };
                 sock.write_all(head.as_bytes()).await.expect("head");
-                sock.write_all(response_body.as_bytes()).await.expect("body");
+                sock.write_all(response_body.as_bytes())
+                    .await
+                    .expect("body");
             }
         });
 

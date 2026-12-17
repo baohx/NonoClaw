@@ -375,7 +375,7 @@ fn acp_update(event: &RunEvent) -> Option<Value> {
             "status": "in_progress",
             "rawInput": input,
         })),
-        RunEvent::ToolResult { id, ok, preview } => Some(json!({
+        RunEvent::ToolResult { id, ok, preview, .. } => Some(json!({
             "sessionUpdate": "tool_call_update",
             "toolCallId": id,
             "status": if *ok { "completed" } else { "failed" },
@@ -429,6 +429,7 @@ mod tests {
             id: "t1".into(),
             ok: true,
             preview: "out".into(),
+            execution_location: None,
         })
         .unwrap();
         assert_eq!(result["sessionUpdate"], "tool_call_update");

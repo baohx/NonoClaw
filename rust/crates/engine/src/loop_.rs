@@ -95,20 +95,6 @@ fn budget_component(
     }
 }
 
-fn estimate_provider_payload_tokens(
-    system_chars: usize,
-    tools_chars: usize,
-    messages_chars: usize,
-    message_count: usize,
-    chars_per_token: usize,
-) -> usize {
-    system_chars
-        .saturating_add(tools_chars)
-        .saturating_add(messages_chars)
-        .div_ceil(chars_per_token.max(1))
-        .saturating_add(message_count.saturating_mul(4))
-}
-
 /// Aggregate transcript sizes without retaining any message content.
 fn message_budget_components(
     messages: &[Message],
@@ -761,16 +747,20 @@ fn truncation_notice(is_length_limit: bool) -> &'static str {
     }
 }
 
+pub fn prefire_limit(limit: usize) -> usize {
+    limit - limit / 5
+}
+
 fn compaction_decision(
     total_tokens: usize,
     total_threshold: usize,
     history_tokens: usize,
     history_threshold: usize,
 ) -> (bool, bool) {
-    let force = total_tokens > total_threshold || history_tokens > history_threshold;
+    let force = total_tokens >= total_threshold || history_tokens >= history_threshold;
     let prefire = !force
-        && (total_tokens > total_threshold.saturating_mul(8) / 10
-            || history_tokens > history_threshold.saturating_mul(8) / 10);
+        && (total_tokens >= prefire_limit(total_threshold)
+            || history_tokens >= prefire_limit(history_threshold));
     (prefire, force)
 }
 
@@ -1101,9 +1091,7 @@ pub struct EngineOptions {
     /// agent profile declares a `model` override. `None` in unit tests and when
     /// no configuration was loaded; profile model overrides then fall back to
     /// the shared subagent client with a warning.
-    pub subagent_client_factory: Option<
-        Arc<dyn Fn(&str) -> Result<Arc<Client>> + Send + Sync>,
-    >,
+    pub subagent_client_factory: Option<Arc<dyn Fn(&str) -> Result<Arc<Client>> + Send + Sync>>,
     /// Chars-per-token divisor for the token estimator. Default 4 (Claude).
     /// DeepSeek / GLM tokenize Chinese text more aggressively — set to 2–3
     /// for better compact-threshold accuracy on those models.
@@ -1149,11 +1137,11 @@ impl EngineOptions {
         }
         if let Some(cw) = profile.context_window {
             self.context_window = Some(cw);
-            // Conservative: 75% of context window.  chars/token estimation is
-            // rough — the real token count can be 20-30% higher, especially
-            // with Chinese text or tool-heavy prompts.  The 25% margin absorbs
-            // estimation error before the API hard-rejects.
-            self.compact_threshold_tokens = cw * 3 / 4;
+            self.compact_threshold_tokens = crate::settings::compact_limit(
+                Some(cw),
+                self.max_tokens,
+                Some(self.compact_threshold_tokens),
+            );
         }
     }
 
@@ -1301,6 +1289,7 @@ struct EngineCache {
     /// Used as the primary compact-threshold signal; falls back to the
     /// chars/4 heuristic when zero (e.g. before the first turn).
     last_input_tokens: usize,
+    last_input_messages: usize,
     /// Message boundary where this run started: messages `[0, frozen_idx)`
     /// are sealed cross-run history. `apply_cache_breakpoints` places a
     /// cache breakpoint there and `micro_compact`/pruners must not rewrite
@@ -1359,6 +1348,8 @@ struct EngineCache {
     /// (compaction, micro-compact, prune, restore) calls
     /// `invalidate_message_char_cache` and the arrays rebuild lazily.
     history_chars: Vec<usize>,
+    // Model, number of counted messages, cumulative model token estimate.
+    history_estimate: (String, usize, usize),
 }
 
 impl EngineCache {
@@ -1398,9 +1389,30 @@ impl EngineCache {
         self.history_chars.push(prev + payload_message_chars(last));
     }
 
+    fn history_tokens(&mut self, model: &str, messages: &[Message]) -> usize {
+        let (previous, len, tokens) = &mut self.history_estimate;
+        if previous != model || *len > messages.len() {
+            model.clone_into(previous);
+            *len = 0;
+            *tokens = 0;
+        }
+        *tokens = tokens.saturating_add(estimate_total_for_model(
+            Some(model),
+            &messages[*len..],
+            0,
+            0,
+            1,
+        ));
+        *len = messages.len();
+        *tokens
+    }
+
     /// Invalidate after any non-append mutation (rewrite/replace/clear).
     fn invalidate_message_char_cache(&mut self) {
         self.history_chars.clear();
+        self.history_estimate = Default::default();
+        self.last_input_tokens = 0;
+        self.last_input_messages = 0;
     }
 
     /// A valid cache always holds exactly `len + 1` entries for the current
@@ -1466,6 +1478,7 @@ impl Default for EngineCache {
             total_usage: Usage::default(),
             cumulative_cost_usd: 0.0,
             last_input_tokens: 0,
+            last_input_messages: 0,
             frozen_idx: 0,
             pending_compact: None,
             pending_compact_msg_count: 0,
@@ -1478,6 +1491,7 @@ impl Default for EngineCache {
             tool_result_cache: std::collections::HashMap::new(),
             last_request: None,
             history_chars: Vec::new(),
+            history_estimate: Default::default(),
         }
     }
 }
@@ -1770,7 +1784,7 @@ impl QueryEngine {
         // run-start the seal forbids rewrites): oversized sealed results
         // would otherwise never be trimmed, and the rewrite happens at the
         // run boundary so the in-run prefix bytes stay stable.
-        {
+        if self.options.auto_compact {
             let (microd, micro_count) = crate::compact::micro_compact(&self.messages, 0);
             if micro_count > 0 {
                 if self
@@ -1943,13 +1957,14 @@ impl QueryEngine {
             .collect();
         let (messages_chars, message_components) =
             message_budget_components(&self.messages, self.options.chars_per_token);
-        let estimated_tokens = estimate_total_for_model(
-            Some(&self.options.model),
-            &self.messages,
-            system_chars,
-            tools_chars,
-            self.options.chars_per_token,
-        );
+        let estimated_tokens = self
+            .cache
+            .history_tokens(&self.options.model, &self.messages)
+            .saturating_add(
+                system_chars
+                    .saturating_add(tools_chars)
+                    .div_ceil(self.options.chars_per_token.max(1)),
+            );
         let skill_count = self
             .options
             .skills_manager
@@ -2469,25 +2484,35 @@ impl QueryEngine {
                         });
                     }
                 }
-                // Use the provider-reported last-turn input_tokens when available;
-                // falls back to the chars/4 heuristic for runs that haven't had
-                // a turn yet (e.g. initial compact check).
-                let mut est = if self.cache.last_input_tokens > 0 {
-                    self.cache.last_input_tokens
-                } else {
-                    estimate_total_for_model(
-                        Some(&self.options.model),
-                        &self.messages,
-                        system_chars,
-                        tools_chars,
-                        self.options.chars_per_token,
-                    )
-                };
-                let history_est = self
+                let body = self
                     .cache
-                    .history_chars_through(&self.messages)
-                    .div_ceil(chars_per_token)
-                    .saturating_add(self.messages.len().saturating_mul(4));
+                    .history_tokens(&self.options.model, &self.messages);
+                // The history projector enforces a second, character-based
+                // limit. Trigger before either representation overflows.
+                let history_est = body.max(
+                    self.cache
+                        .history_chars_through(&self.messages)
+                        .div_ceil(chars_per_token),
+                );
+                let fixed = system_chars
+                    .saturating_add(tools_chars)
+                    .div_ceil(chars_per_token);
+                let mut est = if self.cache.last_input_tokens > 0
+                    && self.cache.last_input_messages <= self.messages.len()
+                {
+                    // The previous prompt excludes its response and subsequent tool results.
+                    self.cache
+                        .last_input_tokens
+                        .saturating_add(estimate_total_for_model(
+                            Some(&self.options.model),
+                            &self.messages[self.cache.last_input_messages..],
+                            0,
+                            0,
+                            chars_per_token,
+                        ))
+                } else {
+                    fixed.saturating_add(body)
+                };
                 let (mut should_prefire, mut should_compact) = compaction_decision(
                     est,
                     self.options.compact_threshold_tokens,
@@ -2511,10 +2536,10 @@ impl QueryEngine {
                             tools_chars,
                             self.options.chars_per_token,
                         );
-                        let history_after = payload_history_chars(&pruned)
-                            .div_ceil(chars_per_token)
-                            .saturating_add(pruned.len().saturating_mul(4));
-                        let (_, still_force) = compaction_decision(
+                        let history_after = est_after
+                            .saturating_sub(fixed)
+                            .max(payload_history_chars(&pruned).div_ceil(chars_per_token));
+                        let (still_prefire, still_force) = compaction_decision(
                             est_after,
                             self.options.compact_threshold_tokens,
                             history_after,
@@ -2526,9 +2551,9 @@ impl QueryEngine {
                         // longer reflects this transcript, so clear it.
                         self.cache.last_input_tokens = 0;
                         pruned_results = pruned_count;
+                        should_prefire = still_prefire;
+                        should_compact = still_force;
                         if !still_force {
-                            should_prefire = false;
-                            should_compact = false;
                             on_event(&EngineEvent::Compacted {
                                 removed: 0,
                                 kept: self.messages.len(),
@@ -2536,9 +2561,8 @@ impl QueryEngine {
                                 tokens_after: est_after,
                                 pruned_results,
                             });
-                        } else {
-                            est = est_after;
                         }
+                        est = est_after;
                     }
                 }
                 // Pre-fire at 80% of either the model context threshold or the
@@ -2780,11 +2804,11 @@ impl QueryEngine {
                 message_budget_components(&request_messages, chars_per_token);
             on_event(&RunEvent::TokenBudgetBreakdown {
                 chars_per_token,
-                estimated_tokens: estimate_provider_payload_tokens(
+                estimated_tokens: estimate_total_for_model(
+                    Some(&self.options.model),
+                    &request_messages,
                     request_system_chars,
                     request_tools_chars,
-                    request_messages_chars,
-                    request_messages.len(),
                     chars_per_token,
                 ),
                 system_chars: request_system_chars,
@@ -3001,6 +3025,7 @@ impl QueryEngine {
             // the real prompt is ~120k under a high cache-hit turn — the
             // low-token compaction re-fire chain in run bbb95636), while
             // OpenAI-style `prompt_tokens` already embeds cached tokens.
+            self.cache.last_input_messages = self.messages.len();
             self.cache.last_input_tokens =
                 normalize_prompt_tokens(self.client.api_format(), &turn.usage);
             // Events/UI consume the Anthropic three-bucket shape (input
@@ -3078,11 +3103,7 @@ impl QueryEngine {
                     .first()
                     .map(|(_, name, input)| (name.clone(), input.to_string()));
                 if let Some(key) = streak_key {
-                    let entry = self
-                        .cache
-                        .repeated_tool_calls
-                        .entry(key)
-                        .or_insert(0);
+                    let entry = self.cache.repeated_tool_calls.entry(key).or_insert(0);
                     *entry += 1;
                     let count = *entry;
                     if count >= TOOL_LOOP_THRESHOLD && !self.cache.loop_nudge_injected {
@@ -3418,6 +3439,15 @@ impl QueryEngine {
                     id: execution.id.clone(),
                     ok: !execution.is_error,
                     preview: preview(&execution.content),
+                    execution_location: Some(if execution.name == "Bash" {
+                        if execution.content.starts_with("[vm]") { "vm" }
+                        else if execution.content.contains("VM instance") || execution.content.contains("VM guest") || execution.content.contains("VM workspace") { "blocked" }
+                        else { "host" }
+                    } else if execution.name.starts_with("Vm") {
+                        "vm"
+                    } else {
+                        "host"
+                    }.into()),
                 });
                 for change in &execution.task_changes {
                     on_event(&EngineEvent::TaskChanged {
@@ -4611,12 +4641,17 @@ mod tests {
         // (tool, input) pairs; the streak survives only while every turn
         // re-issues the same call.
         let mut cache = EngineCache::default();
-        let key = ("mcp__demo__fetch".to_string(), "{\"url\":\"u\"}".to_string());
+        let key = (
+            "mcp__demo__fetch".to_string(),
+            "{\"url\":\"u\"}".to_string(),
+        );
         // Turn 1..2: below threshold, no nudge.
         for _ in 0..2 {
             let this_turn: std::collections::HashSet<(String, String)> =
                 std::collections::HashSet::from([key.clone()]);
-            cache.repeated_tool_calls.retain(|k, _| this_turn.contains(k));
+            cache
+                .repeated_tool_calls
+                .retain(|k, _| this_turn.contains(k));
             *cache.repeated_tool_calls.entry(key.clone()).or_insert(0) += 1;
         }
         assert_eq!(cache.repeated_tool_calls[&key], 2);
@@ -4624,7 +4659,9 @@ mod tests {
         // Turn 3: threshold reached → nudge injected exactly once.
         let this_turn: std::collections::HashSet<(String, String)> =
             std::collections::HashSet::from([key.clone()]);
-        cache.repeated_tool_calls.retain(|k, _| this_turn.contains(k));
+        cache
+            .repeated_tool_calls
+            .retain(|k, _| this_turn.contains(k));
         *cache.repeated_tool_calls.entry(key.clone()).or_insert(0) += 1;
         let count = cache.repeated_tool_calls[&key];
         if count >= TOOL_LOOP_THRESHOLD && !cache.loop_nudge_injected {
@@ -4636,7 +4673,9 @@ mod tests {
         let other = ("Bash".to_string(), "{\"command\":\"ls\"}".to_string());
         let this_turn: std::collections::HashSet<(String, String)> =
             std::collections::HashSet::from([other.clone()]);
-        cache.repeated_tool_calls.retain(|k, _| this_turn.contains(k));
+        cache
+            .repeated_tool_calls
+            .retain(|k, _| this_turn.contains(k));
         assert!(
             !cache.repeated_tool_calls.contains_key(&key),
             "streak must reset when a different call is issued"
@@ -5020,6 +5059,24 @@ mod tests {
     }
 
     #[test]
+    fn history_tokens_track_appends_model_changes_and_rewrites() {
+        let mut cache = EngineCache::default();
+        let mut messages = vec![Message::user(MessageContent::from_text("Hello world"))];
+        assert_eq!(cache.history_tokens("gpt-4o", &messages), 7);
+        messages.push(messages[0].clone());
+        assert_eq!(cache.history_tokens("gpt-4o", &messages), 14);
+        assert_eq!(
+            cache.history_tokens("unknown", &messages),
+            estimate_total_for_model(None, &messages, 0, 0, 4)
+        );
+        cache.last_input_tokens = 999;
+        cache.invalidate_message_char_cache();
+        messages[0] = Message::user(MessageContent::from_text("Hello"));
+        assert_eq!(cache.history_tokens("gpt-4o", &messages), 13);
+        assert_eq!(cache.last_input_tokens, 0);
+    }
+
+    #[test]
     fn history_char_cache_tracks_append_and_invalidation() {
         // The cache must agree with a full rescan across every mutation shape
         // the loop performs: append, rewrite (compaction), clear, restore.
@@ -5075,6 +5132,11 @@ mod tests {
 
     #[test]
     fn history_partition_can_prefire_and_force_compaction_independently() {
+        assert_eq!(compaction_decision(799, 1000, 79, 100), (false, false));
+        assert_eq!(compaction_decision(800, 1000, 79, 100), (true, false));
+        assert_eq!(compaction_decision(10, 1000, 80, 100), (true, false));
+        assert_eq!(compaction_decision(1000, 1000, 79, 100), (false, true));
+        assert_eq!(compaction_decision(10, 1000, 100, 100), (false, true));
         assert_eq!(compaction_decision(10, 1_000, 81, 100), (true, false));
         assert_eq!(compaction_decision(10, 1_000, 101, 100), (false, true));
         assert_eq!(compaction_decision(801, 1_000, 10, 100), (true, false));
@@ -6538,7 +6600,9 @@ mod tests {
     #[test]
     fn tool_markup_detection_catches_prose_prefixed_leaks() {
         // Bare markup, with leading whitespace.
-        assert!(contains_unexecuted_tool_markup("\n\n<｜｜DSML｜｜ calls>\n"));
+        assert!(contains_unexecuted_tool_markup(
+            "\n\n<｜｜DSML｜｜ calls>\n"
+        ));
         assert!(contains_unexecuted_tool_markup("<invoke name=\"Read\">"));
         assert!(contains_unexecuted_tool_markup("  <function_calls>"));
         // Real end-to-end leak shape: prose preamble, then the call block.
@@ -6547,7 +6611,9 @@ mod tests {
         ));
         // Plain prose that merely names the provider is not markup.
         assert!(!contains_unexecuted_tool_markup("普通散文答案。"));
-        assert!(!contains_unexecuted_tool_markup("DeepSeek 的输出被正确解析。"));
+        assert!(!contains_unexecuted_tool_markup(
+            "DeepSeek 的输出被正确解析。"
+        ));
     }
 
     #[tokio::test]
