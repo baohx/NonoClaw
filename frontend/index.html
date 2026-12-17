@@ -1936,7 +1936,7 @@
       .btn:active { transform: scale(0.96); }
       .btn--primary {
         background: var(--accent);
-        color: #ffffff;
+        color: var(--bg);
         border: none;
         box-shadow: var(--shadow-sm);
       }
@@ -2289,14 +2289,6 @@
         .statusbar__side > .iconbtn { width: 30px; min-width: 30px; min-height: 30px; }
         .composer__textarea { width: 100%; box-sizing: border-box; }
         .msg-action[title*="Export"] { display: none; }
-      }
-
-      @media (orientation: landscape) and (max-height: 700px) {
-        :root { --rail-w: 0px; --insight-w: 0px; }
-        .rail, .insight { display: none; }
-        .statusbar__side > .iconbtn { width: 30px; min-width: 30px; min-height: 30px; border-radius: 5px; }
-        .app-body { grid-template-columns: 0px 1fr 0px !important; }
-        .stage { width: 100vw !important; }
       }
 
       /* ── Mermaid + SVG diagrams ────────────────────────────────────────── */
