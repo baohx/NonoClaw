@@ -1,3 +1,4 @@
+import { Icon } from "./Icon";
 import { useRef, useCallback, useEffect, useState } from "react";
 import { useStore } from "../store";
 import { getBrowserAccessToken, sanitizeBrowserText } from "../security";
@@ -56,7 +57,7 @@ export default function InputBox({ onSubmit, onCancel, onSetPermissionMode, onSe
 
   useEffect(() => {
     textareaRef.current?.focus();
-  }, []);
+  }, [sessionId]);
 
   useEffect(() => {
     return () => {
@@ -306,7 +307,7 @@ export default function InputBox({ onSubmit, onCancel, onSetPermissionMode, onSe
           onKeyDown={handleKeyDown}
           onChange={(event) => setDraft(event.target.value)}
           disabled={inputLocked}
-          placeholder={inputLocked ? "connecting…" : "message NonoClaw…"}
+          placeholder={inputLocked ? "正在连接…" : "描述任务，或输入 / 选择技能"}
           rows={1}
         />
         <div className="composer__hint">
@@ -318,16 +319,10 @@ export default function InputBox({ onSubmit, onCancel, onSetPermissionMode, onSe
               aria-label="Attach files"
               title="Attach files (PDF, DOCX, TXT, MD, images)"
             >
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M21.44 11.05l-9.19 9.19a6 6 0 01-8.49-8.49l9.19-9.19a4 4 0 015.66 5.66l-9.2 9.19a2 2 0 01-2.83-2.83l8.49-8.48" />
-              </svg>
+              <Icon name="plus" size={20}/>
             </button>
-            <span className="composer__shortcuts">
-              <span className="composer__shortcut-key"><kbd>⌘/Ctrl</kbd> + <kbd>Enter</kbd></span>
-            </span>
             <div className="composer__run-options" aria-label="Next run settings">
               <label>
-                <span>model</span>
                 <select
                   aria-label="Model for next run"
                   value={model}
@@ -335,12 +330,12 @@ export default function InputBox({ onSubmit, onCancel, onSetPermissionMode, onSe
                   onChange={(event) => onSetModel(event.target.value)}
                   title={disabled ? "Model can be changed after this run finishes" : "Model for the next run"}
                 >
+                  {!availableModels.length && <option value={model}>{model || "加载模型…"}</option>}
                   {availableModels.map((item) => <option key={item.name} value={item.name}>{item.label || item.name}</option>)}
                 </select>
               </label>
               {effortOptions.length > 0 && (
                 <label>
-                  <span>effort</span>
                   <select
                     aria-label="Reasoning effort for next run"
                     value={effectiveEffort ?? ""}
@@ -348,13 +343,13 @@ export default function InputBox({ onSubmit, onCancel, onSetPermissionMode, onSe
                     onChange={(event) => onSetReasoningEffort(event.target.value || undefined)}
                     title={disabled ? "Effort can be changed after this run finishes" : "Reasoning effort for the next run"}
                   >
-                    <option value="">default</option>
+                    <option value="">默认推理</option>
                     {effortOptions.map((level) => <option key={level} value={level}>{level}</option>)}
                   </select>
                 </label>
               )}
               <label>
-                <span>mode</span>
+                <Icon name="tool" size={14}/>
                 <select
                   aria-label="Execution mode for next run"
                   value={permissionMode}
@@ -362,16 +357,15 @@ export default function InputBox({ onSubmit, onCancel, onSetPermissionMode, onSe
                   onChange={(event) => onSetPermissionMode(event.target.value as PermissionMode)}
                   title={disabled ? "Execution mode can be changed after this run finishes" : "Permission policy for the next run"}
                 >
-                  <option value="default">Default</option>
-                  <option value="acceptEdits">Accept edits</option>
-                  <option value="auto">Auto</option>
-                  <option value="bypassPermissions">Bypass</option>
-                  <option value="plan">Plan</option>
-                  <option value="sandboxWorkspaceWrite">Sandbox write</option>
-                  <option value="sandboxReadOnly">Sandbox read-only</option>
+                  <option value="default">默认权限</option>
+                  <option value="acceptEdits">接受编辑</option>
+                  <option value="auto">自动权限</option>
+                  <option value="bypassPermissions">跳过权限检查</option>
+                  <option value="plan">计划</option>
+                  <option value="sandboxWorkspaceWrite">沙箱写入</option>
+                  <option value="sandboxReadOnly">沙箱只读</option>
                 </select>
               </label>
-              {disabled && <span className="composer__run-status" role="status">Run settings are locked until the current run ends.</span>}
             </div>
           </div>
           {disabled ? (
@@ -382,17 +376,16 @@ export default function InputBox({ onSubmit, onCancel, onSetPermissionMode, onSe
               aria-label={cancelling ? "Stopping…" : "Stop run (Esc)"}
               title="Esc"
             >
-              {cancelling ? "stopping…" : "stop"}
+              {cancelling ? "停止中" : "停止"}
             </button>
           ) : (
             <button
               className="composer__send"
               onClick={submit}
               disabled={!canSend}
-              aria-label="Send message"
+              aria-label="发送" title="发送 (Ctrl / ⌘ + Enter)"
             >
-              send
-              <span className="composer__send__arrow">↗</span>
+              <Icon name="up" size={19}/>
             </button>
           )}
         </div>

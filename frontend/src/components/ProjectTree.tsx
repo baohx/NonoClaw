@@ -31,11 +31,11 @@ export default function ProjectTree({
   return (
     <div className="projecttree">
       <div className="projecttree__head">
-        <span className="projecttree__title">Projects</span>
+        <span className="projecttree__title">切换项目</span>
         <button
           className="projecttree__add"
           onClick={() => setAdding(!adding)}
-          title="Add a project directory"
+          title="添加项目目录"
         >
           {adding ? "×" : "+"}
         </button>
@@ -54,7 +54,7 @@ export default function ProjectTree({
             autoFocus
           />
           <button className="projecttree__confirm" onClick={submitAdd}>
-            Add
+            添加
           </button>
         </div>
       )}

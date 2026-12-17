@@ -1,4 +1,7 @@
-import html2canvas from "html2canvas";
+async function html2canvas(...args: Parameters<typeof import("html2canvas").default>) {
+  const { default: render } = await import("html2canvas");
+  return render(...args);
+}
 
 const DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 const PDF_MIME = "application/pdf";

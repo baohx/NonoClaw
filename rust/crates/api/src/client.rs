@@ -718,7 +718,7 @@ impl Client {
         &self,
         params: &RequestParams,
     ) -> Result<(reqwest::Response, Option<RawApiLogger>)> {
-        let (mut req, logger) = self.build_request(params)?;
+        let (req, logger) = self.build_request(params)?;
         let resp = req
             .send()
             .await
@@ -3357,6 +3357,7 @@ fn api_error_from_body(status: u16, text: &str) -> Error {
 /// this lock.
 static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::sse::SseFrame;

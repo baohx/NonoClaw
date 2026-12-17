@@ -723,6 +723,7 @@ fn has_headroom(outcomes: &[OutcomeSummary]) -> bool {
 /// aggregate outcomes per session into (uncertainty, difficulty), rank by a
 /// blended priority, elbow-truncate to the most informative subset, and
 /// instruct contrastive (high-vs-low trajectory) reflection.
+#[cfg(test)]
 fn reward_brief(dir: &Path, since: SystemTime) -> String {
     reward_brief_with_ledger(dir, since, &Default::default(), 0).0
 }

@@ -1,3 +1,5 @@
+import { sessionLabel } from "../sessionLabel";
+import { useState } from "react";
 import type { SessionInfoWire } from "../types";
 
 interface Props {
@@ -22,24 +24,23 @@ function formatLocalDate(started: string | null): string | null {
 }
 
 export default function SessionPicker({ sessions, currentId, onNew, onResume, onClose }: Props) {
-  // Sort by creation time (started) descending, falling back to id.
-  const sorted = [...sessions].sort((a, b) => {
+  const [query, setQuery] = useState("");
+  const sorted = sessions.filter(s => [s.title, s.summary, s.id].some(value =>
+    value?.toLowerCase().includes(query.trim().toLowerCase()))).sort((a, b) => {
     const ta = a.started ? new Date(a.started).getTime() : 0;
     const tb = b.started ? new Date(b.started).getTime() : 0;
     return tb - ta;
   });
 
   return (
-    <div className="dialog-overlay top" onClick={onClose}>
+    <div className="dialog-overlay top" onKeyDown={e => { if (e.key === "Escape") onClose(); }} onClick={onClose}>
       <div className="dialog" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 500 }}>
-        <div className="dialog__eyebrow mint">sessions</div>
-        <div className="dialog__title">Resume a conversation</div>
-        <button className="sp-new" onClick={onNew}>
-          + start a new session
-        </button>
+        <input autoFocus className="desk-search" placeholder="搜索对话标题、摘要或 ID" value={query}
+          onChange={e => setQuery(e.target.value)}
+          onKeyDown={e => { if (e.key === "Enter" && !e.nativeEvent.isComposing && sorted[0]) onResume(sorted[0].id); }}/>
         {sorted.length === 0 && (
           <div style={{ color: "var(--faint)", fontSize: 13, padding: "6px 2px" }}>
-            No prior sessions in this directory.
+            没有匹配的对话
           </div>
         )}
         <div className="sp-list">
@@ -54,17 +55,18 @@ export default function SessionPicker({ sessions, currentId, onNew, onResume, on
               >
                 <div className="sp-row__top">
                   <span className="sp-row__date">{date ?? s.id.slice(0, 8)}</span>
-                  <span className="sp-row__count">{s.message_count} msgs</span>
-                  {active && <span className="sp-tag">current</span>}
+                  <span className="sp-row__count">{s.message_count} 条消息</span>
+                  {active && <span className="sp-tag">当前</span>}
                 </div>
-                <div className="sp-row__sum">{s.summary.trim() || "New conversation"}</div>
+                <div className="sp-row__sum">{sessionLabel(s)}</div>
               </button>
             );
           })}
         </div>
         <div className="dialog__actions">
+          <button className="btn btn--ghost" onClick={onNew}>新对话</button>
           <button className="btn btn--ghost" onClick={onClose}>
-            Close
+            关闭
           </button>
         </div>
       </div>

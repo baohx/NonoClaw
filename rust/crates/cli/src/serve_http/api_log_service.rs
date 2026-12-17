@@ -88,12 +88,7 @@ pub struct ContentQuery {
 
 struct OpenLogDirectory {
     display_path: PathBuf,
-    access_path: PathBuf,
-    /// On Linux, `access_path` is the `/proc/self/fd/N` alias for `handle`
-    /// and is kept only for the fail-closed readability probe at open time.
-    /// On macOS there is no fd alias path, so listing is enumerated through
-    /// `fdopendir` into `entry_names` at open time instead. Either way the
-    /// retained descriptor anchors every per-file open via `openat`.
+    /// Retain the directory descriptor for subsequent openat calls.
     #[cfg(unix)]
     handle: std::fs::File,
     /// Restricted listing snapshot taken at open time (see
@@ -233,7 +228,6 @@ fn open_log_directory_sync(project_root: &FsPath) -> io::Result<OpenLogDirectory
         cap_entry_names(&mut entry_names);
         Ok(OpenLogDirectory {
             display_path: canonical_root.join(".nonoclaw/logs/api"),
-            access_path,
             entry_names,
             handle,
         })
@@ -248,7 +242,6 @@ fn open_log_directory_sync(project_root: &FsPath) -> io::Result<OpenLogDirectory
         cap_entry_names(&mut entry_names);
         let display_path = canonical_root.join(".nonoclaw/logs/api");
         Ok(OpenLogDirectory {
-            access_path: display_path.clone(),
             display_path,
             entry_names,
             handle,

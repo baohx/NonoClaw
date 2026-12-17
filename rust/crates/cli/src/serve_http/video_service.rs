@@ -30,8 +30,6 @@ const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_TASK_IMAGES: usize = 30;
 const ARK_TIMEOUT: Duration = Duration::from_secs(20);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
-/// Account-level Ark concurrency (console: 并发数 3).
-pub(super) const MAX_CONCURRENT_TASKS: usize = 3;
 /// Account-level Ark rate limit (console: RPM 180).
 const RPM_LIMIT: u64 = 180;
 

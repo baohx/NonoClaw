@@ -1,0 +1,6 @@
+{
+  "name": "rimraf",
+  "version": "0.0.0-local",
+  "private": true,
+  "main": "index.cjs"
+}

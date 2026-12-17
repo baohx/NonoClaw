@@ -91,12 +91,9 @@ export default function ChatView({ toolsHidden, send }: Props) {
         className="msg msg-enter tool-hidden-placeholder"
         key={`tool-group-${groupKeyIndex++}`}
       >
-        <span className="tool-hidden-placeholder__icon">◇</span>
-        <span className="tool-hidden-placeholder__text">
-          {toolGroupCount === 1
-            ? "tool box hidden"
-            : `${toolGroupCount} tool boxes hidden`}
-        </span>
+        <button onClick={() => useStore.getState().setToolsHidden(false)}>
+          查看工具调用 · {toolGroupCount} ›
+        </button>
       </div>
     );
   }
@@ -110,22 +107,7 @@ export default function ChatView({ toolsHidden, send }: Props) {
 }
 
 function WelcomeMessage() {
-  return (
-    <section className="welcome" aria-labelledby="welcome-title">
-      <div className="welcome__eyebrow">
-        <span className="welcome__eyebrow-line" />
-        Your engineering workspace
-      </div>
-      <h1 className="welcome__mark" id="welcome-title">Make something<span>.</span></h1>
-      <p className="welcome__sub">
-        Ask a question, explore your codebase, or ship your next change.
-      </p>
-      <div className="welcome__actions">
-        <span className="welcome__hint"><kbd>Ctrl</kbd><span>+</span><kbd>Enter</kbd> to send</span>
-        <span className="welcome__context">Current directory · NonoClaw</span>
-      </div>
-    </section>
-  );
+  return <h1 className="desk-welcome">今天想做什么？</h1>;
 }
 
 // ── Clipboard helper ────────────────────────────────────────────────────────
@@ -219,7 +201,7 @@ const MessageCard = memo(function MessageCard({
     <div id={`msg-${msg.id}`} className={`msg msg-enter msg--${isUser ? "user" : "assistant"}${located ? " msg--located" : ""}`}>
       <div className={`msg__role msg__role--${isUser ? "user" : "assistant"}`}>
         <span className="msg__role-mark" />
-        {isUser ? "you" : "Nono"}
+        {isUser ? "你" : "NonoClaw"}
         {time && <span className="msg__time">{time}</span>}
         {/* User message: copy + fork buttons */}
         {isUser && (
