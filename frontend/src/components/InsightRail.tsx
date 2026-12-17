@@ -930,13 +930,13 @@ function ExecutionLocation() {
     return all;
   }, {});
   return (
-    <div className="technical-trace execution-location">
-      <div className="technical-trace__head"><span>执行位置</span><span className="tag">最近 {recent.length} 次</span></div>
-      <div className="technical-trace__summary">
+    <div className="execution-location">
+      <div className="execution-location__head"><span>执行位置</span><span className="tag">最近 {recent.length} 次</span></div>
+      <div className="execution-location__summary">
         {Object.entries(counts).map(([location, count]) => <span key={location}>{location.toUpperCase()} {count}</span>)}
         {recent.length === 0 && <span>等待工具执行</span>}
       </div>
-      {recent.slice(0, 4).map((entry) => <div className="technical-trace__row" key={entry.id}>
+      {recent.slice(0, 4).map((entry) => <div className="execution-location__row" key={entry.id}>
         <span>{String(entry.details.execution_location).toUpperCase()}</span>
         <span>{entry.summary}</span>
       </div>)}
