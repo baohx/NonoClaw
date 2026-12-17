@@ -152,3 +152,22 @@
 .section-heading .acc-head__extra { margin-right:10px; }
 .insight .kv__v { overflow-wrap:anywhere; white-space:normal; }
 .insight .trace__summary b { white-space:normal; overflow-wrap:anywhere; }
+
+/* VM execution summary shares the Insight rail's compact technical typography. */
+.insight .execution-location {
+  margin: 0 8px 6px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--glass);
+  color: var(--muted);
+  font: 10px/1.35 var(--font-sans);
+}
+.insight .execution-location__head,
+.insight .execution-location__summary,
+.insight .execution-location__row { display: flex; align-items: center; gap: 7px; }
+.insight .execution-location__head { justify-content: space-between; color: var(--text); font-weight: 600; }
+.insight .execution-location__summary { margin-top: 4px; flex-wrap: wrap; color: var(--faint); font: 9px var(--font-mono); }
+.insight .execution-location__row { margin-top: 3px; min-width: 0; color: var(--faint); font: 9px/1.25 var(--font-mono); }
+.insight .execution-location__row > span:first-child { flex: none; color: var(--accent); font-weight: 700; }
+.insight .execution-location__row > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
