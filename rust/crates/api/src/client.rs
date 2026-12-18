@@ -294,10 +294,7 @@ pub fn normalize_usage_to_anthropic_shape(
 /// mid-stream parts (`Option<u64>` fields). Anthropic parts pass through
 /// unchanged — its `message_start` legitimately reports input, read, and
 /// creation as sibling fields where input already excludes the cache shares.
-pub fn normalize_usage_part_to_anthropic_shape(
-    part: &UsagePart,
-    format: ApiFormat,
-) -> UsagePart {
+pub fn normalize_usage_part_to_anthropic_shape(part: &UsagePart, format: ApiFormat) -> UsagePart {
     match format {
         ApiFormat::Anthropic => part.clone(),
         _ => {
@@ -564,7 +561,11 @@ impl Client {
                 let base = self.base_url.trim().trim_end_matches('/');
                 let url = if base.contains("streamGenerateContent") {
                     base.to_string()
-                } else if base.ends_with("/v1") || base.ends_with("/v1beta") || base.contains("/v1/") || base.contains("/v1beta/") {
+                } else if base.ends_with("/v1")
+                    || base.ends_with("/v1beta")
+                    || base.contains("/v1/")
+                    || base.contains("/v1beta/")
+                {
                     format!("{}/models/{}:streamGenerateContent", base, params.model)
                 } else {
                     format!("{}/v1/models/{}:streamGenerateContent", base, params.model)
@@ -611,7 +612,9 @@ impl Client {
         }
         // OpenCode Go endpoints hard-require a stable per-conversation id
         // (`x-opencode-session`) for routing; other providers ignore it.
-        if self.base_url.contains("opencode.ai/zen/go") || self.base_url.contains("opencode.ai/inference/go") {
+        if self.base_url.contains("opencode.ai/zen/go")
+            || self.base_url.contains("opencode.ai/inference/go")
+        {
             let session = params.session_id.as_deref().unwrap_or("nonoclaw");
             req = req.header("x-opencode-session", session);
         }
@@ -658,7 +661,11 @@ impl Client {
                 let url =
                     if base.contains("streamGenerateContent") || base.contains("generateContent") {
                         base.to_string()
-                    } else if base.ends_with("/v1") || base.ends_with("/v1beta") || base.contains("/v1/") || base.contains("/v1beta/") {
+                    } else if base.ends_with("/v1")
+                        || base.ends_with("/v1beta")
+                        || base.contains("/v1/")
+                        || base.contains("/v1beta/")
+                    {
                         format!("{}/models/{}:generateContent", base, model)
                     } else {
                         format!("{}/v1/models/{}:generateContent", base, model)
@@ -701,7 +708,9 @@ impl Client {
                 }
             }
         }
-        if self.base_url.contains("opencode.ai/zen/go") || self.base_url.contains("opencode.ai/inference/go") {
+        if self.base_url.contains("opencode.ai/zen/go")
+            || self.base_url.contains("opencode.ai/inference/go")
+        {
             req = req.header("x-opencode-session", "nonoclaw");
         }
         let resp = req
@@ -3648,7 +3657,11 @@ mod tests {
         let b = base.trim().trim_end_matches('/');
         let url = if b.contains("streamGenerateContent") {
             b.to_string()
-        } else if b.ends_with("/v1") || b.ends_with("/v1beta") || b.contains("/v1/") || b.contains("/v1beta/") {
+        } else if b.ends_with("/v1")
+            || b.ends_with("/v1beta")
+            || b.contains("/v1/")
+            || b.contains("/v1beta/")
+        {
             format!("{b}/models/gemini-4-argon:streamGenerateContent")
         } else {
             format!("{b}/v1/models/gemini-4-argon:streamGenerateContent")
@@ -3658,7 +3671,11 @@ mod tests {
         // One-shot shape (probe path).
         let url = if b.contains("streamGenerateContent") || b.contains("generateContent") {
             b.to_string()
-        } else if b.ends_with("/v1") || b.ends_with("/v1beta") || b.contains("/v1/") || b.contains("/v1beta/") {
+        } else if b.ends_with("/v1")
+            || b.ends_with("/v1beta")
+            || b.contains("/v1/")
+            || b.contains("/v1beta/")
+        {
             format!("{b}/models/gemini-4-argon:generateContent")
         } else {
             format!("{b}/v1/models/gemini-4-argon:generateContent")

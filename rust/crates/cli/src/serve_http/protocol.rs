@@ -769,19 +769,15 @@ fn safe_block(block: ContentBlock, redact: bool) -> Option<serde_json::Value> {
 
 fn safe_tool_result_content(content: ToolResultContent, redact: bool) -> serde_json::Value {
     match content {
-        ToolResultContent::Text(text) => serde_json::Value::String(if redact {
-            redact_text(&text)
-        } else {
-            text
-        }),
-        ToolResultContent::Blocks(blocks) => {
-            serde_json::Value::Array(
-                blocks
-                    .into_iter()
-                    .filter_map(|block| safe_block(block, redact))
-                    .collect(),
-            )
+        ToolResultContent::Text(text) => {
+            serde_json::Value::String(if redact { redact_text(&text) } else { text })
         }
+        ToolResultContent::Blocks(blocks) => serde_json::Value::Array(
+            blocks
+                .into_iter()
+                .filter_map(|block| safe_block(block, redact))
+                .collect(),
+        ),
     }
 }
 
@@ -952,7 +948,8 @@ mod tests {
             serde_json::json!([{ "type": "text", "text": "please summarize" }])
         );
         let encoded =
-            serde_json::json!([attachment_wire, message_for_wire(assistant, None, 1, true)]).to_string();
+            serde_json::json!([attachment_wire, message_for_wire(assistant, None, 1, true)])
+                .to_string();
         for forbidden in [
             "private attachment body",
             "private-image-data",
@@ -1068,19 +1065,16 @@ mod tests {
 
     #[test]
     fn switch_project_force_defaults_off() {
-        let legacy: ClientMsg = serde_json::from_str(
-            r#"{"type":"switch_project","path":"/tmp/proj"}"#,
-        )
-        .unwrap();
+        let legacy: ClientMsg =
+            serde_json::from_str(r#"{"type":"switch_project","path":"/tmp/proj"}"#).unwrap();
         match legacy {
             ClientMsg::SwitchProject { force, .. } => assert!(!force),
             other => panic!("unexpected variant: {other:?}"),
         }
 
-        let forced: ClientMsg = serde_json::from_str(
-            r#"{"type":"switch_project","path":"/tmp/proj","force":true}"#,
-        )
-        .unwrap();
+        let forced: ClientMsg =
+            serde_json::from_str(r#"{"type":"switch_project","path":"/tmp/proj","force":true}"#)
+                .unwrap();
         match forced {
             ClientMsg::SwitchProject { force, .. } => assert!(force),
             other => panic!("unexpected variant: {other:?}"),

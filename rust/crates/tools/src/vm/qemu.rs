@@ -58,10 +58,13 @@ impl VmSupervisor for QemuBackend {
         let ssh_port = inst.ssh_port;
         let cdp_port = inst.cdp_port;
         // VNC human-viewer: hostfwd a free host port to guest 5900 (x11vnc).
-        let vnc_port = if inst.vnc_port != 0 { inst.vnc_port } else { 5900 };
+        let vnc_port = if inst.vnc_port != 0 {
+            inst.vnc_port
+        } else {
+            5900
+        };
         let accel = accel_flag(); // ("-accel", "hvf")
-        let mut accel_args: Vec<String> =
-            accel.iter().map(|s| s.to_string()).collect();
+        let mut accel_args: Vec<String> = accel.iter().map(|s| s.to_string()).collect();
         accel_args.dedup();
         let bin = qemu_binary()?;
         let mut cmd = Command::new(bin);
@@ -82,16 +85,21 @@ impl VmSupervisor for QemuBackend {
             "-device", "virtio-net-pci,netdev=n0",
         ]);
         cmd.args([
-            "-kernel", kernel.to_string_lossy().as_ref(),
-            "-initrd", initrd.to_string_lossy().as_ref(),
-            "-append", &kernel_args,
+            "-kernel",
+            kernel.to_string_lossy().as_ref(),
+            "-initrd",
+            initrd.to_string_lossy().as_ref(),
+            "-append",
+            &kernel_args,
         ]);
         let out = cmd
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .output()
             .await
-            .map_err(|e| format!("qemu spawn failed: {e} — brew install qemu / apt install qemu-system-x86"))?;
+            .map_err(|e| {
+                format!("qemu spawn failed: {e} — brew install qemu / apt install qemu-system-x86")
+            })?;
         if !out.status.success() {
             return Err(String::from_utf8_lossy(&out.stderr).to_string());
         }
@@ -99,7 +107,10 @@ impl VmSupervisor for QemuBackend {
         // Wait for SSH.
         let deadline = Instant::now() + Duration::from_secs(120);
         while Instant::now() < deadline {
-            if tokio::net::TcpStream::connect(("127.0.0.1", ssh_port)).await.is_ok() {
+            if tokio::net::TcpStream::connect(("127.0.0.1", ssh_port))
+                .await
+                .is_ok()
+            {
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -117,10 +128,7 @@ async fn stop_qemu(dir: &Path) {
     if let Ok(pid) = fs::read_to_string(dir.join("qemu.pid")) {
         let pid = pid.trim();
         if !pid.is_empty() {
-            let _ = Command::new("kill")
-                .arg(pid)
-                .output()
-                .await;
+            let _ = Command::new("kill").arg(pid).output().await;
             // Wait for exit so a subsequent start doesn't race the old process.
             // kill -0: portable liveness probe (macOS has no /proc).
             for _ in 0..20 {
@@ -167,7 +175,10 @@ fn qemu_binary() -> Result<PathBuf, String> {
             return Ok(PathBuf::from(c));
         }
     }
-    Err("qemu-system-x86_64 not found (brew install qemu / sudo apt install qemu-system-x86)".into())
+    Err(
+        "qemu-system-x86_64 not found (brew install qemu / sudo apt install qemu-system-x86)"
+            .into(),
+    )
 }
 
 fn which_exists(cmd: &str) -> Result<bool, String> {
@@ -178,4 +189,3 @@ fn which_exists(cmd: &str) -> Result<bool, String> {
         .status()
         .is_ok())
 }
-

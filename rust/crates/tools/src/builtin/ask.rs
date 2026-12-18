@@ -297,7 +297,10 @@ mod tests {
         );
         // Mixed shapes in one array.
         let m = serde_json::json!(["plain", {"label": "obj"}]);
-        assert_eq!(extract_options(&m), Some(vec!["plain".into(), "obj".into()]));
+        assert_eq!(
+            extract_options(&m),
+            Some(vec!["plain".into(), "obj".into()])
+        );
         // Empty array is fine (caller enforces min count).
         assert_eq!(extract_options(&serde_json::json!([])), Some(vec![]));
     }
@@ -309,7 +312,10 @@ mod tests {
         assert_eq!(extract_options(&serde_json::json!(null)), None);
         // Elements matching neither shape must fail loudly, not be dropped.
         assert_eq!(extract_options(&serde_json::json!([1, 2])), None);
-        assert_eq!(extract_options(&serde_json::json!([{"foo": "bar"}, "x"])), None);
+        assert_eq!(
+            extract_options(&serde_json::json!([{"foo": "bar"}, "x"])),
+            None
+        );
         assert_eq!(extract_options(&serde_json::json!([[1], [2]])), None);
     }
 
@@ -318,7 +324,10 @@ mod tests {
         assert_eq!(shape_hint(&serde_json::json!(null)), "null (missing)");
         assert_eq!(shape_hint(&serde_json::json!(42)), "a number");
         assert_eq!(shape_hint(&serde_json::json!("s")), "a string");
-        assert_eq!(shape_hint(&serde_json::json!([1, 2])), "an array of numbers");
+        assert_eq!(
+            shape_hint(&serde_json::json!([1, 2])),
+            "an array of numbers"
+        );
         assert_eq!(
             shape_hint(&serde_json::json!([{"foo": 1}])),
             "an array of objects without label/value/text keys"

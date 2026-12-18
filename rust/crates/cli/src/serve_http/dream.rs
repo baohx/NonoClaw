@@ -367,16 +367,14 @@ pub(super) fn dream_prompt_with_brief(
 /// Avoid substring checks that depend on incidental JSON whitespace or key order.
 fn is_machine_session(raw: &str) -> bool {
     raw.lines().any(|line| {
-        serde_json::from_str::<nonoclaw_engine::session::SessionEntry>(line).is_ok_and(
-            |entry| {
-                matches!(
-                    entry,
-                    nonoclaw_engine::session::SessionEntry::Tag { ref tag }
-                        if tag == nonoclaw_engine::session::DREAM_SESSION_TAG
-                            || tag == nonoclaw_engine::session::BENCH_SMOKE_SESSION_TAG
-                )
-            },
-        )
+        serde_json::from_str::<nonoclaw_engine::session::SessionEntry>(line).is_ok_and(|entry| {
+            matches!(
+                entry,
+                nonoclaw_engine::session::SessionEntry::Tag { ref tag }
+                    if tag == nonoclaw_engine::session::DREAM_SESSION_TAG
+                        || tag == nonoclaw_engine::session::BENCH_SMOKE_SESSION_TAG
+            )
+        })
     })
 }
 
@@ -389,8 +387,8 @@ fn session_fingerprint(dir: &Path) -> Option<(usize, SystemTime)> {
         if entry.path().extension().and_then(|e| e.to_str()) != Some("jsonl") {
             continue;
         }
-        let is_dream = std::fs::read_to_string(entry.path())
-            .is_ok_and(|raw| is_machine_session(&raw));
+        let is_dream =
+            std::fs::read_to_string(entry.path()).is_ok_and(|raw| is_machine_session(&raw));
         if is_dream {
             continue;
         }
@@ -1604,12 +1602,8 @@ mod tests {
 {"kind":"run_outcome","session_id":"dream-session-id","status":"error","reward":-1.0,"turns":1,"detail":"truncated","ts":9999999999}"#,
         )
         .unwrap();
-        let (brief, listed) = reward_brief_with_ledger(
-            &dir,
-            SystemTime::UNIX_EPOCH,
-            &Default::default(),
-            0,
-        );
+        let (brief, listed) =
+            reward_brief_with_ledger(&dir, SystemTime::UNIX_EPOCH, &Default::default(), 0);
         assert!(brief.contains("没有带 reward 标签的新轨迹"));
         assert!(listed.is_empty());
         std::fs::remove_dir_all(&dir).ok();
@@ -1816,8 +1810,11 @@ mod tests {
             "{\"kind\":\"run_outcome\",\"run_id\":\"legacy1\",\"status\":\"done\",\"reward\":0.0,\"turns\":1,\"detail\":\"no ts field\"}\n",
         )
         .unwrap();
-        filetime::set_file_mtime(&f2, filetime::FileTime::from_unix_time(stale_secs as i64, 0))
-            .unwrap();
+        filetime::set_file_mtime(
+            &f2,
+            filetime::FileTime::from_unix_time(stale_secs as i64, 0),
+        )
+        .unwrap();
         let out2 = scan_run_outcomes(&dir, now - DREAM_BRIEF_WINDOW);
         assert!(
             out2.iter().all(|o| o.run_id != "legacy1"),

@@ -27,5 +27,7 @@ pub use backend::{
     VmInstance, VmSettings, VmState,
 };
 pub use bash_route::maybe_run_in_vm;
-pub use tools::{prewarm_default, release_project_vms, VmBrowserTool, VmExecTool, VmFsTool, VmTool};
+pub use tools::{
+    prewarm_default, release_project_vms, VmBrowserTool, VmExecTool, VmFsTool, VmTool,
+};
 pub use usage::ensure_user_vm_usage;

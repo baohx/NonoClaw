@@ -100,12 +100,21 @@ impl Tool for ReadTool {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        if let Some(result) = crate::vm::workspace::run(ctx.cwd, json!({
-            "op": "read", "path": crate::vm::workspace::project_path(ctx.cwd, file_path)?,
-            "offset": offset.unwrap_or(1), "limit": limit.unwrap_or(MAX_LINES)
-        }), &cancel).await? {
+        if let Some(result) = crate::vm::workspace::run(
+            ctx.cwd,
+            json!({
+                "op": "read", "path": crate::vm::workspace::project_path(ctx.cwd, file_path)?,
+                "offset": offset.unwrap_or(1), "limit": limit.unwrap_or(MAX_LINES)
+            }),
+            &cancel,
+        )
+        .await?
+        {
             if result["binary"].as_bool().unwrap_or(false) {
-                return Ok(ToolResult::ok(format!("({} — file appears to be binary, skipped)", path.display())));
+                return Ok(ToolResult::ok(format!(
+                    "({} — file appears to be binary, skipped)",
+                    path.display()
+                )));
             }
             return Ok(ToolResult::ok(result["data"].as_str().unwrap_or_default()));
         }

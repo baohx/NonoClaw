@@ -991,10 +991,9 @@ mod tests {
             "text deltas queued with the thinking flood must not be sent"
         );
         assert!(
-            events.iter().any(|event| matches!(
-                &event.event,
-                RunEvent::ThinkingState { active: false, .. }
-            )),
+            events
+                .iter()
+                .any(|event| matches!(&event.event, RunEvent::ThinkingState { active: false, .. })),
             "non-delta terminal thinking state still arrives"
         );
         assert_eq!(

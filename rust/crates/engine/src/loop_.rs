@@ -3439,15 +3439,25 @@ impl QueryEngine {
                     id: execution.id.clone(),
                     ok: !execution.is_error,
                     preview: preview(&execution.content),
-                    execution_location: Some(if execution.name == "Bash" {
-                        if execution.content.starts_with("[vm]") { "vm" }
-                        else if execution.content.contains("VM instance") || execution.content.contains("VM guest") || execution.content.contains("VM workspace") { "blocked" }
-                        else { "host" }
-                    } else if execution.name.starts_with("Vm") {
-                        "vm"
-                    } else {
-                        "host"
-                    }.into()),
+                    execution_location: Some(
+                        if execution.name == "Bash" {
+                            if execution.content.starts_with("[vm]") {
+                                "vm"
+                            } else if execution.content.contains("VM instance")
+                                || execution.content.contains("VM guest")
+                                || execution.content.contains("VM workspace")
+                            {
+                                "blocked"
+                            } else {
+                                "host"
+                            }
+                        } else if execution.name.starts_with("Vm") {
+                            "vm"
+                        } else {
+                            "host"
+                        }
+                        .into(),
+                    ),
                 });
                 for change in &execution.task_changes {
                     on_event(&EngineEvent::TaskChanged {

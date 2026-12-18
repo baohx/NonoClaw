@@ -96,12 +96,31 @@ impl Tool for GrepTool {
             .map(|p| ctx.environment.resolve_user_path(ctx.cwd, p))
             .unwrap_or_else(|| ctx.environment.effective_cwd(ctx.cwd));
 
-        let mut remote_args = vec!["--color".to_string(), "never".to_string(), "--no-heading".to_string()];
-        if input["-i"].as_bool().unwrap_or(false) { remote_args.push("-i".into()); }
-        if input["multiline"].as_bool().unwrap_or(false) { remote_args.extend(["-U".into(), "--multiline-dotall".into()]); }
-        if let Some(g) = input["glob"].as_str() { remote_args.extend(["--glob".into(), g.into()]); }
-        if let Some(t) = input["type"].as_str() { remote_args.extend(["--type".into(), t.into()]); }
-        match mode { OutputMode::Content if input["-n"].as_bool().unwrap_or(true) => remote_args.push("-n".into()), OutputMode::FilesWithMatches => remote_args.push("--files-with-matches".into()), OutputMode::Count => remote_args.push("-c".into()), _ => {} }
+        let mut remote_args = vec![
+            "--color".to_string(),
+            "never".to_string(),
+            "--no-heading".to_string(),
+        ];
+        if input["-i"].as_bool().unwrap_or(false) {
+            remote_args.push("-i".into());
+        }
+        if input["multiline"].as_bool().unwrap_or(false) {
+            remote_args.extend(["-U".into(), "--multiline-dotall".into()]);
+        }
+        if let Some(g) = input["glob"].as_str() {
+            remote_args.extend(["--glob".into(), g.into()]);
+        }
+        if let Some(t) = input["type"].as_str() {
+            remote_args.extend(["--type".into(), t.into()]);
+        }
+        match mode {
+            OutputMode::Content if input["-n"].as_bool().unwrap_or(true) => {
+                remote_args.push("-n".into())
+            }
+            OutputMode::FilesWithMatches => remote_args.push("--files-with-matches".into()),
+            OutputMode::Count => remote_args.push("-c".into()),
+            _ => {}
+        }
         if let Some(result) = crate::vm::workspace::run(ctx.cwd, json!({
             "op": "grep", "base": crate::vm::workspace::project_path(ctx.cwd, input["path"].as_str().unwrap_or("."))?,
             "pattern": pattern, "args": remote_args

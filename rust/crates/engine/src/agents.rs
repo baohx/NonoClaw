@@ -83,9 +83,8 @@ const MAX_PROFILE_NAME_CHARS: usize = 128;
 pub fn load_profile_checked(cwd: &Path, name: &str) -> Result<AgentProfile> {
     validate_profile_name(name)?;
     let project_path = cwd.join(".nonoclaw/agents").join(format!("{name}.md"));
-    let user_path = crate::session::home_root().map(|root| {
-        root.join("agents").join(format!("{name}.md"))
-    });
+    let user_path =
+        crate::session::home_root().map(|root| root.join("agents").join(format!("{name}.md")));
     let path = match std::fs::metadata(&project_path) {
         Ok(meta) if meta.is_file() => project_path,
         _ => match user_path {
@@ -250,10 +249,7 @@ pub(crate) enum SubagentModelRouting {
     },
     /// Profile pins a different model but the switch failed (unknown model,
     /// no factory, transport error). The parent model is kept.
-    Fallback {
-        model: String,
-        reason: &'static str,
-    },
+    Fallback { model: String, reason: &'static str },
 }
 
 /// Resolve a profile's `model`/`reasoning_effort` overrides against the
@@ -261,7 +257,13 @@ pub(crate) enum SubagentModelRouting {
 pub(crate) fn resolve_subagent_model(
     profile: Option<&AgentProfile>,
     parent_model: &str,
-    factory: Option<&std::sync::Arc<dyn Fn(&str) -> nonoclaw_core::Result<std::sync::Arc<nonoclaw_api::Client>> + Send + Sync>>,
+    factory: Option<
+        &std::sync::Arc<
+            dyn Fn(&str) -> nonoclaw_core::Result<std::sync::Arc<nonoclaw_api::Client>>
+                + Send
+                + Sync,
+        >,
+    >,
 ) -> SubagentModelRouting {
     let Some(model) = profile
         .and_then(|p| p.model.as_deref())
@@ -290,7 +292,10 @@ pub(crate) fn resolve_subagent_model(
 
 /// Apply a profile's `reasoning_effort` to child options. A non-empty profile
 /// effort always wins; an empty/absent field leaves the parent effort intact.
-pub(crate) fn apply_subagent_effort(options: &mut crate::EngineOptions, profile: Option<&AgentProfile>) {
+pub(crate) fn apply_subagent_effort(
+    options: &mut crate::EngineOptions,
+    profile: Option<&AgentProfile>,
+) {
     if let Some(effort) = profile
         .and_then(|p| p.reasoning_effort.as_deref())
         .map(str::trim)
@@ -319,8 +324,13 @@ pub(crate) fn resolve_subagent_environment(
 
 /// Apply a profile's `max_budget_usd` to child options. When both the profile
 /// and the parent options carry a budget, the lower (stricter) one wins.
-pub(crate) fn apply_subagent_budget(options: &mut crate::EngineOptions, profile: Option<&AgentProfile>) {
-    let Some(profile_budget) = profile.and_then(|p| p.max_budget_usd).filter(|b| b.is_finite() && *b > 0.0)
+pub(crate) fn apply_subagent_budget(
+    options: &mut crate::EngineOptions,
+    profile: Option<&AgentProfile>,
+) {
+    let Some(profile_budget) = profile
+        .and_then(|p| p.max_budget_usd)
+        .filter(|b| b.is_finite() && *b > 0.0)
     else {
         return;
     };
@@ -629,7 +639,8 @@ Body text here."#;
         let _env_guard = crate::TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let home = std::env::temp_dir().join(format!("nonoclaw-agent-home-{}", uuid::Uuid::new_v4()));
+        let home =
+            std::env::temp_dir().join(format!("nonoclaw-agent-home-{}", uuid::Uuid::new_v4()));
         let saved_home = std::env::var_os("NONOCLAW_HOME");
         std::env::set_var("NONOCLAW_HOME", &home);
 
@@ -963,9 +974,12 @@ Body text here."#;
         let resolve = std::sync::Arc::new(move |model: &str| {
             assert_eq!(model, "deepseek-v4-flash");
             Ok(factory.clone())
-        }) as std::sync::Arc<
-            dyn Fn(&str) -> nonoclaw_core::Result<std::sync::Arc<nonoclaw_api::Client>> + Send + Sync,
-        >;
+        })
+            as std::sync::Arc<
+                dyn Fn(&str) -> nonoclaw_core::Result<std::sync::Arc<nonoclaw_api::Client>>
+                    + Send
+                    + Sync,
+            >;
         match resolve_subagent_model(Some(&profile), "glm-5.3", Some(&resolve)) {
             SubagentModelRouting::Switched { model, client } => {
                 assert_eq!(model, "deepseek-v4-flash");
@@ -994,12 +1008,13 @@ Body text here."#;
 
         // Factory rejects the model.
         let resolve = std::sync::Arc::new(|_model: &str| {
-            Err(nonoclaw_core::Error::Config(
-                "unknown model".into(),
-            ))
-        }) as std::sync::Arc<
-            dyn Fn(&str) -> nonoclaw_core::Result<std::sync::Arc<nonoclaw_api::Client>> + Send + Sync,
-        >;
+            Err(nonoclaw_core::Error::Config("unknown model".into()))
+        })
+            as std::sync::Arc<
+                dyn Fn(&str) -> nonoclaw_core::Result<std::sync::Arc<nonoclaw_api::Client>>
+                    + Send
+                    + Sync,
+            >;
         match resolve_subagent_model(Some(&profile), "glm-5.3", Some(&resolve)) {
             SubagentModelRouting::Fallback { model, reason } => {
                 assert_eq!(model, "no-such-model");

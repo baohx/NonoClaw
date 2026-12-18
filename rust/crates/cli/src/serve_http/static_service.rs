@@ -113,10 +113,7 @@ pub(super) async fn spawn_tunnel(local_addr: &str) -> Option<String> {
     // OVERRIDES --url and serves http_status:404 for every request — the
     // quick-tunnel URL resolves and tunnels fine but every page 404s.
     let mut child = match tokio::process::Command::new("cloudflared")
-        .args(&tunnel_args(
-            &target,
-            stage_isolated_config().as_deref(),
-        ))
+        .args(&tunnel_args(&target, stage_isolated_config().as_deref()))
         .stderr(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .kill_on_drop(true)
@@ -193,7 +190,10 @@ fn tunnel_args(target: &str, isolated_config: Option<&str>) -> Vec<String> {
 fn stage_isolated_config() -> Option<String> {
     let mut file = tempfile::NamedTempFile::new().ok()?;
     std::io::Write::write_all(&mut file, b"no-autoupdate: true\n").ok()?;
-    file.into_temp_path().keep().ok().map(|p| p.display().to_string())
+    file.into_temp_path()
+        .keep()
+        .ok()
+        .map(|p| p.display().to_string())
 }
 
 #[cfg(test)]

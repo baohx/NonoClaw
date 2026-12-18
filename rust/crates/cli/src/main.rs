@@ -860,7 +860,9 @@ fn handle_event(json: bool, envelope: &EventEnvelope) {
                 eprintln!("\n▶ {name}");
             }
         }
-        EngineEvent::ToolResult { id, ok, preview, .. } => {
+        EngineEvent::ToolResult {
+            id, ok, preview, ..
+        } => {
             if json {
                 emit_json(&json!({"type":"tool_result","id":id,"ok":ok,"preview":preview}));
             } else {

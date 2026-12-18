@@ -238,8 +238,16 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             ops,
-            &["goToDefinition", "findReferences", "documentSymbol", "workspaceSymbol"]
+            &[
+                "goToDefinition",
+                "findReferences",
+                "documentSymbol",
+                "workspaceSymbol"
+            ]
         );
-        assert!(!ops.contains(&"hover"), "hover is advertised but not implemented");
+        assert!(
+            !ops.contains(&"hover"),
+            "hover is advertised but not implemented"
+        );
     }
 }

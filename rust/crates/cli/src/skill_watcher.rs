@@ -307,7 +307,10 @@ pub fn spawn_project_skill_watcher(projects: ProjectContextStore) -> tokio::task
 
 /// Static watcher retained for non-Web CLI/ACP sessions, whose project cannot
 /// change after startup.
-pub fn spawn_skill_watcher(skills_manager: Arc<RwLock<SkillsManager>>, cwd: PathBuf) -> std::thread::JoinHandle<()> {
+pub fn spawn_skill_watcher(
+    skills_manager: Arc<RwLock<SkillsManager>>,
+    cwd: PathBuf,
+) -> std::thread::JoinHandle<()> {
     // Detached OS thread, not `tokio::task::spawn_blocking`: the watcher loop
     // only exits when its channel is disconnected, which never happens for a
     // static watcher. A spawn_blocking task that never returns blocks the

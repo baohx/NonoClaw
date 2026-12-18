@@ -1,11 +1,14 @@
 //! Structured file operations executed inside the selected VM workspace.
-use crate::vm::{backend::{guest_ready_for_project, load_instance, load_vm_settings}, ssh};
+use crate::vm::{
+    backend::{guest_ready_for_project, load_instance, load_vm_settings},
+    ssh,
+};
 use nonoclaw_core::{Error, Result};
 use serde_json::Value;
 use sha2::Digest;
 use std::collections::BTreeMap;
-use std::time::{SystemTime, UNIX_EPOCH};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio_util::sync::CancellationToken;
 
 const WORKSPACE: &str = "/workspace";
@@ -15,8 +18,20 @@ fn isolated(settings: &crate::vm::VmSettings) -> bool {
 }
 
 pub fn workspace_root(cwd: &Path) -> String {
-    let name = cwd.file_name().and_then(|n| n.to_str()).unwrap_or("project");
-    let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
+    let name = cwd
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("project");
+    let safe: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
     format!("/workspace/{safe}")
 }
 const PY: &str = r#"import binascii,fnmatch,hashlib,json,os,pathlib,re,subprocess,sys,time
@@ -75,65 +90,142 @@ except Exception as e: fail(str(e))
 
 pub async fn run(cwd: &Path, request: Value, cancel: &CancellationToken) -> Result<Option<Value>> {
     let settings = load_vm_settings();
-    if cfg!(test) { return Ok(None); }
-    if settings.default_execution.as_deref() != Some("vm") { return Ok(None); }
-    if cancel.is_cancelled() { return Err(Error::Cancelled); }
-    let inst = load_instance(cwd, "default").ok_or_else(|| unavailable("VM instance `default` is unavailable. Run Vm ensure first."))?;
-    if !guest_ready_for_project(cwd, &inst) { return Err(unavailable("VM workspace is not ready for this project. Run Vm ensure first.")); }
+    if cfg!(test) {
+        return Ok(None);
+    }
+    if settings.default_execution.as_deref() != Some("vm") {
+        return Ok(None);
+    }
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    let inst = load_instance(cwd, "default")
+        .ok_or_else(|| unavailable("VM instance `default` is unavailable. Run Vm ensure first."))?;
+    if !guest_ready_for_project(cwd, &inst) {
+        return Err(unavailable(
+            "VM workspace is not ready for this project. Run Vm ensure first.",
+        ));
+    }
     let mut request = request;
     request["version"] = Value::from(1);
-    if isolated(&settings) { sync_in(cwd, &inst).await?; }
+    if isolated(&settings) {
+        sync_in(cwd, &inst).await?;
+    }
     let encoded = serde_json::to_vec(&request)
-        .map_err(|e| Error::Tool { tool: "VmWorkspace".into(), message: e.to_string() })?
-        .iter().map(|b| format!("{b:02x}")).collect::<String>();
+        .map_err(|e| Error::Tool {
+            tool: "VmWorkspace".into(),
+            message: e.to_string(),
+        })?
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
     let command = format!("python3 -c {} {}", shell_quote(PY), shell_quote(&encoded));
-    let (code, output) = ssh::exec(cwd, &inst, &command, 120).await.map_err(unavailable)?;
-    if code != 0 { return Err(unavailable(format!("VM workspace exited with code {code}: {output}"))); }
-    let value: Value = serde_json::from_str(output.trim()).map_err(|e| unavailable(format!("invalid VM workspace response: {e}")))?;
-    if isolated(&settings) && matches!(request["op"].as_str(), Some("write") | Some("edit")) { sync_out(cwd, &inst).await?; }
+    let (code, output) = ssh::exec(cwd, &inst, &command, 120)
+        .await
+        .map_err(unavailable)?;
+    if code != 0 {
+        return Err(unavailable(format!(
+            "VM workspace exited with code {code}: {output}"
+        )));
+    }
+    let value: Value = serde_json::from_str(output.trim())
+        .map_err(|e| unavailable(format!("invalid VM workspace response: {e}")))?;
+    if isolated(&settings) && matches!(request["op"].as_str(), Some("write") | Some("edit")) {
+        sync_out(cwd, &inst).await?;
+    }
     Ok(Some(value))
 }
 
 pub fn project_path(cwd: &Path, raw: &str) -> Result<String> {
-    let path = if Path::new(raw).is_absolute() { PathBuf::from(raw) } else { cwd.join(raw) };
+    let path = if Path::new(raw).is_absolute() {
+        PathBuf::from(raw)
+    } else {
+        cwd.join(raw)
+    };
     let path = path.canonicalize().unwrap_or(path);
-    if !path.starts_with(cwd) { return Err(Error::Tool { tool: "VmWorkspace".into(), message: "VM file tools only allow paths inside the current project".into() }); }
-    let root = if isolated(&load_vm_settings()) { workspace_root(cwd) } else { WORKSPACE.to_string() };
-    Ok(format!("{root}/{}", path.strip_prefix(cwd).unwrap_or(Path::new(".")).display()))
+    if !path.starts_with(cwd) {
+        return Err(Error::Tool {
+            tool: "VmWorkspace".into(),
+            message: "VM file tools only allow paths inside the current project".into(),
+        });
+    }
+    let root = if isolated(&load_vm_settings()) {
+        workspace_root(cwd)
+    } else {
+        WORKSPACE.to_string()
+    };
+    Ok(format!(
+        "{root}/{}",
+        path.strip_prefix(cwd).unwrap_or(Path::new(".")).display()
+    ))
 }
-fn shell_quote(s: &str) -> String { format!("'{}'", s.replace('\'', "'\\''")) }
-fn unavailable(message: impl Into<String>) -> Error { Error::Tool { tool: "VmWorkspace".into(), message: message.into() } }
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+fn unavailable(message: impl Into<String>) -> Error {
+    Error::Tool {
+        tool: "VmWorkspace".into(),
+        message: message.into(),
+    }
+}
 
-
-fn manifest_path(cwd: &Path) -> PathBuf { cwd.join(".nonoclaw/vm/default/workspace-manifest.json") }
+fn manifest_path(cwd: &Path) -> PathBuf {
+    cwd.join(".nonoclaw/vm/default/workspace-manifest.json")
+}
 
 fn host_manifest(root: &Path) -> std::io::Result<BTreeMap<String, String>> {
     fn visit(root: &Path, dir: &Path, out: &mut BTreeMap<String, String>) -> std::io::Result<()> {
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
-            if entry.file_name() == ".nonoclaw" { continue; }
+            if entry.file_name() == ".nonoclaw" {
+                continue;
+            }
             let path = entry.path();
-            if path.is_dir() { visit(root, &path, out)?; }
-            else if path.is_file() {
+            if path.is_dir() {
+                visit(root, &path, out)?;
+            } else if path.is_file() {
                 let bytes = std::fs::read(&path)?;
                 let hash = format!("{:x}", sha2::Sha256::digest(&bytes));
-                out.insert(path.strip_prefix(root).unwrap_or(&path).to_string_lossy().into_owned(), hash);
+                out.insert(
+                    path.strip_prefix(root)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .into_owned(),
+                    hash,
+                );
             }
         }
         Ok(())
     }
-    let mut out = BTreeMap::new(); visit(root, root, &mut out)?; Ok(out)
+    let mut out = BTreeMap::new();
+    visit(root, root, &mut out)?;
+    Ok(out)
 }
 
-async fn guest_manifest(cwd: &Path, inst: &crate::vm::VmInstance, root: &str) -> Result<BTreeMap<String, String>> {
-    let command = format!("find {} -type f -not -path '*/.nonoclaw/*' -print0 | xargs -0 sha256sum", shell_quote(root));
-    let (code, output) = ssh::exec(cwd, inst, &command, 120).await.map_err(unavailable)?;
-    if code != 0 { return Err(unavailable(format!("guest manifest failed: {output}"))); }
+async fn guest_manifest(
+    cwd: &Path,
+    inst: &crate::vm::VmInstance,
+    root: &str,
+) -> Result<BTreeMap<String, String>> {
+    let command = format!(
+        "find {} -type f -not -path '*/.nonoclaw/*' -print0 | xargs -0 sha256sum",
+        shell_quote(root)
+    );
+    let (code, output) = ssh::exec(cwd, inst, &command, 120)
+        .await
+        .map_err(unavailable)?;
+    if code != 0 {
+        return Err(unavailable(format!("guest manifest failed: {output}")));
+    }
     let mut out = BTreeMap::new();
     for line in output.lines() {
-        let Some((hash, path)) = line.split_once("  ") else { continue };
+        let Some((hash, path)) = line.split_once("  ") else {
+            continue;
+        };
         let prefix = format!("{root}/");
-        if let Some(relative) = path.strip_prefix(&prefix) { out.insert(relative.to_string(), hash.to_string()); }
+        if let Some(relative) = path.strip_prefix(&prefix) {
+            out.insert(relative.to_string(), hash.to_string());
+        }
     }
     Ok(out)
 }
@@ -141,35 +233,73 @@ async fn guest_manifest(cwd: &Path, inst: &crate::vm::VmInstance, root: &str) ->
 pub async fn sync_in(cwd: &Path, inst: &crate::vm::VmInstance) -> Result<()> {
     let root = workspace_root(cwd);
     let base = host_manifest(cwd).map_err(|e| unavailable(e.to_string()))?;
-    if let Some(parent) = manifest_path(cwd).parent() { std::fs::create_dir_all(parent).map_err(|e| unavailable(e.to_string()))?; }
-    std::fs::write(manifest_path(cwd), serde_json::to_vec_pretty(&base).unwrap()).map_err(|e| unavailable(e.to_string()))?;
-    ssh::exec(cwd, inst, &format!("rm -rf {} && mkdir -p {}", shell_quote(&root), shell_quote(&root)), 30).await.map_err(unavailable)?;
-    ssh::put(cwd, inst, cwd, "/workspace/").await.map_err(unavailable)
+    if let Some(parent) = manifest_path(cwd).parent() {
+        std::fs::create_dir_all(parent).map_err(|e| unavailable(e.to_string()))?;
+    }
+    std::fs::write(
+        manifest_path(cwd),
+        serde_json::to_vec_pretty(&base).unwrap(),
+    )
+    .map_err(|e| unavailable(e.to_string()))?;
+    ssh::exec(
+        cwd,
+        inst,
+        &format!(
+            "mkdir -p /workspace && rm -rf {} && mkdir -p {}",
+            shell_quote(&root),
+            shell_quote(&root)
+        ),
+        30,
+    )
+    .await
+    .map_err(unavailable)?;
+    ssh::put(cwd, inst, cwd, "/workspace/")
+        .await
+        .map_err(unavailable)
 }
 
 pub async fn sync_out(cwd: &Path, inst: &crate::vm::VmInstance) -> Result<()> {
     let root = workspace_root(cwd);
-    let base: BTreeMap<String, String> = std::fs::read(manifest_path(cwd)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let base: BTreeMap<String, String> = std::fs::read(manifest_path(cwd))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
     let current = host_manifest(cwd).map_err(|e| unavailable(e.to_string()))?;
     let guest = guest_manifest(cwd, inst, &root).await?;
     if current != base {
-        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
         let conflict = cwd.join(format!(".nonoclaw/vm/conflicts/{stamp}"));
         std::fs::create_dir_all(&conflict).map_err(|e| unavailable(e.to_string()))?;
-        ssh::get(cwd, inst, &root, &conflict).await.map_err(unavailable)?;
-        return Err(unavailable(format!("project changed during VM execution; guest copy saved in {}", conflict.display())));
+        ssh::get(cwd, inst, &root, &conflict)
+            .await
+            .map_err(unavailable)?;
+        return Err(unavailable(format!(
+            "project changed during VM execution; guest copy saved in {}",
+            conflict.display()
+        )));
     }
     let temp = cwd.join(".nonoclaw/vm/sync-out");
     tokio::fs::remove_dir_all(&temp).await.ok();
-    tokio::fs::create_dir_all(&temp).await.map_err(|e| unavailable(e.to_string()))?;
-    ssh::get(cwd, inst, &root, &temp).await.map_err(unavailable)?;
+    tokio::fs::create_dir_all(&temp)
+        .await
+        .map_err(|e| unavailable(e.to_string()))?;
+    ssh::get(cwd, inst, &root, &temp)
+        .await
+        .map_err(unavailable)?;
     let source = temp.join(cwd.file_name().unwrap_or_default());
     for relative in current.keys().filter(|p| !guest.contains_key(*p)) {
         std::fs::remove_file(cwd.join(relative)).ok();
     }
     copy_tree(&source, cwd).map_err(|e| unavailable(e.to_string()))?;
     let next = host_manifest(cwd).map_err(|e| unavailable(e.to_string()))?;
-    std::fs::write(manifest_path(cwd), serde_json::to_vec_pretty(&next).unwrap()).map_err(|e| unavailable(e.to_string()))?;
+    std::fs::write(
+        manifest_path(cwd),
+        serde_json::to_vec_pretty(&next).unwrap(),
+    )
+    .map_err(|e| unavailable(e.to_string()))?;
     tokio::fs::remove_dir_all(&temp).await.ok();
     Ok(())
 }
@@ -177,7 +307,14 @@ pub async fn sync_out(cwd: &Path, inst: &crate::vm::VmInstance) -> Result<()> {
 fn copy_tree(source: &Path, target: &Path) -> std::io::Result<()> {
     if source.is_dir() {
         std::fs::create_dir_all(target)?;
-        for entry in std::fs::read_dir(source)? { let entry = entry?; if entry.file_name() != ".nonoclaw" { copy_tree(&entry.path(), &target.join(entry.file_name()))?; } }
-    } else { std::fs::copy(source, target)?; }
+        for entry in std::fs::read_dir(source)? {
+            let entry = entry?;
+            if entry.file_name() != ".nonoclaw" {
+                copy_tree(&entry.path(), &target.join(entry.file_name()))?;
+            }
+        }
+    } else {
+        std::fs::copy(source, target)?;
+    }
     Ok(())
 }

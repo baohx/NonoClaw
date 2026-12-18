@@ -62,10 +62,16 @@ impl VmSupervisor for FirecrackerBackend {
         bridge_host_proxy(&tap_ip, proxy).await;
         // NFSv4 mounts the export's own root, so the guest must be handed the
         // full `<tap_ip>:<dir>` spec — not just the server.
-        let nfs_spec = if crate::vm::backend::load_vm_settings().workspace_mode.as_deref() == Some("isolated") {
-        tracing::info!("VM isolated workspace enabled, skipping NFS export");
-        String::new()
-    } else { export_workspace(&tap_ip, cwd).await };
+        let nfs_spec = if crate::vm::backend::load_vm_settings()
+            .workspace_mode
+            .as_deref()
+            == Some("isolated")
+        {
+            tracing::info!("VM isolated workspace enabled, skipping NFS export");
+            String::new()
+        } else {
+            export_workspace(&tap_ip, cwd).await
+        };
         // Guest HTTP clients get the bridge (not the host's loopback port). Absent
         // when no proxy runs, in which case the guest uses direct NAT.
         let proxy_arg = match proxy {
@@ -132,37 +138,52 @@ impl VmSupervisor for FirecrackerBackend {
         let dir_str = dir.to_string_lossy().to_string();
         let status = Command::new("docker")
             .args([
-                "run", "-d", "--name", &cid,
+                "run",
+                "-d",
+                "--name",
+                &cid,
                 // jailer-equivalent hardening:
-                "--cap-drop", "ALL",
-                "--cap-add", "NET_ADMIN",
+                "--cap-drop",
+                "ALL",
+                "--cap-add",
+                "NET_ADMIN",
                 // dnsmasq needs NET_RAW to open the DHCP packet socket and
                 // NET_BIND_SERVICE to bind port 67; without them it dies with
                 // "failed to bind DHCP server socket: Permission denied".
-                "--cap-add", "NET_RAW",
-                "--cap-add", "NET_BIND_SERVICE",
+                "--cap-add",
+                "NET_RAW",
+                "--cap-add",
+                "NET_BIND_SERVICE",
                 // The instance dir is owned by the host user (uid 1000, mode
                 // 644) but this container runs as root (uid 0 = "other"). With
                 // ALL caps dropped, root loses its DAC bypass, so opening
                 // rootfs.img O_RDWR / dnsmasq.log O_APPEND fails with EPERM.
                 // DAC_OVERRIDE restores the file-permission bypass the real
                 // firecracker jailer also holds.
-                "--cap-add", "DAC_OVERRIDE",
-                "--security-opt", "no-new-privileges",
-                "--device", "/dev/kvm",
-                "--device", "/dev/net/tun",
+                "--cap-add",
+                "DAC_OVERRIDE",
+                "--security-opt",
+                "no-new-privileges",
+                "--device",
+                "/dev/kvm",
+                "--device",
+                "/dev/net/tun",
                 // host netns so tap + NAT rules act on the host itself:
-                "--network", "host",
+                "--network",
+                "host",
                 // Mount host assets at /host-assets, NOT /assets: the runtime
                 // image bakes firecracker at /assets/bin/firecracker, so mounting
                 // over /assets would shadow it ("firecracker: not found", exit 1).
-                "-v", &format!("{assets_str}:/host-assets:ro"),
-                "-v", &format!("{dir_str}:/vm"),
+                "-v",
+                &format!("{assets_str}:/host-assets:ro"),
+                "-v",
+                &format!("{dir_str}:/vm"),
                 RUNTIME_IMAGE,
                 // run the entry script through a shell: without `sh -c` docker
                 // treats the script as argv[0] and tries to exec a file by that
                 // (multi-line) name → "no such file or directory" (exit 127).
-                "sh", "-c",
+                "sh",
+                "-c",
             ])
             .arg(entry_script(&tap_ip, &guest_ip))
             .stdout(std::process::Stdio::piped())
@@ -222,7 +243,10 @@ async fn export_workspace(tap_ip: &str, cwd: &Path) -> String {
     };
     let dir = dir.to_string_lossy().to_string();
     // Host part of the tap /30 (172.29.N.1) -> scope to this VM's subnet.
-    let subnet = tap_ip.rsplit_once('.').map(|(s, _)| format!("{s}.0/30")).unwrap_or_default();
+    let subnet = tap_ip
+        .rsplit_once('.')
+        .map(|(s, _)| format!("{s}.0/30"))
+        .unwrap_or_default();
     if subnet.is_empty() {
         return String::new();
     }
@@ -234,7 +258,8 @@ async fn export_workspace(tap_ip: &str, cwd: &Path) -> String {
     // duplicate dir lines (exportfs rejects those). Idempotent: skip the entry
     // when already present, append when missing, create the line for a first
     // export of this dir.
-    let entry = format!("{subnet}(rw,sync,no_subtree_check,insecure,all_squash,anonuid=1000,anongid=1000)");
+    let entry =
+        format!("{subnet}(rw,sync,no_subtree_check,insecure,all_squash,anonuid=1000,anongid=1000)");
     let script = format!(
         r#"apk add --no-cache nfs-utils >/dev/null 2>&1
 test -f /hostetc/exports || touch /hostetc/exports
@@ -262,7 +287,10 @@ nsenter -t 1 -m -n exportfs -ra 2>&1 || echo EXPORTFS_FAILED"#
         .output()
         .await;
     match out {
-        Ok(o) if o.status.success() && !String::from_utf8_lossy(&o.stdout).contains("EXPORTFS_FAILED") => {
+        Ok(o)
+            if o.status.success()
+                && !String::from_utf8_lossy(&o.stdout).contains("EXPORTFS_FAILED") =>
+        {
             tracing::debug!("exported {dir} to {subnet} for guest {WORKSPACE_MOUNT}");
             spec
         }
@@ -295,7 +323,10 @@ pub(crate) const PROXY_BRIDGE_PORT: u16 = 20_172;
 async fn bridge_host_proxy(tap_ip: &str, proxy: Option<u16>) {
     // Kill any bridge left over from a previous boot; its target port may differ.
     let _ = Command::new("pkill")
-        .args(["-f", &format!("TCP-LISTEN:{PROXY_BRIDGE_PORT},bind={tap_ip}")])
+        .args([
+            "-f",
+            &format!("TCP-LISTEN:{PROXY_BRIDGE_PORT},bind={tap_ip}"),
+        ])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
@@ -306,7 +337,9 @@ async fn bridge_host_proxy(tap_ip: &str, proxy: Option<u16>) {
         return;
     };
     if !crate::vm::backend::have("socat").await {
-        tracing::warn!("host proxy on 127.0.0.1:{port} found but socat is missing; guest stays direct");
+        tracing::warn!(
+            "host proxy on 127.0.0.1:{port} found but socat is missing; guest stays direct"
+        );
         return;
     }
     // Detached: the bridge must outlive this call, and the guest container is
@@ -320,7 +353,9 @@ async fn bridge_host_proxy(tap_ip: &str, proxy: Option<u16>) {
         .stderr(std::process::Stdio::null())
         .spawn();
     match spawned {
-        Ok(_) => tracing::info!("bridged host proxy 127.0.0.1:{port} -> {tap_ip}:{PROXY_BRIDGE_PORT}"),
+        Ok(_) => {
+            tracing::info!("bridged host proxy 127.0.0.1:{port} -> {tap_ip}:{PROXY_BRIDGE_PORT}")
+        }
         Err(e) => tracing::warn!("failed to bridge host proxy: {e}"),
     }
 }
@@ -341,7 +376,9 @@ async fn ensure_forwarding_enabled() {
         .output()
         .await
     {
-        Ok(o) if o.status.success() => tracing::info!("enabled net.ipv4.ip_forward for microVM egress"),
+        Ok(o) if o.status.success() => {
+            tracing::info!("enabled net.ipv4.ip_forward for microVM egress")
+        }
         _ => tracing::warn!(
             "{PATH} is not 1 — microVM guests will have no egress. \
              Run: sudo sysctl -w net.ipv4.ip_forward=1"
@@ -457,7 +494,10 @@ async fn ensure_runtime_image() -> Result<(), String> {
     let repo = find_repo_root()?;
     let script = repo.join("scripts/vm/build-runtime.sh");
     if !script.is_file() {
-        return Err(format!("runtime build script missing: {}", script.display()));
+        return Err(format!(
+            "runtime build script missing: {}",
+            script.display()
+        ));
     }
     let status = Command::new("bash")
         .arg(&script)
@@ -501,11 +541,13 @@ async fn wait_guest_ready(cid: &str, guest_ip: &str) -> Result<(), String> {
                 .args(["logs", "--tail", "40", cid])
                 .output()
                 .await
-                .map(|o| format!(
-                    "{}{}",
-                    String::from_utf8_lossy(&o.stdout),
-                    String::from_utf8_lossy(&o.stderr)
-                ))
+                .map(|o| {
+                    format!(
+                        "{}{}",
+                        String::from_utf8_lossy(&o.stdout),
+                        String::from_utf8_lossy(&o.stderr)
+                    )
+                })
                 .unwrap_or_default();
             return Err(format!("VM container exited during boot:\n{logs}"));
         }

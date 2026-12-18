@@ -6,7 +6,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
@@ -100,7 +99,9 @@ across sessions. Linux+KVM uses Firecracker, otherwise QEMU (macOS included)."
             "list" => {
                 let insts = scan_instances(cwd);
                 if insts.is_empty() {
-                    return Ok(ToolResult::ok("No VM instances. Create one with {\"type\":\"create\"}."));
+                    return Ok(ToolResult::ok(
+                        "No VM instances. Create one with {\"type\":\"create\"}.",
+                    ));
                 }
                 let mut out = String::new();
                 for i in insts {
@@ -120,7 +121,9 @@ across sessions. Linux+KVM uses Firecracker, otherwise QEMU (macOS included)."
                 let Some(inst) = load_instance(cwd, &name) else {
                     return Ok(ToolResult::error(format!("no VM instance named '{name}'")));
                 };
-                Ok(ToolResult::ok(serde_json::to_string_pretty(&inst).unwrap_or_default()))
+                Ok(ToolResult::ok(
+                    serde_json::to_string_pretty(&inst).unwrap_or_default(),
+                ))
             }
             "viewer" => {
                 // Human take-over: report the VNC address to watch/drive the
@@ -197,7 +200,9 @@ across sessions. Linux+KVM uses Firecracker, otherwise QEMU (macOS included)."
                     .ok_or_else(|| Error::Other(format!("no VM instance named '{name}'")))?;
                 if inst.state == VmState::Running {
                     let sup = backend_for(&inst);
-                    sup.stop(cwd, &inst).await.map_err(|e| Error::Other(format!("stop failed: {e}")))?;
+                    sup.stop(cwd, &inst)
+                        .await
+                        .map_err(|e| Error::Other(format!("stop failed: {e}")))?;
                 }
                 clear_supervisor_owner(cwd, &inst.name);
                 inst.state = VmState::Stopped;
@@ -222,7 +227,10 @@ across sessions. Linux+KVM uses Firecracker, otherwise QEMU (macOS included)."
                     std::fs::remove_dir_all(&shared)
                         .map_err(|e| Error::Other(format!("rm shared spool: {e}")))?;
                 }
-                Ok(ToolResult::ok(format!("destroyed '{name}' ({})", dir.display())))
+                Ok(ToolResult::ok(format!(
+                    "destroyed '{name}' ({})",
+                    dir.display()
+                )))
             }
             other => Err(Error::Other(format!("unknown action '{other}'"))),
         }
@@ -232,11 +240,7 @@ across sessions. Linux+KVM uses Firecracker, otherwise QEMU (macOS included)."
 /// Materialise a new instance: pick backend, copy+grow the base rootfs, write
 /// the instance record and SSH key. Returns (instance dir, chosen backend).
 /// Shared by the `create` and `ensure` actions.
-fn create_instance(
-    cwd: &Path,
-    name: &str,
-    image: Option<String>,
-) -> Result<(PathBuf, VmBackend)> {
+fn create_instance(cwd: &Path, name: &str, image: Option<String>) -> Result<(PathBuf, VmBackend)> {
     let settings = load_vm_settings();
     let backend = pick_backend(&settings);
     let slot = next_slot(cwd);
@@ -406,9 +410,13 @@ fn pick_backend(settings: &super::backend::VmSettings) -> VmBackend {
         Some("firecracker") => VmBackend::Firecracker,
         _ => {
             #[cfg(target_os = "linux")]
-            { VmBackend::Firecracker }
+            {
+                VmBackend::Firecracker
+            }
             #[cfg(not(target_os = "linux"))]
-            { VmBackend::Qemu }
+            {
+                VmBackend::Qemu
+            }
         }
     }
 }
@@ -470,7 +478,9 @@ impl Tool for VmExecTool {
         let command = input["command"].as_str().unwrap_or_default().to_string();
         let timeout_ms = input["timeoutMs"].as_u64().unwrap_or(60_000);
         let Some(inst) = load_instance(ctx.cwd, name) else {
-            return Ok(ToolResult::error(format!("no VM instance {name:?} — create+start first")));
+            return Ok(ToolResult::error(format!(
+                "no VM instance {name:?} — create+start first"
+            )));
         };
         if !guest_ready_for_project(ctx.cwd, &inst) {
             return Ok(ToolResult::error(format!(
@@ -481,14 +491,22 @@ impl Tool for VmExecTool {
         // The project is NFS-mounted at /workspace when the host exported it, so
         // land there by default; fall back to root's home if the mount failed.
         let isolated = load_vm_settings().workspace_mode.as_deref() == Some("isolated");
-        if isolated { super::workspace::sync_in(ctx.cwd, &inst).await?; }
-        let workdir = if isolated { super::workspace::workspace_root(ctx.cwd) } else { super::firecracker::WORKSPACE_MOUNT.to_string() };
+        if isolated {
+            super::workspace::sync_in(ctx.cwd, &inst).await?;
+        }
+        let workdir = if isolated {
+            super::workspace::workspace_root(ctx.cwd)
+        } else {
+            super::firecracker::WORKSPACE_MOUNT.to_string()
+        };
         let cmdline = format!(
             "bash -lc {}",
             shell_quote(&format!("cd {} 2>/dev/null || true\n{command}", workdir))
         );
         let result = ssh::exec(ctx.cwd, &inst, &cmdline, timeout_ms / 1000).await;
-        if isolated { let _ = super::workspace::sync_out(ctx.cwd, &inst).await; }
+        if isolated {
+            let _ = super::workspace::sync_out(ctx.cwd, &inst).await;
+        }
         match result {
             Ok((code, out)) => Ok(ToolResult::ok(format!("[exit {code}]\n{out}"))),
             Err(e) => Ok(ToolResult::error(e)),
@@ -576,9 +594,18 @@ impl Tool for VmFsTool {
                 }
                 // ensure remote dir exists
                 let parent = parent_of(vm_path);
-                let _ = ssh::exec(ctx.cwd, &inst, &format!("mkdir -p {}", shell_quote(&parent)), 15).await;
+                let _ = ssh::exec(
+                    ctx.cwd,
+                    &inst,
+                    &format!("mkdir -p {}", shell_quote(&parent)),
+                    15,
+                )
+                .await;
                 match ssh::put(ctx.cwd, &inst, &host, vm_path).await {
-                    Ok(()) => Ok(ToolResult::ok(format!("put {} → vm:{vm_path}", host.display()))),
+                    Ok(()) => Ok(ToolResult::ok(format!(
+                        "put {} → vm:{vm_path}",
+                        host.display()
+                    ))),
                     Err(e) => Ok(ToolResult::error(e)),
                 }
             }
@@ -588,7 +615,9 @@ impl Tool for VmFsTool {
                     return Ok(ToolResult::error("vmPath required"));
                 }
                 let spool = ssh::spool_dir(ctx.cwd, name);
-                tokio::fs::create_dir_all(&spool).await.map_err(|e| Error::Other(e.to_string()))?;
+                tokio::fs::create_dir_all(&spool)
+                    .await
+                    .map_err(|e| Error::Other(e.to_string()))?;
                 let file_name = Path::new(vm_path)
                     .file_name()
                     .map(|s| s.to_string_lossy().to_string())
@@ -600,7 +629,8 @@ impl Tool for VmFsTool {
                         Ok(ToolResult::ok(format!(
                             "got vm:{vm_path} → {} ({})",
                             local.display(),
-                            meta.map(|m| format!("{} bytes", m.len())).unwrap_or_default()
+                            meta.map(|m| format!("{} bytes", m.len()))
+                                .unwrap_or_default()
                         )))
                     }
                     Err(e) => Ok(ToolResult::error(e)),
@@ -696,7 +726,10 @@ impl Tool for VmBrowserTool {
         })
     }
     fn is_read_only(&self, input: &Value) -> bool {
-        matches!(input["type"].as_str(), Some("snapshot") | Some("screenshot"))
+        matches!(
+            input["type"].as_str(),
+            Some("snapshot") | Some("screenshot")
+        )
     }
     fn is_concurrency_safe(&self, _input: &Value) -> bool {
         true
@@ -726,7 +759,9 @@ impl Tool for VmBrowserTool {
                 }
             }
             "snapshot" => match super::cdp::eval(&inst, SNAPSHOT_JS).await {
-                Ok(v) => Ok(ToolResult::ok(v.as_str().unwrap_or("(empty snapshot)").to_string())),
+                Ok(v) => Ok(ToolResult::ok(
+                    v.as_str().unwrap_or("(empty snapshot)").to_string(),
+                )),
                 Err(e) => Ok(ToolResult::error(e)),
             },
             "screenshot" => {
@@ -762,7 +797,11 @@ impl Tool for VmBrowserTool {
                 let text = input["text"].as_str().unwrap_or_default();
                 let submit = input["submit"].as_bool().unwrap_or(false);
                 match super::cdp::type_text(&inst, text, submit).await {
-                    Ok(()) => Ok(ToolResult::ok(format!("typed {} chars{}", text.len(), if submit { " + Enter" } else { "" }))),
+                    Ok(()) => Ok(ToolResult::ok(format!(
+                        "typed {} chars{}",
+                        text.len(),
+                        if submit { " + Enter" } else { "" }
+                    ))),
                     Err(e) => Ok(ToolResult::error(e)),
                 }
             }
@@ -779,7 +818,9 @@ impl Tool for VmBrowserTool {
             "eval" => {
                 let expr = input["expression"].as_str().unwrap_or_default();
                 match super::cdp::eval(&inst, expr).await {
-                    Ok(v) => Ok(ToolResult::ok(serde_json::to_string_pretty(&v).unwrap_or_default())),
+                    Ok(v) => Ok(ToolResult::ok(
+                        serde_json::to_string_pretty(&v).unwrap_or_default(),
+                    )),
                     Err(e) => Ok(ToolResult::error(e)),
                 }
             }
@@ -870,12 +911,24 @@ mod tests {
         const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let mut enc = String::new();
         for chunk in data.chunks(3) {
-            let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+            let b = [
+                chunk[0],
+                *chunk.get(1).unwrap_or(&0),
+                *chunk.get(2).unwrap_or(&0),
+            ];
             let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
             enc.push(T[(n >> 18) as usize & 63] as char);
             enc.push(T[(n >> 12) as usize & 63] as char);
-            enc.push(if chunk.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
-            enc.push(if chunk.len() > 2 { T[n as usize & 63] as char } else { '=' });
+            enc.push(if chunk.len() > 1 {
+                T[(n >> 6) as usize & 63] as char
+            } else {
+                '='
+            });
+            enc.push(if chunk.len() > 2 {
+                T[n as usize & 63] as char
+            } else {
+                '='
+            });
         }
         assert_eq!(base64_decode(&enc).unwrap(), data);
     }
@@ -913,7 +966,8 @@ mod tests {
 
         release_project_vms(&project).await;
 
-        let raw = std::fs::read_to_string(instance_dir(&project, &name).join("state.json")).unwrap();
+        let raw =
+            std::fs::read_to_string(instance_dir(&project, &name).join("state.json")).unwrap();
         let saved: VmInstance = serde_json::from_str(&raw).unwrap();
         assert_eq!(saved.state, VmState::Stopped);
         assert!(saved.started_project.is_none());

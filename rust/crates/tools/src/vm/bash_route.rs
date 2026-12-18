@@ -6,11 +6,11 @@
 //! build commands behave the same way they do locally — the whole point of the
 //! shared mount is that the agent does not have to care which side it runs on.
 
+use crate::tool::ToolResult;
 use crate::vm::{
     backend::{guest_ready_for_project, load_instance, load_vm_settings},
     ssh,
 };
-use crate::tool::ToolResult;
 use nonoclaw_core::Error;
 use serde_json::Value;
 use std::path::Path;
@@ -23,7 +23,14 @@ const WORKSPACE: &str = crate::vm::firecracker::WORKSPACE_MOUNT;
 /// itself, the host filesystem outside the project, container runtime) and would
 /// either fail or give a misleading answer inside the guest.
 const HOST_ONLY: &[&str] = &[
-    "docker", "podman", "systemctl", "journalctl", "sudo", "apt", "apt-get", "dpkg",
+    "docker",
+    "podman",
+    "systemctl",
+    "journalctl",
+    "sudo",
+    "apt",
+    "apt-get",
+    "dpkg",
 ];
 
 /// Run `command` in the guest when VM-default execution is on.
@@ -39,7 +46,9 @@ pub async fn maybe_run_in_vm(
     cancel: &CancellationToken,
 ) -> Option<Result<ToolResult, Error>> {
     let settings = load_vm_settings();
-    if cfg!(test) { return None; }
+    if cfg!(test) {
+        return None;
+    }
     if settings.default_execution.as_deref().unwrap_or("vm") != "vm" {
         return None;
     }
@@ -48,7 +57,11 @@ pub async fn maybe_run_in_vm(
     }
     let inst = match load_instance(cwd, "default") {
         Some(inst) => inst,
-        None => return Some(Err(vm_required("VM instance `default` is unavailable. Run Vm ensure first."))),
+        None => {
+            return Some(Err(vm_required(
+                "VM instance `default` is unavailable. Run Vm ensure first.",
+            )))
+        }
     };
     if !guest_ready_for_project(cwd, &inst) {
         return Some(Err(vm_required(format!(
@@ -60,7 +73,12 @@ pub async fn maybe_run_in_vm(
     // guest would run the command in an empty /workspace and silently produce
     // wrong results. Fall back to the host instead.
     let isolated = settings.workspace_mode.as_deref() == Some("isolated");
-    if isolated { crate::vm::workspace::sync_in(cwd, &inst).await.map_err(|e| vm_required(e.to_string())).ok()?; }
+    if isolated {
+        crate::vm::workspace::sync_in(cwd, &inst)
+            .await
+            .map_err(|e| vm_required(e.to_string()))
+            .ok()?;
+    }
     let (code, has_mount) = match ssh::exec(
         cwd,
         &inst,
@@ -76,7 +94,9 @@ pub async fn maybe_run_in_vm(
     };
     let _ = code;
     if !isolated && !has_mount {
-        return Some(Err(vm_required(format!("VM workspace {WORKSPACE} is not mounted. Restart the VM with Vm ensure."))));
+        return Some(Err(vm_required(format!(
+            "VM workspace {WORKSPACE} is not mounted. Restart the VM with Vm ensure."
+        ))));
     }
 
     let timeout_secs = input["timeout_ms"]
@@ -87,7 +107,11 @@ pub async fn maybe_run_in_vm(
     // All host fallbacks are past; this command WILL run in the guest. Rewrite
     // host project-root paths so absolute-path commands still find the files.
     let translated = translate_to_workspace(command, &cwd.to_string_lossy());
-    let workdir = if isolated { crate::vm::workspace::workspace_root(cwd) } else { WORKSPACE.to_string() };
+    let workdir = if isolated {
+        crate::vm::workspace::workspace_root(cwd)
+    } else {
+        WORKSPACE.to_string()
+    };
     let script = format!("cd {} && {}", shell_quote(&workdir), translated);
     let run = ssh::exec(cwd, &inst, &script, timeout_secs);
     let result = tokio::select! {
@@ -96,24 +120,31 @@ pub async fn maybe_run_in_vm(
     };
     match result {
         Ok((exit_code, output)) => {
-            if isolated { let _ = crate::vm::workspace::sync_out(cwd, &inst).await; }
-            Some(Ok(ToolResult::ok(format!(
-            "[vm] {output}{}",
-            if exit_code == 0 {
-                String::new()
-            } else {
-                format!("\n[exit {exit_code}]")
+            if isolated {
+                let _ = crate::vm::workspace::sync_out(cwd, &inst).await;
             }
-        ))))
-        },
+            Some(Ok(ToolResult::ok(format!(
+                "[vm] {output}{}",
+                if exit_code == 0 {
+                    String::new()
+                } else {
+                    format!("\n[exit {exit_code}]")
+                }
+            ))))
+        }
         Err(e) => Some(Ok(ToolResult::error(format!("[vm] failed: {e}")))),
     }
 }
 
-fn shell_quote(s: &str) -> String { format!("'{}'", s.replace('\'', "'\\''")) }
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
 
 fn vm_required(message: impl Into<String>) -> Error {
-    Error::Tool { tool: "Bash".into(), message: message.into() }
+    Error::Tool {
+        tool: "Bash".into(),
+        message: message.into(),
+    }
 }
 
 /// True when the command's first word targets host-only tooling.
@@ -129,7 +160,9 @@ fn is_host_only(command: &str) -> bool {
         // Git network subcommands need host SSH credentials / host keys; the
         // guest has neither, so they always fail there (Host key verification
         // failed). Route them to the host like other credential-bound tools.
-        Some("git") => git_subcommand(tokens).map(is_git_network_subcommand).unwrap_or(false),
+        Some("git") => git_subcommand(tokens)
+            .map(is_git_network_subcommand)
+            .unwrap_or(false),
         _ => false,
     }
 }
@@ -149,7 +182,10 @@ fn git_subcommand<'a>(tokens: impl Iterator<Item = &'a str>) -> Option<&'a str> 
             if flag.contains('=') {
                 continue;
             }
-            if matches!(t, "--git-dir" | "--work-tree" | "--namespace" | "--exec-path") {
+            if matches!(
+                t,
+                "--git-dir" | "--work-tree" | "--namespace" | "--exec-path"
+            ) {
                 skip_next = true;
             }
             continue;

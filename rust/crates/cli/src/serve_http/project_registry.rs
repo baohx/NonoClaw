@@ -90,24 +90,41 @@ impl ProjectRegistry {
         Ok(Self::snapshot(&doc))
     }
 
-    /// Remove the entry matching `path` (compared after canonicalization when
-    /// the path still resolves). Refuses to remove the active project.
+    /// Remove the entry matching `path`. Existing paths are canonicalized so
+    /// equivalent spellings still work. Missing paths are matched against the
+    /// stored absolute path directly, which lets the registry forget projects
+    /// whose directories were removed outside the UI. Refuses to remove the
+    /// active project.
     pub(super) async fn remove(
         &self,
         path: &str,
         active_cwd: &Path,
     ) -> Result<Vec<RegisteredProject>, String> {
-        let canonical = canonical_project_dir(path)?;
-        let active = canonical_project_dir(&active_cwd.to_string_lossy())
-            .unwrap_or_else(|_| active_cwd.to_path_buf());
-        if canonical == active {
-            return Err("cannot remove the active project".to_string());
+        if path.trim().is_empty() {
+            return Err("project path is empty".to_string());
         }
         let mut doc = self.state.lock().await;
-        if doc.projects.iter().any(|p| p.path == canonical) {
-            doc.projects.retain(|p| p.path != canonical);
-            self.persist(&doc).await;
+        let canonical = canonical_project_dir(path).ok();
+        let matches = |registered: &RegisteredProject| {
+            registered.path == Path::new(path)
+                || canonical
+                    .as_ref()
+                    .is_some_and(|resolved| registered.path == *resolved)
+        };
+        let Some(entry) = doc.projects.iter().find(|project| matches(project)) else {
+            return Ok(Self::snapshot(&doc));
+        };
+
+        let active = canonical_project_dir(&active_cwd.to_string_lossy())
+            .unwrap_or_else(|_| active_cwd.to_path_buf());
+        if entry.path == active {
+            return Err("cannot remove the active project".to_string());
         }
+
+        let registered_path = entry.path.clone();
+        doc.projects
+            .retain(|project| project.path != registered_path);
+        self.persist(&doc).await;
         Ok(Self::snapshot(&doc))
     }
 
@@ -205,5 +222,23 @@ mod tests {
             .await
             .unwrap();
         assert!(after.is_empty());
+    }
+
+    #[tokio::test]
+    async fn remove_drops_entry_when_directory_is_missing() {
+        let (dir, registry) = temp_registry();
+        let project = dir.path().join("deleted-project");
+        std::fs::create_dir(&project).unwrap();
+        let registered = std::fs::canonicalize(&project).unwrap();
+        registry.add(registered.to_str().unwrap()).await.unwrap();
+        std::fs::remove_dir(&project).unwrap();
+
+        let after = registry
+            .remove(registered.to_str().unwrap(), Path::new("/tmp/other"))
+            .await
+            .unwrap();
+        assert!(after.is_empty());
+        let persisted = std::fs::read_to_string(&registry.file).unwrap();
+        assert!(!persisted.contains("deleted-project"));
     }
 }

@@ -20,7 +20,15 @@ pub fn ensure_key(_cwd: &Path, _name: &str) -> Result<(), String> {
         return Ok(());
     }
     let out = std::process::Command::new("ssh-keygen")
-        .args(["-t", "ed25519", "-N", "", "-C", &format!("nonoclaw-vm-global"), "-f"])
+        .args([
+            "-t",
+            "ed25519",
+            "-N",
+            "",
+            "-C",
+            &format!("nonoclaw-vm-global"),
+            "-f",
+        ])
         .arg(&key)
         .output()
         .map_err(|e| format!("ssh-keygen missing: {e}"))?;
@@ -52,7 +60,10 @@ fn base_ssh_args(cwd: &Path, inst: &VmInstance) -> Vec<String> {
         "-o".into(),
         "StrictHostKeyChecking=accept-new".into(),
         "-o".into(),
-        format!("UserKnownHostsFile={}", known_hosts_path(cwd, inst).to_string_lossy()),
+        format!(
+            "UserKnownHostsFile={}",
+            known_hosts_path(cwd, inst).to_string_lossy()
+        ),
         "-o".into(),
         "LogLevel=ERROR".into(),
         "-o".into(),
@@ -107,13 +118,10 @@ pub async fn exec(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    let out = tokio::time::timeout(
-        Duration::from_secs(timeout_secs.max(1)),
-        cmd.output(),
-    )
-    .await
-    .map_err(|_| format!("SSH exec timed out after {timeout_secs}s"))?
-    .map_err(|e| format!("ssh failed: {e}"))?;
+    let out = tokio::time::timeout(Duration::from_secs(timeout_secs.max(1)), cmd.output())
+        .await
+        .map_err(|_| format!("SSH exec timed out after {timeout_secs}s"))?
+        .map_err(|e| format!("ssh failed: {e}"))?;
     let mut text = String::from_utf8_lossy(&out.stdout).to_string();
     if !out.stderr.is_empty() {
         if !text.is_empty() {
@@ -125,12 +133,7 @@ pub async fn exec(
 }
 
 /// Upload a file/dir via `scp -r` (or `ssh cat >` for single small files).
-pub async fn put(
-    cwd: &Path,
-    inst: &VmInstance,
-    local: &Path,
-    remote: &str,
-) -> Result<(), String> {
+pub async fn put(cwd: &Path, inst: &VmInstance, local: &Path, remote: &str) -> Result<(), String> {
     let local_str = local.to_string_lossy().to_string();
     let is_dir = local.is_dir();
     let remote_path = if is_dir && !remote.ends_with('/') {
@@ -161,12 +164,7 @@ pub async fn put(
 
 /// Download a file from the guest. Images come back as bytes for the tool
 /// layer to decide text-vs-image presentation.
-pub async fn get(
-    cwd: &Path,
-    inst: &VmInstance,
-    remote: &str,
-    local: &Path,
-) -> Result<(), String> {
+pub async fn get(cwd: &Path, inst: &VmInstance, remote: &str, local: &Path) -> Result<(), String> {
     let mut cmd = Command::new("scp");
     cmd.args(scp_opts(cwd, inst))
         .arg(format!("{VM_USER}@{}:{remote}", ssh_host_for(inst)))
@@ -186,7 +184,9 @@ pub async fn get(
 
 /// Where downloaded files land on the host (per-instance spool).
 pub fn spool_dir(cwd: &Path, name: &str) -> PathBuf {
-    crate::vm::backend::vm_shared_root(cwd).join(name).join("spool")
+    crate::vm::backend::vm_shared_root(cwd)
+        .join(name)
+        .join("spool")
 }
 
 #[cfg(test)]
@@ -220,7 +220,10 @@ mod tests {
         let joined = args.join(" ");
         // TOFU: pin on first connect, refuse on mismatch — never blanket-accept.
         assert!(!joined.contains("StrictHostKeyChecking=no"), "{joined}");
-        assert!(joined.contains("StrictHostKeyChecking=accept-new"), "{joined}");
+        assert!(
+            joined.contains("StrictHostKeyChecking=accept-new"),
+            "{joined}"
+        );
         // known_hosts is per-instance, not /dev/null and not the user's file.
         assert!(!joined.contains("/dev/null"), "{joined}");
         let expected = instance_dir(cwd, "inst-3").join("known_hosts");

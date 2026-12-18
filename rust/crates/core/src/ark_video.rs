@@ -85,7 +85,10 @@ mod tests {
         // passed through (never dropped).
         let parts = ark_content_parts(
             "p",
-            &["asset://a.png".to_string(), "data:image/png;base64,xx".to_string()],
+            &[
+                "asset://a.png".to_string(),
+                "data:image/png;base64,xx".to_string(),
+            ],
             "reference",
         );
         assert_eq!(parts.len(), 3);

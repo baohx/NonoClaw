@@ -203,7 +203,9 @@ pub fn parse_session_chunks(path: &Path, session_id: &str) -> Vec<SessionChunk> 
                             match block_type {
                                 Some("text") => {
                                     if let Some(t) = block.get("text").and_then(|t| t.as_str()) {
-                                        push_chunk(&mut out, &mut seen, session_id, index, &role, t);
+                                        push_chunk(
+                                            &mut out, &mut seen, session_id, index, &role, t,
+                                        );
                                     }
                                 }
                                 Some("thinking") if role == "assistant" => {
@@ -213,7 +215,8 @@ pub fn parse_session_chunks(path: &Path, session_id: &str) -> Vec<SessionChunk> 
                                         let head: String = t.chars().take(400).collect();
                                         if !head.trim().is_empty() {
                                             push_chunk(
-                                                &mut out, &mut seen, session_id, index, "thinking", &head,
+                                                &mut out, &mut seen, session_id, index, "thinking",
+                                                &head,
                                             );
                                         }
                                     }
@@ -445,7 +448,8 @@ mod tests {
             user_line.into(),
             asst_line.into(),
             // A genuinely new message must still be indexed.
-            r#"{"kind":"message","role":"user","content":"a completely new request about docker"}"#.into(),
+            r#"{"kind":"message","role":"user","content":"a completely new request about docker"}"#
+                .into(),
         ];
         write_session(&dir, "s1", &lines);
         let chunks = parse_session_chunks(&dir.join("s1.jsonl"), "s1");
@@ -460,7 +464,9 @@ mod tests {
         assert_eq!(user_fix.len(), 1, "replayed user text indexed once, not 3x");
         assert_eq!(asst_fix.len(), 1, "replayed assistant text indexed once");
         assert!(
-            chunks.iter().any(|c| c.text.contains("completely new request")),
+            chunks
+                .iter()
+                .any(|c| c.text.contains("completely new request")),
             "first-occurrence dedup must not drop genuinely new content"
         );
         // First-occurrence position: the indexed copy is the original live

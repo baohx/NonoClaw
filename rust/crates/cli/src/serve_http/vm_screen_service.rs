@@ -109,9 +109,11 @@ pub async fn vm_screen_ws(
         return err_response(StatusCode::CONFLICT, "vm instance is not running");
     }
     let addr = vnc_address(&inst);
-    let Ok(tcp) = tokio::time::timeout(RFB_CONNECT_TIMEOUT, TcpStream::connect(&addr)).await
-    else {
-        return err_response(StatusCode::GATEWAY_TIMEOUT, "timed out connecting to vm screen");
+    let Ok(tcp) = tokio::time::timeout(RFB_CONNECT_TIMEOUT, TcpStream::connect(&addr)).await else {
+        return err_response(
+            StatusCode::GATEWAY_TIMEOUT,
+            "timed out connecting to vm screen",
+        );
     };
     let tcp = match tcp {
         Ok(stream) => stream,
@@ -202,11 +204,9 @@ fn no_store(mut response: Response) -> Response {
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
-        .headers_mut()
-        .insert(
-            "x-content-type-options",
-            HeaderValue::from_static("nosniff"),
-        );
+    response.headers_mut().insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
     response
 }

@@ -38,8 +38,7 @@ pub enum SandboxMode {
 /// config. Used only by [`SandboxMode::Strict`]; the looser modes read all of
 /// `/`. Missing entries are skipped (not every distro has every path).
 const STRICT_SYSTEM_PATHS: &[&str] = &[
-    "/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt",
-    "/proc", "/dev", "/sys", "/var",
+    "/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt", "/proc", "/dev", "/sys", "/var",
 ];
 
 // ── Linux: Landlock ─────────────────────────────────────────────────────────
@@ -89,11 +88,11 @@ mod imp {
         // denies all TCP. WorkspaceWrite leaves net unhandled (allowed). Net
         // control is ABI V4 (Linux 5.19+); on older kernels BestEffort drops
         // it silently and the VM boundary remains the only network barrier.
-        let block_net =
-            matches!(mode, SandboxMode::ReadOnly | SandboxMode::Strict);
+        let block_net = matches!(mode, SandboxMode::ReadOnly | SandboxMode::Strict);
 
-        let mut builder =
-            Ruleset::default().handle_access(AccessFs::from_all(TARGET_ABI)).map_err(ruleset_io)?;
+        let mut builder = Ruleset::default()
+            .handle_access(AccessFs::from_all(TARGET_ABI))
+            .map_err(ruleset_io)?;
         if block_net {
             builder = builder
                 .handle_access(AccessNet::BindTcp | AccessNet::ConnectTcp)
@@ -372,8 +371,7 @@ mod tests {
 
         // A readable file OUTSIDE the workspace. Put the workspace in a fresh
         // subdir so the outside file is not beneath it.
-        let base =
-            std::env::temp_dir().join(format!("nonoclaw-strict-{}", uuid::Uuid::new_v4()));
+        let base = std::env::temp_dir().join(format!("nonoclaw-strict-{}", uuid::Uuid::new_v4()));
         let workspace = base.join("ws");
         std::fs::create_dir_all(&workspace).unwrap();
         let outside = base.join("secret.txt");

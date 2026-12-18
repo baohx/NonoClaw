@@ -1189,7 +1189,6 @@ impl SessionState {
             SessionEntry::CompactionBoundary { .. } => {}
         }
     }
-
 }
 
 fn writer_loop(path: PathBuf, mut state: SessionState, rx: mpsc::Receiver<SessionCommand>) {
@@ -1248,26 +1247,27 @@ fn writer_loop(path: PathBuf, mut state: SessionState, rx: mpsc::Receiver<Sessio
                             revision: state.revision,
                         })?;
                         let mut pushed = 0usize;
-                        let outcome = (|| -> SessionResult<()> {
-                            state.preserved.push(boundary);
-                            pushed += 1;
-                            for message in &messages {
-                                state.preserved.push(serde_json::to_value(
-                                    SessionEntry::Message(message.clone()),
-                                )?);
+                        let outcome =
+                            (|| -> SessionResult<()> {
+                                state.preserved.push(boundary);
                                 pushed += 1;
-                            }
-                            if state.needs_rewrite || !path.exists() {
-                                rewrite(&path, &state)?;
-                                state.needs_rewrite = false;
-                            } else {
-                                let start = state.preserved.len() - pushed;
-                                for value in &state.preserved[start..] {
-                                    append_value(&path, value)?;
+                                for message in &messages {
+                                    state.preserved.push(serde_json::to_value(
+                                        SessionEntry::Message(message.clone()),
+                                    )?);
+                                    pushed += 1;
                                 }
-                            }
-                            Ok(())
-                        })();
+                                if state.needs_rewrite || !path.exists() {
+                                    rewrite(&path, &state)?;
+                                    state.needs_rewrite = false;
+                                } else {
+                                    let start = state.preserved.len() - pushed;
+                                    for value in &state.preserved[start..] {
+                                        append_value(&path, value)?;
+                                    }
+                                }
+                                Ok(())
+                            })();
                         if let Err(error) = outcome {
                             for _ in 0..pushed {
                                 state.preserved.pop();
@@ -2211,9 +2211,7 @@ mod tests {
             .collect();
         assert!(repaired_lines.len() >= 4);
         assert!(
-            repaired_lines
-                .iter()
-                .any(|line| line.contains("keep-me")),
+            repaired_lines.iter().any(|line| line.contains("keep-me")),
             "pre-boundary history must survive the repair rewrite"
         );
         assert!(
