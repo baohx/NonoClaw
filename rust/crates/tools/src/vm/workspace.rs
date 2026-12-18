@@ -124,13 +124,16 @@ def main():
  if op=='write':
   data=bytes.fromhex(q.get('content','')); old=bytes.fromhex(q['expected_hash']) if q.get('expected_hash') else None
   try: current=open(p,'rb').read() if os.path.exists(p) else None
-  except Exception as e: fail(str(e))
+  except Exception as e: fail(f'write read {p}: {e}')
   if old is not None and current!=old: fail('file changed since it was read')
-  os.makedirs(os.path.dirname(p),exist_ok=True); tmp=p+'.nonoclaw-tmp'
-  open(tmp,'wb').write(data); os.replace(tmp,p); return {'ok':True,'hash':digest(data),'bytes':len(data),'path':p}
+  try:
+   os.makedirs(os.path.dirname(p),exist_ok=True); tmp=p+'.nonoclaw-tmp'
+   open(tmp,'wb').write(data); os.replace(tmp,p)
+  except Exception as e: fail(f'write replace {p}: {e}')
+  return {'ok':True,'hash':digest(data),'bytes':len(data),'path':p}
  if op=='edit':
   try: data=open(p,'rb').read(); text=data.decode('utf-8')
-  except Exception as e: fail(str(e))
+  except Exception as e: fail(f'edit read {p}: {e}')
   if q.get('expected_hash') and digest(data)!=q['expected_hash']: fail('file changed since it was read')
   old=q.get('old_string',''); new=q.get('new_string','')
   if q.get('line_index') is not None:
@@ -142,7 +145,10 @@ def main():
    if n==0: fail('old_string not found')
    if n>1 and not q.get('replace_all'): fail('old_string is not unique')
    result=text.replace(old,new) if q.get('replace_all') else text.replace(old,new,1)
-  out=result.encode(); tmp=p+'.nonoclaw-tmp'; open(tmp,'wb').write(out); os.replace(tmp,p); return {'ok':True,'hash':digest(out),'path':p}
+  try:
+   out=result.encode(); tmp=p+'.nonoclaw-tmp'; open(tmp,'wb').write(out); os.replace(tmp,p)
+  except Exception as e: fail(f'edit replace {p}: {e}')
+  return {'ok':True,'hash':digest(out),'path':p}
  if op=='glob':
   base=path(q.get('base','/workspace')); pattern=q.get('pattern','**/*'); rows=[]
   for x in pathlib.Path(base).rglob('*'):
@@ -320,7 +326,29 @@ pub async fn sync_in(cwd: &Path, inst: &crate::vm::VmInstance) -> Result<()> {
     .map_err(unavailable)?;
     ssh::put(cwd, inst, cwd, "/workspace/")
         .await
-        .map_err(unavailable)
+        .map_err(unavailable)?;
+    // `scp -r` does not provide a stable ownership/mode contract across the
+    // guest images used by QEMU and Firecracker. Normalize the isolated copy
+    // before a file bridge operation can replace a file through a sibling
+    // temporary path. This is intentionally limited to the VM copy.
+    let (code, output) = ssh::exec(
+        cwd,
+        inst,
+        &format!(
+            "find {} -type d -exec chmod u+rwx {{}} +; find {} -type f -exec chmod u+rw {{}} +",
+            shell_quote(&root),
+            shell_quote(&root)
+        ),
+        60,
+    )
+    .await
+    .map_err(unavailable)?;
+    if code != 0 {
+        return Err(unavailable(format!(
+            "normalize VM workspace permissions failed: {output}"
+        )));
+    }
+    Ok(())
 }
 
 pub async fn sync_out(cwd: &Path, inst: &crate::vm::VmInstance) -> Result<()> {
