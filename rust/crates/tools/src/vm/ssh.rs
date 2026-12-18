@@ -166,7 +166,12 @@ pub async fn put(cwd: &Path, inst: &VmInstance, local: &Path, remote: &str) -> R
 /// layer to decide text-vs-image presentation.
 pub async fn get(cwd: &Path, inst: &VmInstance, remote: &str, local: &Path) -> Result<(), String> {
     let mut cmd = Command::new("scp");
-    cmd.args(scp_opts(cwd, inst))
+    // VM workspace sync downloads a project directory. `scp` treats a
+    // directory as a non-regular file unless recursive mode is enabled.
+    // `-r` is also valid for the single-file callers, so keeping it here
+    // makes the helper safe for both forms.
+    cmd.arg("-r")
+        .args(scp_opts(cwd, inst))
         .arg(format!("{VM_USER}@{}:{remote}", ssh_host_for(inst)))
         .arg(local)
         .stdout(std::process::Stdio::piped())
