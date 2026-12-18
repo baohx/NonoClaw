@@ -135,6 +135,9 @@ pub struct SessionSnapshot {
     pub started: Option<String>,
     pub summary: String,
     pub messages: Vec<Message>,
+    /// Original transcript for display-only consumers. This never replaces
+    /// `messages` for model execution.
+    pub display_messages: Vec<Message>,
     pub title: Option<String>,
     pub tag: Option<String>,
     pub mode: Option<String>,
@@ -1127,12 +1130,52 @@ impl SessionState {
             started: self.started.clone(),
             summary: self.summary.clone(),
             messages: self.messages.clone(),
+            display_messages: self.display_messages(),
             title: self.title(),
             tag: self.tag.clone(),
             mode: self.mode.clone(),
             cumulative_usage: self.cumulative_usage.clone(),
             traces: self.traces.clone(),
             repairs: self.repairs.clone(),
+        }
+    }
+
+    fn display_messages(&self) -> Vec<Message> {
+        const SUMMARY_TAG: &str = "<conversation_history_summary>";
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+
+        // `preserved` is the append-only JSONL history. It contains the
+        // original messages, compaction boundaries, and the replacement tail
+        // appended by each compaction. Replaying every message and de-duping
+        // by its serialized value restores the readable transcript without
+        // exposing the internal summary message. This list is sent only to
+        // the browser and is never fed back into the engine prompt.
+        for value in &self.preserved {
+            if value.get("kind").and_then(|kind| kind.as_str()) != Some("message") {
+                continue;
+            }
+            if let Ok(message) = serde_json::from_value::<Message>(value.clone()) {
+                if !matches!(&message.content, nonoclaw_core::MessageContent::Text(text) if text.contains(SUMMARY_TAG))
+                    && seen.insert(value.to_string())
+                {
+                    out.push(message);
+                }
+            }
+        }
+
+        // Legacy or not-yet-persisted sessions may have no preserved lines.
+        // Still filter the internal marker from the fallback transcript.
+        if out.is_empty() {
+            self.messages
+                .iter()
+                .filter(|message| {
+                    !matches!(&message.content, nonoclaw_core::MessageContent::Text(text) if text.contains(SUMMARY_TAG))
+                })
+                .cloned()
+                .collect()
+        } else {
+            out
         }
     }
 
@@ -2071,7 +2114,9 @@ mod tests {
             .append(Message::user(MessageContent::from_text("old-2")))
             .await
             .unwrap();
-        let replacement = vec![Message::user(MessageContent::from_text("summary"))];
+        let replacement = vec![Message::user(MessageContent::from_text(
+            "<conversation_history_summary>\nsummary\n</conversation_history_summary>",
+        ))];
         assert_eq!(
             session.replace_after_compact(replacement, 2).await.unwrap(),
             3
@@ -2087,12 +2132,22 @@ mod tests {
         assert_eq!(snapshot.messages.len(), 2);
         assert!(matches!(
             &snapshot.messages[0].content,
-            MessageContent::Text(text) if text == "summary"
+            MessageContent::Text(text) if text.contains("<conversation_history_summary>")
         ));
         assert!(matches!(
             &snapshot.messages[1].content,
             MessageContent::Text(text) if text == "new-1"
         ));
+        assert_eq!(snapshot.display_messages.len(), 3);
+        let display_texts: Vec<_> = snapshot
+            .display_messages
+            .iter()
+            .filter_map(|message| match &message.content {
+                MessageContent::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(display_texts, vec!["old-1", "old-2", "new-1"]);
 
         // Disk keeps everything: header, old messages, boundary, replacement,
         // post-compaction append — in file order.
@@ -2107,7 +2162,10 @@ mod tests {
         assert_eq!(lines[2]["content"], "old-2");
         assert_eq!(lines[3]["kind"], "compaction_boundary");
         assert_eq!(lines[3]["revision"], 2);
-        assert_eq!(lines[4]["content"], "summary");
+        assert!(lines[4]["content"]
+            .as_str()
+            .unwrap()
+            .contains("<conversation_history_summary>"));
         assert_eq!(lines[5]["content"], "new-1");
 
         // Reopen: load() must replay the same split — live messages restart
@@ -2121,12 +2179,13 @@ mod tests {
         assert_eq!(resnap.messages.len(), 2);
         assert!(matches!(
             &resnap.messages[0].content,
-            MessageContent::Text(text) if text == "summary"
+            MessageContent::Text(text) if text.contains("<conversation_history_summary>")
         ));
         assert!(matches!(
             &resnap.messages[1].content,
             MessageContent::Text(text) if text == "new-1"
         ));
+        assert_eq!(resnap.display_messages.len(), 3);
         assert_eq!(
             reopened
                 .append(Message::user(MessageContent::from_text("new-2")))
@@ -2139,7 +2198,9 @@ mod tests {
         // history still on disk, live view restarts again. (Reloaded revision
         // replays every persisted line: 2 old messages + boundary + summary +
         // new-1 = 5, then new-2 = 6.)
-        let replacement2 = vec![Message::user(MessageContent::from_text("summary-2"))];
+        let replacement2 = vec![Message::user(MessageContent::from_text(
+            "<conversation_history_summary>\nsummary-2\n</conversation_history_summary>",
+        ))];
         assert_eq!(
             reopened
                 .replace_after_compact(replacement2, 6)
@@ -2151,8 +2212,9 @@ mod tests {
         assert_eq!(re2.messages.len(), 1);
         assert!(matches!(
             &re2.messages[0].content,
-            MessageContent::Text(text) if text == "summary-2"
+            MessageContent::Text(text) if text.contains("summary-2")
         ));
+        assert_eq!(re2.display_messages.len(), 4);
         let lines2: Vec<serde_json::Value> = std::fs::read_to_string(&path)
             .unwrap()
             .lines()
@@ -2163,7 +2225,7 @@ mod tests {
         assert_eq!(lines2[6]["content"], "new-2");
         assert_eq!(lines2[7]["kind"], "compaction_boundary");
         assert_eq!(lines2[7]["revision"], 6);
-        assert_eq!(lines2[8]["content"], "summary-2");
+        assert!(lines2[8]["content"].as_str().unwrap().contains("summary-2"));
 
         // A repair-driven rewrite after compaction must not lose history:
         // reopen with a dangling tool_use (no result) triggers

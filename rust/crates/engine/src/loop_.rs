@@ -5261,14 +5261,13 @@ mod tests {
     #[test]
     fn history_budget_is_clamped_by_compact_threshold() {
         let mut o = EngineOptions::default();
-        // Default: the standard preset history (450k) exceeds the default
+        // Default: the standard preset history (900k) exceeds the fallback
         // compact threshold (150k); the effective budget reclaims the dead
         // headroom so assembly cap and compaction trigger agree.
         assert_eq!(o.history_budget(), 150_000);
-        // A context-window-derived threshold above the preset keeps the full
-        // history budget.
+        // A tighter explicit threshold still clamps the preset history.
         o.compact_threshold_tokens = 750_000;
-        assert_eq!(o.history_budget(), o.context_budget.history_tokens);
+        assert_eq!(o.history_budget(), 750_000);
         // A tighter threshold (user-set compactThreshold) wins over the preset.
         o.compact_threshold_tokens = 10_000;
         assert_eq!(o.history_budget(), 10_000);

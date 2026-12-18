@@ -4323,6 +4323,7 @@ mod characterization_tests {
                 revision: 1,
                 timestamp_ms: 1,
                 messages: vec![],
+                display_messages: vec![],
                 cumulative_usage: serde_json::json!({}),
                 total: 0,
                 traces: vec![],

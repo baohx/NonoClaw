@@ -349,7 +349,14 @@ export function dispatchServerMessage(message: ServerMsg): void {
         ? state.acceptSnapshot(message.session_id, message.revision)
         : state.acceptLegacySnapshot();
       if (accepted) {
-        state.loadMessages(message.messages, message.total);
+        // The server keeps the compact transcript for model execution and
+        // sends the original transcript separately for display. The latter is
+        // browser-only and never enters a subsequent model request.
+        const displayMessages = message.display_messages;
+        state.loadMessages(
+          displayMessages && displayMessages.length > 0 ? displayMessages : message.messages,
+          displayMessages && displayMessages.length > 0 ? displayMessages.length : message.total,
+        );
         // Rehydrate persisted per-run timing traces so the trajectory ledger
         // replays with precise step windows (thinking spans, first token,
         // tool boundaries) instead of inferring from message commit times.

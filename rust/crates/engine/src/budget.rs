@@ -142,7 +142,11 @@ impl ContextBudget {
             memory_index_tokens: 6_000,
             git_tokens: 8_000,
             single_tool_result_tokens: 20_000,
-            history_tokens: 450_000,
+            // Leave room for the declared model context window. The old
+            // 450k cap caused 1M-context models to compact around 360k
+            // history tokens even when the provider could safely accept much
+            // more.
+            history_tokens: 900_000,
             attachment_tokens: 150_000,
         }
     }

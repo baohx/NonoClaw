@@ -249,6 +249,10 @@ pub(super) enum ServerMsg {
         revision: u64,
         timestamp_ms: u64,
         messages: Vec<serde_json::Value>,
+        /// Original transcript for browser display only. It is never used by
+        /// the engine as the next model prompt.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        display_messages: Vec<serde_json::Value>,
         /// Cumulative token usage from all completed runs in this session
         /// (input_tokens, output_tokens, cache tokens). Used by the frontend
         /// to restore the right-rail in/out display across page refreshes.
@@ -379,6 +383,7 @@ pub(super) fn messages_loaded(
 ) -> ServerMsg {
     let SessionSnapshot {
         messages,
+        display_messages,
         revision,
         started,
         traces,
@@ -397,6 +402,7 @@ pub(super) fn messages_loaded(
         started,
         cumulative_usage,
         traces,
+        display_messages,
         redact,
     )
 }
@@ -414,6 +420,7 @@ pub(super) fn messages_loaded_windowed(
     started: Option<String>,
     cumulative_usage: serde_json::Value,
     traces: Vec<nonoclaw_engine::session::PersistedTraceWire>,
+    display_messages: Vec<nonoclaw_core::Message>,
     redact: bool,
 ) -> ServerMsg {
     let started_ms = started.as_deref().and_then(parse_rfc3339_ms);
@@ -429,6 +436,11 @@ pub(super) fn messages_loaded_windowed(
             .map(|(offset, message)| {
                 message_for_wire(message, started_ms, first_index + offset, redact)
             })
+            .collect(),
+        display_messages: display_messages
+            .into_iter()
+            .enumerate()
+            .map(|(offset, message)| message_for_wire(message, started_ms, offset, redact))
             .collect(),
         cumulative_usage,
         total,
@@ -1152,6 +1164,7 @@ mod tests {
             revision: 7,
             timestamp_ms: 1_700_000_000_001,
             messages: vec![],
+            display_messages: vec![],
             cumulative_usage: serde_json::json!({}),
             total: 0,
             traces: vec![],
@@ -1162,6 +1175,7 @@ mod tests {
             revision: 7,
             timestamp_ms: 1_700_000_000_003,
             messages: vec![],
+            display_messages: vec![],
             remaining: 0,
         };
         let done = ServerMsg::Done {

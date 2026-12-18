@@ -36,6 +36,8 @@ use crate::EngineOptions;
 pub const DEFAULT_MODEL: &str = "claude-sonnet-4-5-20250929";
 pub const DEFAULT_MAX_TURNS: u32 = 99_999;
 pub const DEFAULT_MAX_TOKENS: u32 = 8192;
+// Used only when the provider does not report a context window. Providers
+// with a known window derive a safer limit from that window below.
 pub const DEFAULT_COMPACT_THRESHOLD: usize = 150_000;
 pub const COMPACT_SAFETY_MARGIN: usize = 2048;
 

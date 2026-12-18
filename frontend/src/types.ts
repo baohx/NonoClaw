@@ -282,6 +282,8 @@ export interface MessagesLoadedMsg {
   /** Each entry is a serialized engine Message ({role, content}). Tail-windowed:
    * may hold fewer than `total` messages when restoring a long session. */
   messages: unknown[];
+  /** Full original transcript for display only. It never enters the next model request. */
+  display_messages?: unknown[];
   /** Cumulative token usage from all completed runs (restores the in/out display). */
   cumulative_usage?: { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number };
   /** Total persisted messages in the session (≥ messages.length). When larger,
