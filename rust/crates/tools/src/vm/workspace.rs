@@ -13,6 +13,25 @@ use tokio_util::sync::CancellationToken;
 
 const WORKSPACE: &str = "/workspace";
 
+// Isolated VMs need the source tree and user-authored assets. Dependency
+// installs, compiler outputs, caches, and NonoClaw's own state are either
+// reproducible or private to the host. Copying them made small projects fill
+// an 8 GiB guest disk before the agent could start working.
+const SYNC_EXCLUDED_DIRS: &[&str] = &[
+    ".nonoclaw",
+    "node_modules",
+    "target",
+    ".cache",
+    "coverage",
+    ".next",
+];
+
+fn is_sync_excluded(name: &std::ffi::OsStr) -> bool {
+    SYNC_EXCLUDED_DIRS
+        .iter()
+        .any(|excluded| name == std::ffi::OsStr::new(excluded))
+}
+
 fn isolated(settings: &crate::vm::VmSettings) -> bool {
     settings.workspace_mode.as_deref() == Some("isolated")
 }
@@ -253,6 +272,9 @@ fn host_manifest(root: &Path) -> std::io::Result<BTreeMap<String, String>> {
             }
             let path = entry.path();
             if path.is_dir() {
+                if is_sync_excluded(&entry.file_name()) {
+                    continue;
+                }
                 visit(root, &path, out)?;
             } else if path.is_file() {
                 let bytes = std::fs::read(&path)?;
@@ -304,6 +326,15 @@ async fn guest_manifest(
 pub async fn sync_in(cwd: &Path, inst: &crate::vm::VmInstance) -> Result<()> {
     let root = workspace_root(cwd);
     let base = host_manifest(cwd).map_err(|e| unavailable(e.to_string()))?;
+    // A failed download must not strand a multi-gigabyte staging tree on the
+    // host. It is generated data and can always be recreated.
+    let local_sync_root = cwd.join(".nonoclaw/vm");
+    tokio::fs::remove_dir_all(local_sync_root.join("sync-out"))
+        .await
+        .ok();
+    tokio::fs::remove_dir_all(local_sync_root.join("sync-in"))
+        .await
+        .ok();
     if let Some(parent) = manifest_path(cwd).parent() {
         std::fs::create_dir_all(parent).map_err(|e| unavailable(e.to_string()))?;
     }
@@ -312,6 +343,22 @@ pub async fn sync_in(cwd: &Path, inst: &crate::vm::VmInstance) -> Result<()> {
         serde_json::to_vec_pretty(&base).unwrap(),
     )
     .map_err(|e| unavailable(e.to_string()))?;
+    // Reclaim reproducible state left by commands from earlier runs. These
+    // caches are outside the project workspace, so clearing them is safe and
+    // prevents an already-used 8 GiB instance from staying full forever.
+    let (cleanup_code, cleanup_output) = ssh::exec(
+        cwd,
+        inst,
+        "used=$(df -Pk / | awk 'NR==2 {gsub(\"%\",\"\",$5); print $5}'); if [ \"${used:-0}\" -ge 85 ]; then rm -rf /root/.cargo/registry /root/.npm/_cacache /root/.cache /tmp/nonoclaw-* 2>/dev/null || true; fi",
+        60,
+    )
+    .await
+    .map_err(unavailable)?;
+    if cleanup_code != 0 {
+        return Err(unavailable(format!(
+            "clean VM caches failed: {cleanup_output}"
+        )));
+    }
     ssh::exec(
         cwd,
         inst,
@@ -324,9 +371,17 @@ pub async fn sync_in(cwd: &Path, inst: &crate::vm::VmInstance) -> Result<()> {
     )
     .await
     .map_err(unavailable)?;
-    ssh::put(cwd, inst, cwd, "/workspace/")
+    let staging_parent = cwd.join(".nonoclaw/vm/sync-in");
+    let staging = staging_parent.join(cwd.file_name().unwrap_or_default());
+    tokio::fs::remove_dir_all(&staging_parent).await.ok();
+    tokio::fs::create_dir_all(&staging_parent)
+        .await
+        .map_err(|e| unavailable(e.to_string()))?;
+    copy_tree_filtered(cwd, &staging).map_err(|e| unavailable(e.to_string()))?;
+    ssh::put(cwd, inst, &staging, "/workspace/")
         .await
         .map_err(unavailable)?;
+    tokio::fs::remove_dir_all(&staging_parent).await.ok();
     // `scp -r` does not provide a stable ownership/mode contract across the
     // guest images used by QEMU and Firecracker. Normalize the isolated copy
     // before a file bridge operation can replace a file through a sibling
@@ -358,6 +413,19 @@ pub async fn sync_out(cwd: &Path, inst: &crate::vm::VmInstance) -> Result<()> {
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
     let current = host_manifest(cwd).map_err(|e| unavailable(e.to_string()))?;
+    // Discard reproducible build/dependency trees before downloading the guest
+    // workspace. They are deliberately excluded from the host manifest and
+    // must not consume the VM or the temporary sync-out directory.
+    let cleanup = format!(
+        "find {} -type d \\( {} \\) -prune -exec rm -rf {{}} +",
+        shell_quote(&root),
+        SYNC_EXCLUDED_DIRS
+            .iter()
+            .map(|name| format!("-name {}", shell_quote(name)))
+            .collect::<Vec<_>>()
+            .join(" -o ")
+    );
+    let _ = ssh::exec(cwd, inst, &cleanup, 60).await;
     let guest = guest_manifest(cwd, inst, &root).await?;
     if current != base {
         let stamp = SystemTime::now()
@@ -366,9 +434,11 @@ pub async fn sync_out(cwd: &Path, inst: &crate::vm::VmInstance) -> Result<()> {
             .as_secs();
         let conflict = cwd.join(format!(".nonoclaw/vm/conflicts/{stamp}"));
         std::fs::create_dir_all(&conflict).map_err(|e| unavailable(e.to_string()))?;
-        ssh::get(cwd, inst, &root, &conflict)
-            .await
-            .map_err(unavailable)?;
+        if let Err(error) = ssh::get(cwd, inst, &root, &conflict).await {
+            return Err(unavailable(format!(
+                "save VM conflict copy failed: {error}"
+            )));
+        }
         return Err(unavailable(format!(
             "project changed during VM execution; guest copy saved in {}",
             conflict.display()
@@ -379,9 +449,12 @@ pub async fn sync_out(cwd: &Path, inst: &crate::vm::VmInstance) -> Result<()> {
     tokio::fs::create_dir_all(&temp)
         .await
         .map_err(|e| unavailable(e.to_string()))?;
-    ssh::get(cwd, inst, &root, &temp)
-        .await
-        .map_err(unavailable)?;
+    if let Err(error) = ssh::get(cwd, inst, &root, &temp).await {
+        tokio::fs::remove_dir_all(&temp).await.ok();
+        return Err(unavailable(format!(
+            "download VM workspace failed: {error}"
+        )));
+    }
     let source = temp.join(cwd.file_name().unwrap_or_default());
     for relative in current.keys().filter(|p| !guest.contains_key(*p)) {
         std::fs::remove_file(cwd.join(relative)).ok();
@@ -407,6 +480,25 @@ fn copy_tree(source: &Path, target: &Path) -> std::io::Result<()> {
             }
         }
     } else {
+        std::fs::copy(source, target)?;
+    }
+    Ok(())
+}
+
+fn copy_tree_filtered(source: &Path, target: &Path) -> std::io::Result<()> {
+    if source.is_dir() {
+        std::fs::create_dir_all(target)?;
+        for entry in std::fs::read_dir(source)? {
+            let entry = entry?;
+            if is_sync_excluded(&entry.file_name()) {
+                continue;
+            }
+            copy_tree_filtered(&entry.path(), &target.join(entry.file_name()))?;
+        }
+    } else {
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
         std::fs::copy(source, target)?;
     }
     Ok(())
@@ -440,5 +532,20 @@ mod tests {
             host_path_for_input(cwd, "todolist/src/App.tsx", true),
             cwd.join("src/App.tsx")
         );
+    }
+
+    #[test]
+    fn sync_excludes_reproducible_and_private_directories() {
+        for name in [
+            ".nonoclaw",
+            "node_modules",
+            "target",
+            ".cache",
+            "coverage",
+            ".next",
+        ] {
+            assert!(is_sync_excluded(std::ffi::OsStr::new(name)));
+        }
+        assert!(!is_sync_excluded(std::ffi::OsStr::new("src")));
     }
 }
