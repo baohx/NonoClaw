@@ -408,6 +408,12 @@ pub struct Client {
     format: ApiFormat,
 }
 
+/// Maximum idle time between provider stream chunks. Long reasoning turns and
+/// proxy buffering can legitimately pause an SSE response for several
+/// minutes. A shorter value surfaces as a false "streaming response
+/// interrupted" warning even though the provider is still working.
+const STREAM_READ_TIMEOUT_SECS: u64 = 900;
+
 impl Client {
     pub fn new(
         api_key: Option<String>,
@@ -427,7 +433,7 @@ impl Client {
             // SSE stream with a long native-thinking phase can legitimately
             // run well past 300s while chunks keep arriving; a total timeout
             // kills it mid-flight ("error decoding response body").
-            .read_timeout(std::time::Duration::from_secs(300))
+            .read_timeout(std::time::Duration::from_secs(STREAM_READ_TIMEOUT_SECS))
             .build()
             .map_err(|e| Error::Network(e.to_string()))?;
         Ok(Client {

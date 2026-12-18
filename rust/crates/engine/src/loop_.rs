@@ -2916,9 +2916,18 @@ impl QueryEngine {
                         // reported as output-limit errors.
                         let is_length_limit = error_indicates_length_limit(&failure.error.message);
                         let notice = truncation_notice(is_length_limit);
-                        on_event(&RunEvent::TextDelta {
-                            text: notice.to_string(),
-                        });
+                        // A transient stream failure is recovered below. Do
+                        // not append its diagnostic to the assistant message
+                        // or stream it into the chat, otherwise every
+                        // recoverable proxy hiccup becomes a visible error
+                        // even when the next turn completes successfully.
+                        // Keep the explicit notice only for a provider-reported
+                        // output limit, which is an actionable model limit.
+                        if is_length_limit {
+                            on_event(&RunEvent::TextDelta {
+                                text: notice.to_string(),
+                            });
+                        }
                         on_event(&RunEvent::RecoveryApplied {
                             category: if is_length_limit {
                                 "stream_truncation_length".into()
@@ -2932,7 +2941,9 @@ impl QueryEngine {
                             items_affected: failure.partial.content.len(),
                         });
                         let mut turn = failure.partial;
-                        turn.content.push(ContentBlock::text(notice));
+                        if is_length_limit {
+                            turn.content.push(ContentBlock::text(notice));
+                        }
                         turn.stop_reason = turn.stop_reason.or(Some(StopReason::MaxTokens));
                         // Root-cause signal for the truncation-recovery gate
                         // below: this turn ended truncated, and the MaxTokens
