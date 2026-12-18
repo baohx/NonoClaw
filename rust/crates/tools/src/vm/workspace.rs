@@ -34,6 +34,74 @@ pub fn workspace_root(cwd: &Path) -> String {
         .collect();
     format!("/workspace/{safe}")
 }
+
+fn host_path_for_input(cwd: &Path, raw: &str, isolated: bool) -> PathBuf {
+    let guest_root = if isolated {
+        workspace_root(cwd)
+    } else {
+        WORKSPACE.to_string()
+    };
+    let raw_path = Path::new(raw);
+    if raw_path.is_absolute() {
+        if raw_path == Path::new(&guest_root) {
+            return cwd.to_path_buf();
+        }
+        if let Ok(relative) = raw_path.strip_prefix(&guest_root) {
+            return cwd.join(relative);
+        }
+        return raw_path.to_path_buf();
+    }
+
+    // Older isolated-mode Glob responses used `project-name/file` after
+    // stripping only `/workspace/`. Accept that shape while the model's
+    // context still contains it, but keep ordinary project-relative paths
+    // unchanged when they already resolve on the host.
+    if isolated {
+        let guest_name = guest_root.strip_prefix("/workspace/").unwrap_or_default();
+        if !guest_name.is_empty()
+            && raw_path.starts_with(guest_name)
+            && !cwd.join(raw_path).exists()
+        {
+            if let Ok(relative) = raw_path.strip_prefix(guest_name) {
+                return cwd.join(relative);
+            }
+        }
+    }
+    cwd.join(raw_path)
+}
+
+pub fn display_guest_path(cwd: &Path, path: &str, isolated: bool) -> String {
+    let root = if isolated {
+        workspace_root(cwd)
+    } else {
+        WORKSPACE.to_string()
+    };
+    path.strip_prefix(&format!("{root}/"))
+        .or_else(|| path.strip_prefix(&root))
+        .unwrap_or(path)
+        .trim_start_matches('/')
+        .to_string()
+}
+
+pub fn display_guest_search_output(cwd: &Path, output: &str, isolated: bool) -> String {
+    let root = if isolated {
+        workspace_root(cwd)
+    } else {
+        WORKSPACE.to_string()
+    };
+    let prefix = format!("{root}/");
+    output
+        .lines()
+        .map(|line| {
+            if let Some(rest) = line.strip_prefix(&prefix) {
+                format!("{rest}")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
 const PY: &str = r#"import binascii,fnmatch,hashlib,json,os,pathlib,re,subprocess,sys,time
 q=json.loads(bytes.fromhex(sys.argv[1]))
 def fail(s): print(json.dumps({'ok':False,'error':s})); sys.exit(0)
@@ -137,11 +205,8 @@ pub async fn run(cwd: &Path, request: Value, cancel: &CancellationToken) -> Resu
 }
 
 pub fn project_path(cwd: &Path, raw: &str) -> Result<String> {
-    let path = if Path::new(raw).is_absolute() {
-        PathBuf::from(raw)
-    } else {
-        cwd.join(raw)
-    };
+    let isolated_mode = isolated(&load_vm_settings());
+    let path = host_path_for_input(cwd, raw, isolated_mode);
     let path = path.canonicalize().unwrap_or(path);
     if !path.starts_with(cwd) {
         return Err(Error::Tool {
@@ -149,7 +214,7 @@ pub fn project_path(cwd: &Path, raw: &str) -> Result<String> {
             message: "VM file tools only allow paths inside the current project".into(),
         });
     }
-    let root = if isolated(&load_vm_settings()) {
+    let root = if isolated_mode {
         workspace_root(cwd)
     } else {
         WORKSPACE.to_string()
@@ -317,4 +382,35 @@ fn copy_tree(source: &Path, target: &Path) -> std::io::Result<()> {
         std::fs::copy(source, target)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn isolated_guest_paths_are_project_relative_for_display() {
+        let cwd = Path::new("/tmp/todolist");
+        assert_eq!(
+            display_guest_path(cwd, "/workspace/todolist/src/App.tsx", true),
+            "src/App.tsx"
+        );
+        assert_eq!(
+            display_guest_search_output(
+                cwd,
+                "/workspace/todolist/src/App.tsx:12:const app = true\n",
+                true,
+            ),
+            "src/App.tsx:12:const app = true"
+        );
+    }
+
+    #[test]
+    fn legacy_isolated_project_prefix_is_removed_when_host_path_is_missing() {
+        let cwd = Path::new("/definitely-missing/todolist");
+        assert_eq!(
+            host_path_for_input(cwd, "todolist/src/App.tsx", true),
+            cwd.join("src/App.tsx")
+        );
+    }
 }

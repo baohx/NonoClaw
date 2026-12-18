@@ -63,8 +63,10 @@ impl Tool for GlobTool {
         if let Some(result) = crate::vm::workspace::run(ctx.cwd, json!({
             "op": "glob", "base": crate::vm::workspace::project_path(ctx.cwd, input["path"].as_str().unwrap_or("."))?, "pattern": pattern
         }), &CancellationToken::new()).await? {
+            let isolated = crate::vm::backend::load_vm_settings().workspace_mode.as_deref() == Some("isolated");
             let body = result["paths"].as_array().into_iter().flatten().filter_map(Value::as_str)
-                .map(|p| p.strip_prefix("/workspace/").unwrap_or(p)).collect::<Vec<_>>().join("\n");
+                .map(|p| crate::vm::workspace::display_guest_path(ctx.cwd, p, isolated))
+                .collect::<Vec<_>>().join("\n");
             return Ok(ToolResult::ok(if body.is_empty() { "No files matched.".into() } else { body }));
         }
 

@@ -150,7 +150,8 @@ function buildStepWindows(entries: TraceEntry[]): StepWindow[] {
       }
       if (current === null) continue;
       if (entry.kind === "model_resolved") {
-        if (typeof ev?.model === "string" && current.model === undefined) current.model = ev.model;
+        const actualModel = typeof ev?.actual_model === "string" ? ev.actual_model : ev?.model;
+        if (typeof actualModel === "string" && current.model === undefined) current.model = actualModel;
       } else if (entry.kind === "retry_scheduled") {
         const attempt = finiteMs(ev?.attempt);
         if (attempt !== null && (current.retryAttempt === undefined || attempt > current.retryAttempt)) current.retryAttempt = attempt;
@@ -180,7 +181,7 @@ function buildStepWindows(entries: TraceEntry[]): StepWindow[] {
         // Tool dispatch is a stronger model-step boundary than provisional
         // usage, but remains below an explicit stream terminal.
         setCompletion(current, entry.timestampMs, 2);
-      } else if (entry.kind === "run_finished") {
+      } else if (entry.kind === "run_finished" || entry.kind === "done" || entry.kind === "wire_error") {
         setCompletion(current, entry.timestampMs, 1);
       }
     }
@@ -363,8 +364,13 @@ export function buildLedgerLayout(input: LedgerLayoutInput): LedgerLayoutResult 
       const stepStart = timing?.start ?? null;
       // Persisted assistant message timestamps are commit/end stamps. Live
       // trace windows provide their own completion event and take precedence.
-      const completedAt = timing?.completed
-        ?? (timing === undefined ? message.timestamp ?? null : null);
+      const observedMessageEnd = message.streaming !== true
+        && typeof message.timestamp === "number"
+        && Number.isFinite(message.timestamp)
+        && (timing === undefined || message.timestamp >= timing.start)
+        ? message.timestamp
+        : null;
+      const completedAt = timing?.completed ?? observedMessageEnd;
       // The thinking block and the visible output are sequential halves of one
       // step. Both rows previously anchored at step start, so they rendered
       // identical "Started" stamps and overlapping timeline spans. Anchor the
@@ -502,6 +508,9 @@ export function buildLedgerLayout(input: LedgerLayoutInput): LedgerLayoutResult 
     if (start !== null && end !== null && end < start) {
       end = elapsed === null ? null : start + elapsed;
     }
+    const endpointElapsed = start !== null && end !== null && end >= start
+      ? end - start
+      : null;
     toolTimings.push({
       key,
       runId: group.runId,
@@ -509,7 +518,11 @@ export function buildLedgerLayout(input: LedgerLayoutInput): LedgerLayoutResult 
       toolName: group.toolName,
       start,
       end,
-      elapsed: elapsed ?? (start !== null && end !== null ? end - start : null),
+      // The finished event's elapsed_ms measures only the executor call. The
+      // started event is emitted before validation/permission, so the visible
+      // ledger interval is wider. Prefer the two event endpoints when both
+      // are sane to keep the duration label consistent with the time range.
+      elapsed: endpointElapsed ?? elapsed,
     });
   }
 
