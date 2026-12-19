@@ -617,16 +617,8 @@ function ModelsSection({ open, onToggle, send }: { open: boolean; onToggle: () =
     if (b.ok && b.summary) balanceMap.set(b.provider, b.summary);
   }
 
-  /** Auxiliary services (OCR / video) share the same health-check
-      results — entries with a known "kind ·" prefix. The prefix check
-      keeps conversation model names containing " · " out of this list. */
-  const auxServices = Object.values(health)
-    .filter((h) => /^(ocr|video) · /.test(h.name))
-    .sort((a, b) => a.name.localeCompare(b.name));
-
-
   return (
-    <Section id="models" label="Models" count={models.length + auxServices.length} open={open} onToggle={onToggle}
+    <Section id="models" label="Models" count={models.length} open={open} onToggle={onToggle}
       headerExtra={
         <button
           className="models-probe-btn"
@@ -642,7 +634,6 @@ function ModelsSection({ open, onToggle, send }: { open: boolean; onToggle: () =
     >
       <div className="acc-body">
         {models.length === 0 && <div className="acc-empty">当前模型 · {active || projectInfo?.model || "—"}</div>}
-        {balances.filter(b => !b.ok).map(b => <div key={b.provider} className="acc-empty">{b.provider} · 余额暂不可用</div>)}
         {models.map((m) => {
           const prov = providerForModel.get(m.name);
           const bal = prov ? balanceMap.get(prov) : undefined;
@@ -674,33 +665,6 @@ function ModelsSection({ open, onToggle, send }: { open: boolean; onToggle: () =
           </div>
           );
         })}
-        {/* Auxiliary services (OCR / video) share the same health-check
-            results — entries with a known "kind ·" prefix. The prefix check
-            keeps conversation model names containing " · " out of this list. */}
-        {auxServices.map((h) => {
-            const [kind, id] = h.name.split(" · ");
-            const dotClass = h.ok ? "probe-ok" : checking ? "probe-pending" : "bad";
-            const dotTitle = h.ok ? `连通 · ${h.latency_ms}ms` : `失败 · ${h.error || "unknown"}`;
-            return (
-              <div key={h.name} className="insight-row">
-                <div className="insight-row__top">
-                  <span className={`dot ${dotClass}`} title={dotTitle} />
-                  <span className="insight-row__name">{id}</span>
-                  <span className="tag">{kind}</span>
-                  {h.ok && <span className="tag" title={dotTitle}>{h.latency_ms}ms</span>}
-                  {!h.ok && h.error && (
-                    <span className="tag" style={{ color: "var(--rose)" }} title={h.error}>
-                      {/^HTTP (\d+)/.exec(h.error)?.[1] ?? "fail"}
-                    </span>
-                  )}
-                </div>
-                <div className="insight-row__meta">{h.name}</div>
-                {!h.ok && h.error && (
-                  <div className="insight-row__meta" style={{ color: "var(--rose)" }} title={h.error}>{h.error}</div>
-                )}
-              </div>
-            );
-          })}
       </div>
     </Section>
   );
