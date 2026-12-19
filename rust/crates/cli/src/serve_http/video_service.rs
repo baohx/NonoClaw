@@ -149,6 +149,38 @@ fn append_ledger(cwd: &std::path::Path, task: &VideoTask) -> std::io::Result<()>
     writeln!(file, "{line}")
 }
 
+/// Permanently remove a task from the local ledger.
+///
+/// Deletion is intentionally a compact rewrite instead of a cancelled
+/// tombstone. This keeps removed tasks out of future listings and releases
+/// their embedded image data as well as their local video file.
+fn remove_ledger_task(cwd: &std::path::Path, task_id: &str) -> std::io::Result<bool> {
+    let path = ledger_path(cwd);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Ok(false);
+    };
+    let mut kept = Vec::new();
+    let mut removed = false;
+    for line in text.lines() {
+        match serde_json::from_str::<VideoTask>(line) {
+            Ok(task) if task.id == task_id => removed = true,
+            _ => kept.push(line),
+        }
+    }
+    if !removed {
+        return Ok(false);
+    }
+    let tmp = path.with_extension("jsonl.tmp");
+    let body = if kept.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", kept.join("\n"))
+    };
+    std::fs::write(&tmp, body)?;
+    std::fs::rename(tmp, path)?;
+    Ok(true)
+}
+
 /// Read the ledger, collapsing to the latest entry per local id.
 fn read_ledger(cwd: &std::path::Path) -> Vec<VideoTask> {
     let Ok(text) = std::fs::read_to_string(ledger_path(cwd)) else {
@@ -772,9 +804,9 @@ async fn refresh_remote(state: &Arc<AppState>, cwd: &std::path::Path, task: &mut
     }
 }
 
-/// DELETE /api/video/tasks/:id — queued tasks are dequeued (real cancel);
-/// terminal tasks delete ledger tail entry + local file. Running remote
-/// tasks cannot be cancelled (Ark rejects); we keep the local record.
+/// DELETE /api/video/tasks/:id — permanently removes queued and terminal
+/// tasks from the local ledger and deletes their local file. Running remote
+/// tasks cannot be cancelled (Ark rejects), so those remain protected.
 pub(super) async fn delete_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -785,7 +817,7 @@ pub(super) async fn delete_handler(
         return video_error(StatusCode::UNAUTHORIZED, "invalid or missing auth token");
     }
     let cwd = state.project().cwd().to_path_buf();
-    let Some(mut task) = read_ledger(&cwd)
+    let Some(task) = read_ledger(&cwd)
         .into_iter()
         .find(|task| task.id == task_id)
     else {
@@ -793,15 +825,16 @@ pub(super) async fn delete_handler(
     };
     if task.status == "queued" || task.remote_id.is_none() {
         if state.video_queue.dequeue(&task_id) || task.status == "queued" {
-            task.status = "cancelled".into();
-            task.updated_at = now_secs();
-            if let Err(error) = append_ledger(&cwd, &task) {
+            if let Err(error) = remove_ledger_task(&cwd, &task_id) {
                 return video_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("ledger write failed: {error}"),
+                    &format!("ledger delete failed: {error}"),
                 );
             }
-            return json_response(StatusCode::OK, &json!({ "cancelled": task_id }));
+            if let Some(file) = task.file {
+                let _ = std::fs::remove_file(video_dir(&cwd).join(file));
+            }
+            return json_response(StatusCode::OK, &json!({ "deleted": task_id }));
         }
     }
     if task.status == "succeeded" || task.status == "failed" || task.status == "cancelled" {
@@ -824,14 +857,10 @@ pub(super) async fn delete_handler(
                     .await;
             }
         }
-        // Tombstone: keep the id known so duplicate deletes 404 cleanly.
-        task.status = "cancelled".into();
-        task.file = None;
-        task.updated_at = now_secs();
-        if let Err(error) = append_ledger(&cwd, &task) {
+        if let Err(error) = remove_ledger_task(&cwd, &task_id) {
             return video_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("ledger write failed: {error}"),
+                &format!("ledger delete failed: {error}"),
             );
         }
         return json_response(StatusCode::OK, &json!({ "deleted": task_id }));
