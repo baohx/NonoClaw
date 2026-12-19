@@ -341,6 +341,32 @@ if [ "$BUILD_ELECTRON" = true ]; then
         install -m 0755 "$FRONTEND_DIR/desktop/launcher.sh" "$ELECTRON_OUT/nonoclaw-desktop"
         # Convenience symlink (idempotent)
         ln -sfn "$ELECTRON_OUT/nonoclaw-desktop" "$BIN_DIR/nonoclaw-desktop"
+        # Install the icon where the Ubuntu desktop icon resolver looks for
+        # named icons referenced by the launcher .desktop file.
+        ICON_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/512x512/apps"
+        mkdir -p "$ICON_DIR"
+        install -m 0644 "$FRONTEND_DIR/desktop/icon-512.png" "$ICON_DIR/nonoclaw-desktop.png"
+        DESKTOP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+        mkdir -p "$DESKTOP_DIR"
+        cat > "$DESKTOP_DIR/nonoclaw-desktop.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=NonoClaw
+GenericName=AI Coding Agent
+Comment=Agent loop + Web UI desktop shell
+Exec=$BIN_DIR/nonoclaw-desktop
+Icon=nonoclaw-desktop
+Terminal=false
+Categories=Development;Utility;
+StartupWMClass=nonoclaw-frontend
+StartupNotify=true
+EOF
+        if command -v update-desktop-database >/dev/null 2>&1; then
+            update-desktop-database "$DESKTOP_DIR" >/dev/null 2>&1 || true
+        fi
+        if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+            gtk-update-icon-cache -f -t "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor" >/dev/null 2>&1 || true
+        fi
         configure_sandbox
     else
         echo "错误：桌面打包产物不完整。详见 $LOG" >&2
