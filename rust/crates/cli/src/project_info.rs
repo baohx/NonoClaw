@@ -17,6 +17,27 @@ use nonoclaw_engine::{
 use nonoclaw_tools::ToolRegistry;
 use serde::Serialize;
 
+/// Keep extension diagnostics actionable while hiding the local account name.
+/// The generic event redactor treats any absolute home path as sensitive and
+/// replaces the entire sentence, which hides the actual conflict explanation.
+fn redact_extension_text(value: &str) -> String {
+    let mut output = value.to_string();
+    for (prefix, separator) in [("/home/", '/'), ("/Users/", '/'), ("C:\\Users\\", '\\')] {
+        let mut search_from = 0;
+        while let Some(relative) = output[search_from..].find(prefix) {
+            let start = search_from + relative;
+            let user_start = start + prefix.len();
+            let Some(user_end_relative) = output[user_start..].find(separator) else {
+                break;
+            };
+            let user_end = user_start + user_end_relative;
+            output.replace_range(start..user_end, "~");
+            search_from = start + 1;
+        }
+    }
+    redact_text(&output)
+}
+
 /// The full project-context payload sent to the browser.
 #[derive(Debug, Serialize, Clone)]
 pub struct ProjectInfo {
@@ -311,8 +332,8 @@ pub async fn gather(
         descriptor.detail = descriptor.detail.as_deref().map(redact_text);
     }
     for diagnostic in &mut discovery.diagnostics {
-        diagnostic.message = redact_text(&diagnostic.message);
-        diagnostic.suggestion = redact_text(&diagnostic.suggestion);
+        diagnostic.message = redact_extension_text(&diagnostic.message);
+        diagnostic.suggestion = redact_extension_text(&diagnostic.suggestion);
     }
     discovery.descriptors.sort_by(|a, b| {
         a.kind
