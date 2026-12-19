@@ -207,6 +207,7 @@ apt-get -qq install -y openssh-server chromium xvfb xdotool fonts-noto-cjk \
     ca-certificates curl less procps iproute2 cloud-guest-utils socat x11vnc \
     nfs-common git ripgrep python3 jq unzip tar gzip \
     build-essential pkg-config libssl-dev python3-dev python3-pip python3-venv \
+    xfce4-session xfwm4 xfce4-panel xfdesktop4 thunar xfce4-terminal dbus-x11 \
     >/dev/null
 
 # Default dev toolchain. Binaries land in /usr/local/bin and /usr/bin, which
@@ -338,6 +339,43 @@ RestartSec=3
 WantedBy=multi-user.target
 UNIT
 
+# Full desktop session for the human screen viewer.  Keep it on the same
+# Xvfb display as Chromium so the viewer shows the browser, terminal and file
+# manager together instead of only a headless browser surface.
+cat > /etc/systemd/system/desktop-session.service <<UNIT
+[Unit]
+Description=XFCE desktop session on :99
+After=xvfb.service
+Requires=xvfb.service
+
+[Service]
+Type=simple
+Environment=DISPLAY=:99
+Environment=XDG_RUNTIME_DIR=/run/user/0
+ExecStart=/usr/bin/dbus-run-session -- /usr/bin/startxfce4 --disable-wm-check
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+cat > /etc/systemd/system/desktop-apps.service <<UNIT
+[Unit]
+Description=Desktop terminal and file manager
+After=desktop-session.service workspace-mount.service
+Requires=desktop-session.service
+
+[Service]
+Type=oneshot
+Environment=DISPLAY=:99
+ExecStart=/bin/sh -c 'sleep 3; (xfce4-terminal --title="VM Terminal" >/tmp/vm-terminal.log 2>&1 &); (thunar /workspace >/tmp/vm-thunar.log 2>&1 &)'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
 cat > /etc/systemd/system/cdp-relay.service <<UNIT
 [Unit]
 Description=CDP relay 0.0.0.0:9222 -> 127.0.0.1:9221
@@ -378,6 +416,8 @@ WantedBy=multi-user.target
 UNIT
 
 ln -sf /etc/systemd/system/xvfb.service /etc/systemd/system/multi-user.target.wants/xvfb.service
+ln -sf /etc/systemd/system/desktop-session.service /etc/systemd/system/multi-user.target.wants/desktop-session.service
+ln -sf /etc/systemd/system/desktop-apps.service /etc/systemd/system/multi-user.target.wants/desktop-apps.service
 ln -sf /etc/systemd/system/chromium-cdp.service /etc/systemd/system/multi-user.target.wants/chromium-cdp.service
 ln -sf /etc/systemd/system/cdp-relay.service /etc/systemd/system/multi-user.target.wants/cdp-relay.service
 ln -sf /etc/systemd/system/x11vnc.service /etc/systemd/system/multi-user.target.wants/x11vnc.service
