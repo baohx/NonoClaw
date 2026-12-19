@@ -343,9 +343,12 @@ if [ "$BUILD_ELECTRON" = true ]; then
         ln -sfn "$ELECTRON_OUT/nonoclaw-desktop" "$BIN_DIR/nonoclaw-desktop"
         # Install the icon where the Ubuntu desktop icon resolver looks for
         # named icons referenced by the launcher .desktop file.
-        ICON_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/512x512/apps"
-        mkdir -p "$ICON_DIR"
-        install -m 0644 "$FRONTEND_DIR/desktop/icon-512.png" "$ICON_DIR/nonoclaw-desktop.png"
+        ICON_BASE_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor"
+        for ICON_SIZE in 16 32 48 64 128 256 512; do
+            ICON_DIR="$ICON_BASE_DIR/${ICON_SIZE}x${ICON_SIZE}/apps"
+            mkdir -p "$ICON_DIR"
+            install -m 0644 "$FRONTEND_DIR/desktop/icon-${ICON_SIZE}.png" "$ICON_DIR/nonoclaw-desktop.png"
+        done
         DESKTOP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
         mkdir -p "$DESKTOP_DIR"
         cat > "$DESKTOP_DIR/nonoclaw-desktop.desktop" <<EOF
@@ -355,7 +358,7 @@ Name=NonoClaw
 GenericName=AI Coding Agent
 Comment=Agent loop + Web UI desktop shell
 Exec=$BIN_DIR/nonoclaw-desktop
-Icon=nonoclaw-desktop
+Icon=$ICON_BASE_DIR/512x512/apps/nonoclaw-desktop.png
 Terminal=false
 Categories=Development;Utility;
 StartupWMClass=nonoclaw-frontend

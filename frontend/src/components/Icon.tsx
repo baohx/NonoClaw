@@ -25,12 +25,11 @@ export function Icon({ name, size = 18 }: { name: keyof typeof paths; size?: num
 }
 
 export function Paw({ size = 23 }: { size?: number }) {
-  return <svg width={size} height={size} viewBox="0 0 32 32" fill="currentColor" aria-hidden="true">
-    <g transform="rotate(-12 16 16)">
-      <ellipse cx="5" cy="13" rx="3" ry="4.3" transform="rotate(-22 5 13)"/>
-      <ellipse cx="12" cy="7" rx="3.3" ry="4.8"/><ellipse cx="20.5" cy="7" rx="3.3" ry="4.8"/>
-      <ellipse cx="27" cy="13" rx="3" ry="4.3" transform="rotate(22 27 13)"/>
-      <path d="M6 23c1-3 6-9 10-9s9 6 10 9c2 7-5 6-10 5S4 30 6 23Z"/>
-    </g>
+  return <svg width={size} height={size} viewBox="0 0 128 128" aria-hidden="true">
+    <rect x="4" y="4" width="120" height="120" rx="28" fill="#171827" stroke="#3a3d52" strokeWidth="2"/>
+    <polygon points="28,30 50,30 100,87 100,106 78,106 28,49" fill="#edf0f6"/>
+    <polygon points="78,30 100,30 50,88 28,88" fill="#b7bfce"/>
+    <polygon points="28,30 50,30 50,49 28,49" fill="#cbd1dd"/>
+    <path d="M105 17l3 7 7 3-7 3-3 7-3-7-7-3 7-3z" fill="#9a86ff"/>
   </svg>;
 }
