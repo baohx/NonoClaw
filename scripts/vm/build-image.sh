@@ -101,7 +101,10 @@ cat > /etc/apt/apt.conf.d/99timeout <<'APTCONF'
 Acquire::http::Timeout "30";
 Acquire::https::Timeout "30";
 Acquire::Retries "3";
+Dir::Cache::archives "/var/cache/apt/archives/";
+APT::Keep-Downloaded-Packages "true";
 APTCONF
+mkdir -p /var/cache/apt/archives/partial /var/lib/apt/lists/partial
 
 # --- container self-setup (CN mirror) ---------------------------------------
 sed -i "s|deb.debian.org|$MIRROR|g" /etc/apt/sources.list.d/*.sources 2>/dev/null \
@@ -186,7 +189,10 @@ cat > /etc/apt/apt.conf.d/99timeout <<'APTCONF'
 Acquire::http::Timeout "30";
 Acquire::https::Timeout "30";
 Acquire::Retries "3";
+Dir::Cache::archives "/var/cache/apt/archives/";
+APT::Keep-Downloaded-Packages "true";
 APTCONF
+mkdir -p /var/cache/apt/archives/partial /var/lib/apt/lists/partial
 apt-get -qq update >/dev/null
 # openssh + X deps for headless chromium; socat for the CDP relay below;
 # nfs-common for the shared /workspace mount (the NFS client is built into the
