@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="NonoClaw">
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="#171827" stroke="#3a3d52" stroke-width="2"/>
+  <polygon points="28,30 50,30 100,87 100,106 78,106 28,49" fill="#edf0f6"/>
+  <polygon points="78,30 100,30 50,88 28,88" fill="#b7bfce"/>
+  <polygon points="28,30 50,30 50,49 28,49" fill="#cbd1dd"/>
+  <path d="M105 17l3 7 7 3-7 3-3 7-3-7-7-3 7-3z" fill="#9a86ff"/>
+</svg>
