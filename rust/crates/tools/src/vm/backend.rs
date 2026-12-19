@@ -300,7 +300,15 @@ pub fn scan_instances(cwd: &Path) -> Vec<VmInstance> {
         };
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') || !seen.insert(name) {
+            // Archived instances are rollback copies, not runnable VM
+            // instances.  They keep a state.json for inspection, so without
+            // this filter the screen viewer exposes duplicate `default`
+            // entries and may connect to a dead address.
+            if name.starts_with('.')
+                || name.contains(".old.")
+                || name.contains(".prev.")
+                || !seen.insert(name)
+            {
                 continue;
             }
             let p = entry.path().join("state.json");
