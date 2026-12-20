@@ -380,6 +380,22 @@ impl HookRuntime {
         self.hooks.as_slice()
     }
 
+    pub(crate) async fn pre_compact(&self, messages: usize, tokens: usize) {
+        let context = compact_context(messages, 0, tokens, 0);
+        self.run(HookType::PreCompact, "*", &context).await;
+    }
+
+    pub(crate) async fn post_compact(
+        &self,
+        removed: usize,
+        kept: usize,
+        before: usize,
+        after: usize,
+    ) {
+        let context = compact_context_for(HookType::PostCompact, removed, kept, before, after);
+        self.run(HookType::PostCompact, "*", &context).await;
+    }
+
     /// Run matching hooks for lifecycle events. Decisions are recorded but do
     /// not alter an already-completed lifecycle transition.
     pub async fn run(&self, hook_type: HookType, matcher: &str, context: &Value) {

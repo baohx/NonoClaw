@@ -1923,46 +1923,27 @@ fn merge_settings_value(
             .map(|fields| fields.contains(field))
             .unwrap_or(fallback)
     };
-    if present("model", overlay.model.is_some()) {
-        base.model.clone_from(&overlay.model);
+    // Explicit null clears an inherited value. For programmatic overlays
+    // without a JSON presence map, only Some values override the base.
+    macro_rules! replace_present {
+        ($key:literal, $field:ident) => {
+            if present($key, overlay.$field.is_some()) {
+                base.$field.clone_from(&overlay.$field);
+            }
+        };
     }
-    if present("maxTurns", overlay.max_turns.is_some()) {
-        base.max_turns = overlay.max_turns;
-    }
-    if present("maxTokens", overlay.max_tokens.is_some()) {
-        base.max_tokens = overlay.max_tokens;
-    }
-    if present("autoCompact", overlay.auto_compact.is_some()) {
-        base.auto_compact = overlay.auto_compact;
-    }
-    if present("compactThreshold", overlay.compact_threshold.is_some()) {
-        base.compact_threshold = overlay.compact_threshold;
-    }
-    if present("autoSelectMcp", overlay.auto_select_mcp.is_some()) {
-        base.auto_select_mcp = overlay.auto_select_mcp;
-    }
-    if present("autoSelectMcpTopK", overlay.auto_select_mcp_top_k.is_some()) {
-        base.auto_select_mcp_top_k = overlay.auto_select_mcp_top_k;
-    }
-    if present(
-        "toolAutoSelectTopK",
-        overlay.tool_auto_select_top_k.is_some(),
-    ) {
-        base.tool_auto_select_top_k = overlay.tool_auto_select_top_k;
-    }
-    if present("coreTools", overlay.core_tools.is_some()) {
-        base.core_tools.clone_from(&overlay.core_tools);
-    }
-    if present("mcpNoMatchPolicy", overlay.mcp_no_match_policy.is_some()) {
-        base.mcp_no_match_policy
-            .clone_from(&overlay.mcp_no_match_policy);
-    }
-    if present("mcpSafeTools", overlay.mcp_safe_tools.is_some()) {
-        base.mcp_safe_tools.clone_from(&overlay.mcp_safe_tools);
-    }
-    if present("tokenMode", overlay.token_mode.is_some()) {
-        base.token_mode.clone_from(&overlay.token_mode);
-    }
+    replace_present!("model", model);
+    replace_present!("maxTurns", max_turns);
+    replace_present!("maxTokens", max_tokens);
+    replace_present!("autoCompact", auto_compact);
+    replace_present!("compactThreshold", compact_threshold);
+    replace_present!("autoSelectMcp", auto_select_mcp);
+    replace_present!("autoSelectMcpTopK", auto_select_mcp_top_k);
+    replace_present!("toolAutoSelectTopK", tool_auto_select_top_k);
+    replace_present!("coreTools", core_tools);
+    replace_present!("mcpNoMatchPolicy", mcp_no_match_policy);
+    replace_present!("mcpSafeTools", mcp_safe_tools);
+    replace_present!("tokenMode", token_mode);
     if present("contextBudget", overlay.context_budget.is_some()) {
         if let Some(overlay_budget) = &overlay.context_budget {
             base.context_budget
@@ -1972,45 +1953,17 @@ fn merge_settings_value(
             base.context_budget = None;
         }
     }
-    if present("promptProfile", overlay.prompt_profile.is_some()) {
-        base.prompt_profile = overlay.prompt_profile.clone();
-    }
-    if present("skillDisclosure", overlay.skill_disclosure.is_some()) {
-        base.skill_disclosure = overlay.skill_disclosure.clone();
-    }
-    if present("proxy", overlay.proxy.is_some()) {
-        base.proxy = overlay.proxy.clone();
-    }
-    if present("proxyMode", overlay.proxy_mode.is_some()) {
-        base.proxy_mode.clone_from(&overlay.proxy_mode);
-    }
-    if present(
-        "localHistoryRedaction",
-        overlay.local_history_redaction.is_some(),
-    ) {
-        base.local_history_redaction = overlay.local_history_redaction;
-    }
-    if present("dreamEnabled", overlay.dream_enabled.is_some()) {
-        base.dream_enabled = overlay.dream_enabled;
-    }
-    if present("dreamIdleMinutes", overlay.dream_idle_minutes.is_some()) {
-        base.dream_idle_minutes = overlay.dream_idle_minutes;
-    }
-    if present(
-        "skillIndexMaxTokens",
-        overlay.skill_index_max_tokens.is_some(),
-    ) {
-        base.skill_index_max_tokens = overlay.skill_index_max_tokens;
-    }
-    if present("compactMaxTokens", overlay.compact_max_tokens.is_some()) {
-        base.compact_max_tokens = overlay.compact_max_tokens;
-    }
-    if present("contextWindow", overlay.context_window.is_some()) {
-        base.context_window = overlay.context_window;
-    }
-    if present("thinking", overlay.thinking.is_some()) {
-        base.thinking.clone_from(&overlay.thinking);
-    }
+    replace_present!("promptProfile", prompt_profile);
+    replace_present!("skillDisclosure", skill_disclosure);
+    replace_present!("proxy", proxy);
+    replace_present!("proxyMode", proxy_mode);
+    replace_present!("localHistoryRedaction", local_history_redaction);
+    replace_present!("dreamEnabled", dream_enabled);
+    replace_present!("dreamIdleMinutes", dream_idle_minutes);
+    replace_present!("skillIndexMaxTokens", skill_index_max_tokens);
+    replace_present!("compactMaxTokens", compact_max_tokens);
+    replace_present!("contextWindow", context_window);
+    replace_present!("thinking", thinking);
     if let Some(hooks) = &overlay.hooks {
         base.hooks = Some(deep_merge_values(base.hooks.as_ref(), hooks));
     }
@@ -2034,16 +1987,9 @@ fn merge_settings_value(
         let merged = base.mcp_servers.get_or_insert_with(Default::default);
         merged.extend(servers.clone());
     }
-    if present("models", overlay.models.is_some()) {
-        base.models.clone_from(&overlay.models);
-    }
-    if present("compactModel", overlay.compact_model.is_some()) {
-        base.compact_model.clone_from(&overlay.compact_model);
-    }
-    if present("elevenlabsApiKey", overlay.elevenlabs_api_key.is_some()) {
-        base.elevenlabs_api_key
-            .clone_from(&overlay.elevenlabs_api_key);
-    }
+    replace_present!("models", models);
+    replace_present!("compactModel", compact_model);
+    replace_present!("elevenlabsApiKey", elevenlabs_api_key);
     if present("jev", overlay.jev.is_some()) {
         // Deep-merge like executables: a partial overlay (e.g. only
         // "enabled": false) must not wipe a key set at the base layer.
@@ -2065,19 +2011,9 @@ fn merge_settings_value(
     ) {
         base.chars_per_token = overlay.chars_per_token;
     }
-    if present("docModel", overlay.doc_model.is_some()) {
-        base.doc_model.clone_from(&overlay.doc_model);
-    }
-    if present("videoModels", overlay.video_models.is_some()) {
-        base.video_models.clone_from(&overlay.video_models);
-    }
-    if present(
-        "attachmentConverter",
-        overlay.attachment_converter.is_some(),
-    ) {
-        base.attachment_converter
-            .clone_from(&overlay.attachment_converter);
-    }
+    replace_present!("docModel", doc_model);
+    replace_present!("videoModels", video_models);
+    replace_present!("attachmentConverter", attachment_converter);
     if let Some(executables) = &overlay.executables {
         base.executables = Some(match &base.executables {
             Some(existing) => {
@@ -2090,9 +2026,7 @@ fn merge_settings_value(
             None => executables.clone(),
         });
     }
-    if present("providerBilling", overlay.provider_billing.is_some()) {
-        base.provider_billing.clone_from(&overlay.provider_billing);
-    }
+    replace_present!("providerBilling", provider_billing);
     base.extra.extend(overlay.extra.clone());
 }
 
@@ -3043,6 +2977,22 @@ fn built_in_sources() -> BTreeMap<String, Vec<ConfigSource>> {
     .collect()
 }
 
+const MODEL_FIELDS: &[&str] = &[
+    "name",
+    "label",
+    "baseUrl",
+    "apiKey",
+    "default",
+    "role",
+    "contextWindow",
+    "maxTokens",
+    "charsPerToken",
+    "profile",
+    "apiFormat",
+    "billingProvider",
+    "reasoningEfforts",
+];
+
 fn record_layer_sources(layer: &ConfigLayer, sources: &mut BTreeMap<String, Vec<ConfigSource>>) {
     for field in [
         "model",
@@ -3084,21 +3034,7 @@ fn record_layer_sources(layer: &ConfigLayer, sources: &mut BTreeMap<String, Vec<
                     &format!("models.{}", model.name),
                     layer.source.clone(),
                 );
-                for field in [
-                    "name",
-                    "label",
-                    "baseUrl",
-                    "apiKey",
-                    "default",
-                    "role",
-                    "contextWindow",
-                    "maxTokens",
-                    "charsPerToken",
-                    "profile",
-                    "apiFormat",
-                    "billingProvider",
-                    "reasoningEfforts",
-                ] {
+                for field in MODEL_FIELDS {
                     if layer.has(&format!("models[{index}].{field}")) {
                         set_scalar_source(
                             sources,
@@ -3152,19 +3088,10 @@ fn record_layer_sources(layer: &ConfigLayer, sources: &mut BTreeMap<String, Vec<
             }
         }
     }
-    for field in layer
-        .present_fields
-        .iter()
-        .filter(|field| field.starts_with("contextBudget."))
-    {
-        set_scalar_source(sources, field, layer.source.clone());
-    }
-    for field in layer
-        .present_fields
-        .iter()
-        .filter(|field| field.starts_with("executables."))
-    {
-        set_scalar_source(sources, field, layer.source.clone());
+    for field in &layer.present_fields {
+        if field.starts_with("contextBudget.") || field.starts_with("executables.") {
+            set_scalar_source(sources, field, layer.source.clone());
+        }
     }
     for field in layer.settings.extra.keys() {
         set_scalar_source(sources, field, layer.source.clone());
@@ -3202,50 +3129,33 @@ fn diagnose_overrides(
     sources: &BTreeMap<String, Vec<ConfigSource>>,
     diagnostics: &mut Vec<ConfigDiagnostic>,
 ) {
-    let scalar_conflict = |field: &str, differs: bool, diagnostics: &mut Vec<ConfigDiagnostic>| {
-        if layer.has(field) && differs {
-            diagnostics.push(ConfigDiagnostic {
-                severity: DiagnosticSeverity::Info,
-                code: "value_overridden".into(),
-                message: format!("higher-precedence source overrides `{field}`"),
-                field: Some(field.into()),
-                source: Some(layer.source.clone()),
-                related_source: sources.get(field).and_then(|items| items.last()).cloned(),
-                suggestion: "Remove one value if the override is unintended.".into(),
-            });
-        }
+    let mut report_override = |field: &str| {
+        diagnostics.push(ConfigDiagnostic {
+            severity: DiagnosticSeverity::Info,
+            code: "value_overridden".into(),
+            message: format!("higher-precedence source overrides `{field}`"),
+            field: Some(field.into()),
+            source: Some(layer.source.clone()),
+            related_source: sources.get(field).and_then(|items| items.last()).cloned(),
+            suggestion: "Remove one value if the override is unintended.".into(),
+        });
     };
-    scalar_conflict(
-        "model",
-        current.model.is_some() && current.model != layer.settings.model,
-        diagnostics,
-    );
-    scalar_conflict(
-        "maxTurns",
-        current.max_turns.is_some() && current.max_turns != layer.settings.max_turns,
-        diagnostics,
-    );
-    scalar_conflict(
-        "maxTokens",
-        current.max_tokens.is_some() && current.max_tokens != layer.settings.max_tokens,
-        diagnostics,
-    );
-    scalar_conflict(
-        "autoCompact",
-        current.auto_compact.is_some() && current.auto_compact != layer.settings.auto_compact,
-        diagnostics,
-    );
-    scalar_conflict(
-        "compactThreshold",
-        current.compact_threshold.is_some()
-            && current.compact_threshold != layer.settings.compact_threshold,
-        diagnostics,
-    );
-    scalar_conflict(
-        "contextWindow",
-        current.context_window.is_some() && current.context_window != layer.settings.context_window,
-        diagnostics,
-    );
+    macro_rules! check_override {
+        ($key:literal, $field:ident) => {
+            if layer.has($key)
+                && current.$field.is_some()
+                && current.$field != layer.settings.$field
+            {
+                report_override($key);
+            }
+        };
+    }
+    check_override!("model", model);
+    check_override!("maxTurns", max_turns);
+    check_override!("maxTokens", max_tokens);
+    check_override!("autoCompact", auto_compact);
+    check_override!("compactThreshold", compact_threshold);
+    check_override!("contextWindow", context_window);
     if let (Some(current_servers), Some(new_servers)) =
         (&current.mcp_servers, &layer.settings.mcp_servers)
     {
@@ -3321,24 +3231,12 @@ fn diagnose_unknown_fields(
         unknown_field(key, source, diagnostics);
     }
     if let Some(context_budget) = object.get("contextBudget").and_then(Value::as_object) {
-        const CONTEXT_BUDGET_FIELDS: &[&str] = &[
-            "systemPromptTokens",
-            "toolSchemaTokens",
-            "skillIndexTokens",
-            "projectRulesTokens",
-            "memoryTokens",
-            "memoryBeadsTokens",
-            "memoryFactsTokens",
-            "memoryWikiTokens",
-            "memoryIndexTokens",
-            "gitTokens",
-            "singleToolResultTokens",
-            "historyTokens",
-            "attachmentTokens",
-        ];
+        let known = ContextBudgetSettings::default()
+            .fields()
+            .map(|(name, _)| name);
         for key in context_budget
             .keys()
-            .filter(|key| !CONTEXT_BUDGET_FIELDS.contains(&key.as_str()))
+            .filter(|key| !known.contains(&key.as_str()))
         {
             unknown_field(&format!("contextBudget.{key}"), source, diagnostics);
         }
@@ -3352,21 +3250,6 @@ fn diagnose_unknown_fields(
         }
     }
     if let Some(models) = object.get("models").and_then(Value::as_array) {
-        const MODEL_FIELDS: &[&str] = &[
-            "name",
-            "label",
-            "baseUrl",
-            "apiKey",
-            "default",
-            "role",
-            "contextWindow",
-            "maxTokens",
-            "charsPerToken",
-            "profile",
-            "apiFormat",
-            "billingProvider",
-            "reasoningEfforts",
-        ];
         for (index, model) in models.iter().filter_map(Value::as_object).enumerate() {
             for key in model
                 .keys()

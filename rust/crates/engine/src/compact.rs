@@ -308,87 +308,30 @@ const AGING_MARKER_TEXT: &str = "[aged]";
 /// Sealed oversized results are the full compactor's problem, not micro's.
 pub fn micro_compact(messages: &[Message], frozen_from: usize) -> (Vec<Message>, usize) {
     let protect_from = messages.len().saturating_sub(MICRO_PROTECT_RECENT);
-    let mut trimmed = 0usize;
-    let out: Vec<Message> = messages
-        .iter()
-        .enumerate()
-        .map(|(i, m)| {
-            if i >= protect_from || i < frozen_from {
-                return m.clone();
-            }
-            let MessageContent::Blocks(blocks) = &m.content else {
-                return m.clone();
-            };
-            let mut new_blocks = Vec::with_capacity(blocks.len());
-            let mut msg_changed = false;
-            for block in blocks {
-                let new_block = match block {
-                    ContentBlock::ToolResult {
-                        content: ToolResultContent::Text(text),
-                        tool_use_id,
-                        is_error,
-                        ..
-                    } => {
-                        let count = text.chars().count();
-                        if count > MICRO_THRESHOLD_CHARS
-                            && !text.contains(MICRO_MARKER)
-                            && !text.contains(PRUNE_MARKER)
-                        {
-                            msg_changed = true;
-                            trimmed += 1;
-                            ContentBlock::ToolResult {
-                                tool_use_id: tool_use_id.clone(),
-                                content: ToolResultContent::Text(format!(
-                                    "{}\n…[{count} total chars; {MICRO_MARKER}]…\n{}",
-                                    text.chars().take(MICRO_HEAD_CHARS).collect::<String>(),
-                                    text.chars()
-                                        .rev()
-                                        .take(MICRO_TAIL_CHARS)
-                                        .collect::<String>()
-                                        .chars()
-                                        .rev()
-                                        .collect::<String>(),
-                                )),
-                                is_error: *is_error,
-                                cache_control: None,
-                            }
-                        } else if i + AGING_FOLD_FROM <= protect_from
-                            && count > AGING_FOLD_HEAD_CHARS
-                            && text.contains(MICRO_MARKER)
-                            && !text.contains(AGING_MARKER_TEXT)
-                        {
-                            // Aged history: already micro-compacted, now far
-                            // enough back that a stub suffices. Idempotent via
-                            // the aged marker.
-                            msg_changed = true;
-                            trimmed += 1;
-                            ContentBlock::ToolResult {
-                                tool_use_id: tool_use_id.clone(),
-                                content: ToolResultContent::Text(format!(
-                                    "{}\n…[{AGING_MARKER_TEXT}]…",
-                                    text.chars().take(AGING_FOLD_HEAD_CHARS).collect::<String>(),
-                                )),
-                                is_error: *is_error,
-                                cache_control: None,
-                            }
-                        } else {
-                            block.clone()
-                        }
-                    }
-                    _ => block.clone(),
-                };
-                new_blocks.push(new_block);
-            }
-            if msg_changed {
-                let mut new_msg = m.clone();
-                new_msg.content = MessageContent::Blocks(new_blocks);
-                new_msg
-            } else {
-                m.clone()
-            }
-        })
-        .collect();
-    (out, trimmed)
+    rewrite_tool_results(messages, frozen_from, protect_from, |i, text, count| {
+        if count > MICRO_THRESHOLD_CHARS
+            && !text.contains(MICRO_MARKER)
+            && !text.contains(PRUNE_MARKER)
+        {
+            Some(prune_text(
+                text,
+                count,
+                MICRO_HEAD_CHARS,
+                MICRO_TAIL_CHARS,
+                MICRO_MARKER,
+            ))
+        } else if i + AGING_FOLD_FROM <= protect_from
+            && count > AGING_FOLD_HEAD_CHARS
+            && text.contains(MICRO_MARKER)
+            && !text.contains(AGING_MARKER_TEXT)
+        {
+            // Fold distant, already micro-compacted history to a stub just once.
+            let head: String = text.chars().take(AGING_FOLD_HEAD_CHARS).collect();
+            Some(format!("{head}\n…[{AGING_MARKER_TEXT}]…"))
+        } else {
+            None
+        }
+    })
 }
 
 /// Trim oversized `ToolResult::Text` blocks to head + marker + tail, in-memory
@@ -400,68 +343,73 @@ pub fn micro_compact(messages: &[Message], frozen_from: usize) -> (Vec<Message>,
 /// `frozen_from` seals messages `[0, frozen_from)` from rewriting (cache
 /// prefix stability); see `micro_compact`.
 pub fn prune_tool_results(messages: &[Message], frozen_from: usize) -> (Vec<Message>, usize) {
-    let mut pruned_count = 0usize;
-    let out: Vec<Message> = messages
-        .iter()
-        .enumerate()
-        .map(|(i, m)| {
-            if i < frozen_from {
-                return m.clone();
-            }
-            let MessageContent::Blocks(blocks) = &m.content else {
-                return m.clone();
-            };
-            let mut new_blocks = Vec::with_capacity(blocks.len());
-            let mut msg_changed = false;
-            for block in blocks {
-                let new_block = match block {
-                    ContentBlock::ToolResult {
-                        content: ToolResultContent::Text(text),
-                        tool_use_id,
-                        is_error,
-                        ..
-                    } => {
-                        let count = text.chars().count();
-                        if count > PRUNE_THRESHOLD_CHARS && !text.contains(PRUNE_MARKER) {
-                            msg_changed = true;
-                            pruned_count += 1;
-                            ContentBlock::ToolResult {
-                                tool_use_id: tool_use_id.clone(),
-                                content: ToolResultContent::Text(prune_text(text, count)),
-                                is_error: *is_error,
-                                cache_control: None,
-                            }
-                        } else {
-                            block.clone()
-                        }
-                    }
-                    _ => block.clone(),
-                };
-                new_blocks.push(new_block);
-            }
-            if msg_changed {
-                let mut new_msg = m.clone();
-                new_msg.content = MessageContent::Blocks(new_blocks);
-                new_msg
-            } else {
-                m.clone()
-            }
+    rewrite_tool_results(messages, frozen_from, messages.len(), |_, text, count| {
+        (count > PRUNE_THRESHOLD_CHARS && !text.contains(PRUNE_MARKER)).then(|| {
+            prune_text(
+                text,
+                count,
+                PRUNE_HEAD_CHARS,
+                PRUNE_TAIL_CHARS,
+                PRUNE_MARKER,
+            )
         })
-        .collect();
-    (out, pruned_count)
+    })
 }
 
-fn prune_text(text: &str, total: usize) -> String {
-    let head: String = text.chars().take(PRUNE_HEAD_CHARS).collect();
-    let tail: String = text
-        .chars()
+fn rewrite_tool_results(
+    messages: &[Message],
+    frozen_from: usize,
+    end: usize,
+    trim: impl Fn(usize, &str, usize) -> Option<String>,
+) -> (Vec<Message>, usize) {
+    let mut out = messages.to_vec();
+    let mut changed = 0;
+    for (i, message) in out.iter_mut().enumerate().take(end).skip(frozen_from) {
+        let MessageContent::Blocks(blocks) = &mut message.content else {
+            continue;
+        };
+        for block in blocks {
+            let ContentBlock::ToolResult {
+                content: ToolResultContent::Text(text),
+                cache_control,
+                ..
+            } = block
+            else {
+                continue;
+            };
+            if let Some(shortened) = trim(i, text, text.chars().count()) {
+                *text = shortened;
+                *cache_control = None;
+                changed += 1;
+            }
+        }
+    }
+    (out, changed)
+}
+
+fn prune_text(
+    text: &str,
+    total: usize,
+    head_chars: usize,
+    tail_chars: usize,
+    marker: &str,
+) -> String {
+    let (head, tail) = head_tail(text, head_chars, tail_chars);
+    format!("{head}\n…[{total} total chars; {marker}]…\n{tail}")
+}
+
+// Slice on Unicode character boundaries without copying either end or scanning the middle.
+fn head_tail(text: &str, head_chars: usize, tail_chars: usize) -> (&str, &str) {
+    let head_end = text
+        .char_indices()
+        .nth(head_chars)
+        .map_or(text.len(), |(i, _)| i);
+    let tail_start = text
+        .char_indices()
         .rev()
-        .take(PRUNE_TAIL_CHARS)
-        .collect::<String>()
-        .chars()
-        .rev()
-        .collect();
-    format!("{head}\n…[{total} total chars; {PRUNE_MARKER}]…\n{tail}")
+        .nth(tail_chars)
+        .map_or(0, |(i, ch)| i + ch.len_utf8());
+    (&text[..head_end], &text[tail_start..])
 }
 
 /// Render messages into a readable transcript for the summarizer.
@@ -529,16 +477,7 @@ fn bound_summary_transcript(transcript: &str, max_chars: usize) -> String {
 
     let available = max_chars - marker_chars;
     let head_chars = available.div_ceil(2);
-    let tail_chars = available - head_chars;
-    let head: String = transcript.chars().take(head_chars).collect();
-    let tail: String = transcript
-        .chars()
-        .rev()
-        .take(tail_chars)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
+    let (head, tail) = head_tail(transcript, head_chars, available - head_chars);
     format!("{head}{SUMMARY_TRANSCRIPT_OMISSION}{tail}")
 }
 

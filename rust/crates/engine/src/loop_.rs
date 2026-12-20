@@ -58,8 +58,10 @@ fn normalize_prompt_tokens(format: ApiFormat, usage: &nonoclaw_core::Usage) -> u
 /// compaction decision (stale ~135k estimate over a fresh 45k transcript
 /// triggers a wasted summary call that the #39 shrink gate then rejects).
 /// All three apply paths (background prefire, sync force, manual
-/// `compact_now`) call this alongside `invalidate_message_char_cache`.
+/// `compact_now`) reset the same cached state here.
 fn invalidate_after_compaction(cache: &mut EngineCache) {
+    cache.invalidate_message_char_cache();
+    cache.frozen_idx = 0;
     // Zero the stale estimate; the next iteration falls back to the
     // chars-based heuristic until the provider reports a fresh count.
     cache.last_input_tokens = 0;
@@ -93,6 +95,37 @@ fn budget_component(
         chars,
         estimated_tokens: chars.div_ceil(divisor),
     }
+}
+
+fn tool_schema_chars(schema: &ToolSchema) -> usize {
+    serde_json::to_string(schema)
+        .map(|serialized| serialized.chars().count())
+        .unwrap_or(0)
+}
+
+fn tool_budget_components(
+    tools: &[ToolSchema],
+    chars_per_token: usize,
+) -> (usize, Vec<TokenBudgetComponent>) {
+    let components: Vec<_> = tools
+        .iter()
+        .map(|schema| {
+            let source = if schema.name.starts_with("mcp__") {
+                "mcp"
+            } else {
+                "builtin"
+            };
+            budget_component(
+                format!("{source}:{}", schema.name),
+                tool_schema_chars(schema),
+                chars_per_token,
+            )
+        })
+        .collect();
+    (
+        components.iter().map(|component| component.chars).sum(),
+        components,
+    )
 }
 
 /// Aggregate transcript sizes without retaining any message content.
@@ -1693,17 +1726,21 @@ impl QueryEngine {
         }
     }
 
+    fn run_limits(&self) -> RunLimits {
+        RunLimits {
+            max_turns: self.options.max_turns,
+            max_budget_usd: self.options.max_budget_usd,
+            context_window: self.options.context_window,
+            wall_time_limit_seconds: self.options.wall_time_limit_seconds,
+        }
+    }
+
     pub fn run_context(&self, cwd: PathBuf) -> RunContext {
         RunContext::new(
             self.session_id.clone(),
             cwd,
             self.options.model.clone(),
-            RunLimits {
-                max_turns: self.options.max_turns,
-                max_budget_usd: self.options.max_budget_usd,
-                context_window: self.options.context_window,
-                wall_time_limit_seconds: self.options.wall_time_limit_seconds,
-            },
+            self.run_limits(),
         )
     }
 
@@ -1712,12 +1749,7 @@ impl QueryEngine {
             parent.session_id.clone(),
             cwd,
             self.options.model.clone(),
-            RunLimits {
-                max_turns: self.options.max_turns,
-                max_budget_usd: self.options.max_budget_usd,
-                context_window: self.options.context_window,
-                wall_time_limit_seconds: self.options.wall_time_limit_seconds,
-            },
+            self.run_limits(),
         )
     }
 
@@ -1971,28 +2003,8 @@ impl QueryEngine {
                 prompt_limits.skill_chars,
                 prompt_limits,
             );
-        let tool_components: Vec<TokenBudgetComponent> = tool_defs
-            .iter()
-            .map(|definition| {
-                let chars = serde_json::to_string(definition)
-                    .map(|serialized| serialized.chars().count())
-                    .unwrap_or(0);
-                let source = if definition.name.starts_with("mcp__") {
-                    "mcp"
-                } else {
-                    "builtin"
-                };
-                budget_component(
-                    format!("{source}:{}", definition.name),
-                    chars,
-                    self.options.chars_per_token,
-                )
-            })
-            .collect();
-        let mut tools_chars: usize = tool_components
-            .iter()
-            .map(|component| component.chars)
-            .sum();
+        let (mut tools_chars, tool_components) =
+            tool_budget_components(&tool_defs, self.options.chars_per_token);
         let mut system_chars: usize = system_blocks.iter().map(|b| b.text.chars().count()).sum();
         let system_components: Vec<TokenBudgetComponent> = prompt_budget
             .components
@@ -2171,14 +2183,7 @@ impl QueryEngine {
             if !triggered.is_empty() {
                 tracing::info!(?triggered, "skills triggered by user input");
             }
-            for activation in guard.take_activation_events() {
-                on_event(&EngineEvent::SkillActivated {
-                    name: activation.name,
-                    reason: activation.reason,
-                    source: activation.source,
-                    version: activation.version,
-                });
-            }
+            emit_skill_activations(&mut guard, &mut on_event);
         }
         // Inject the slash-invoked skill body after releasing the skills lock.
         if let Some((name, body)) = slash_skill_body {
@@ -2287,14 +2292,7 @@ impl QueryEngine {
                     tool_schema_max_chars,
                 );
                 tool_defs = next_defs;
-                tools_chars = tool_defs
-                    .iter()
-                    .map(|definition| {
-                        serde_json::to_string(definition)
-                            .map(|serialized| serialized.chars().count())
-                            .unwrap_or(0)
-                    })
-                    .sum();
+                tools_chars = tool_defs.iter().map(tool_schema_chars).sum();
                 system_blocks =
                     crate::prompt::build_system_blocks_with_profile_measured_and_limits(
                         cwd,
@@ -2406,9 +2404,7 @@ impl QueryEngine {
                             let tokens_after =
                                 ratio_tokens(tokens_at_spawn, chars_at_spawn, chars_after);
                             self.messages = compacted;
-                            self.cache.invalidate_message_char_cache();
                             invalidate_after_compaction(&mut self.cache);
-                            self.cache.frozen_idx = 0;
                             on_event(&EngineEvent::Compacted {
                                 removed,
                                 kept,
@@ -2416,19 +2412,7 @@ impl QueryEngine {
                                 tokens_after,
                                 pruned_results: 0,
                             });
-                            hook_runtime
-                                .run(
-                                    crate::hooks::HookType::PostCompact,
-                                    "*",
-                                    &crate::hooks::compact_context_for(
-                                        crate::hooks::HookType::PostCompact,
-                                        removed,
-                                        kept,
-                                        0,
-                                        0,
-                                    ),
-                                )
-                                .await;
+                            hook_runtime.post_compact(removed, kept, 0, 0).await;
                         } else {
                             // The background compact produced nothing usable
                             // (empty result, transcript changed since spawn,
@@ -2638,19 +2622,7 @@ impl QueryEngine {
                         tokens_before: est,
                         messages_before: messages.len(),
                     });
-                    hook_runtime
-                        .run(
-                            crate::hooks::HookType::PreCompact,
-                            "*",
-                            &crate::hooks::compact_context_for(
-                                crate::hooks::HookType::PreCompact,
-                                messages.len(),
-                                0,
-                                est,
-                                0,
-                            ),
-                        )
-                        .await;
+                    hook_runtime.pre_compact(messages.len(), est).await;
                     let compact_cancel = cancel.child_token();
                     let handle = tokio::spawn(async move {
                         tokio::select! {
@@ -2683,19 +2655,7 @@ impl QueryEngine {
                         messages_before: before,
                     });
                     // PreCompact hook
-                    hook_runtime
-                        .run(
-                            crate::hooks::HookType::PreCompact,
-                            "*",
-                            &crate::hooks::compact_context_for(
-                                crate::hooks::HookType::PreCompact,
-                                before,
-                                0,
-                                est,
-                                0,
-                            ),
-                        )
-                        .await;
+                    hook_runtime.pre_compact(before, est).await;
                     let compact_model = self
                         .options
                         .compact_model
@@ -2730,9 +2690,7 @@ impl QueryEngine {
                             .await
                     {
                         self.messages = compacted;
-                        self.cache.invalidate_message_char_cache();
                         invalidate_after_compaction(&mut self.cache);
-                        self.cache.frozen_idx = 0;
                         on_event(&EngineEvent::Compacted {
                             removed,
                             kept,
@@ -2742,17 +2700,7 @@ impl QueryEngine {
                         });
                         // PostCompact hook
                         hook_runtime
-                            .run(
-                                crate::hooks::HookType::PostCompact,
-                                "*",
-                                &crate::hooks::compact_context_for(
-                                    crate::hooks::HookType::PostCompact,
-                                    removed,
-                                    kept,
-                                    est,
-                                    tokens_after,
-                                ),
-                            )
+                            .post_compact(removed, kept, est, tokens_after)
                             .await;
                     } else {
                         // Pair the CompactionStarted above with a terminal
@@ -2834,28 +2782,8 @@ impl QueryEngine {
                 .iter()
                 .map(|block| block.text.chars().count())
                 .sum();
-            let request_tool_components = request_tools
-                .iter()
-                .map(|definition| {
-                    let chars = serde_json::to_string(definition)
-                        .map(|serialized| serialized.chars().count())
-                        .unwrap_or(0);
-                    let source = if definition.name.starts_with("mcp__") {
-                        "mcp"
-                    } else {
-                        "builtin"
-                    };
-                    budget_component(
-                        format!("{source}:{}", definition.name),
-                        chars,
-                        chars_per_token,
-                    )
-                })
-                .collect::<Vec<_>>();
-            let request_tools_chars = request_tool_components
-                .iter()
-                .map(|component| component.chars)
-                .sum();
+            let (request_tools_chars, request_tool_components) =
+                tool_budget_components(&request_tools, chars_per_token);
             let (request_messages_chars, request_message_components) =
                 message_budget_components(&request_messages, chars_per_token);
             on_event(&RunEvent::TokenBudgetBreakdown {
@@ -3688,14 +3616,7 @@ impl QueryEngine {
                             "skills dynamically activated/discovered"
                         );
                     }
-                    for activation in guard.take_activation_events() {
-                        on_event(&EngineEvent::SkillActivated {
-                            name: activation.name,
-                            reason: activation.reason,
-                            source: activation.source,
-                            version: activation.version,
-                        });
-                    }
+                    emit_skill_activations(&mut guard, &mut on_event);
                 }
             }
 
@@ -3863,19 +3784,7 @@ impl QueryEngine {
             self.options.model.clone(),
             CancellationToken::new(),
         );
-        runtime
-            .run(
-                crate::hooks::HookType::PreCompact,
-                "*",
-                &crate::hooks::compact_context_for(
-                    crate::hooks::HookType::PreCompact,
-                    before,
-                    0,
-                    0,
-                    0,
-                ),
-            )
-            .await;
+        runtime.pre_compact(before, 0).await;
         let compact_model = self
             .options
             .compact_model
@@ -3907,27 +3816,24 @@ impl QueryEngine {
                 .await
         {
             self.messages = compacted;
-            self.cache.invalidate_message_char_cache();
             invalidate_after_compaction(&mut self.cache);
-            self.cache.frozen_idx = 0;
             let removed = before - kept;
-            runtime
-                .run(
-                    crate::hooks::HookType::PostCompact,
-                    "*",
-                    &crate::hooks::compact_context_for(
-                        crate::hooks::HookType::PostCompact,
-                        removed,
-                        kept,
-                        0,
-                        0,
-                    ),
-                )
-                .await;
+            runtime.post_compact(removed, kept, 0, 0).await;
             Ok(Some((removed, kept)))
         } else {
             Ok(None)
         }
+    }
+}
+
+fn emit_skill_activations(guard: &mut SkillsManager, on_event: &mut impl FnMut(&EngineEvent)) {
+    for activation in guard.take_activation_events() {
+        on_event(&EngineEvent::SkillActivated {
+            name: activation.name,
+            reason: activation.reason,
+            source: activation.source,
+            version: activation.version,
+        });
     }
 }
 
