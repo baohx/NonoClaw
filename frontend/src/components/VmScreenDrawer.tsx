@@ -143,8 +143,8 @@ export default function VmScreenDrawer({ onClose }: { onClose: () => void }) {
         </div>
         {selected === "default" && list?.conflicts && (
           <details className="vm-sync-conflicts">
-            <summary>有 {Object.keys(list.conflicts.files).length} 个文件同步冲突，点击查看恢复位置</summary>
-            <p>冲突文件已暂停同步。请核对宿主机和虚拟机的版本，将两边保存为相同内容后自动恢复。</p>
+            <summary>有 {Object.keys(list.conflicts.files).length} 个历史冲突待自动同步，点击查看备份位置</summary>
+            <p>同步时会先备份虚拟机版本，再按宿主机内容更新，无需手动合并。</p>
             {Object.entries(list.conflicts.files).map(([path, id]) => (
               <div key={path}><strong>{path}</strong> <code>{list.conflicts!.recovery}/{id}</code></div>
             ))}

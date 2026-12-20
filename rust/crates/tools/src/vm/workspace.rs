@@ -9,6 +9,27 @@ use tokio_util::sync::CancellationToken;
 // Hold through execution and sync-out, not just the upload.
 pub(super) static TRANSFER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+// Keep the guard in the caller through the operation and any write-back.
+pub(super) async fn prepare(
+    cwd: &Path,
+    name: &str,
+    isolated: bool,
+) -> Result<(
+    super::VmInstance,
+    Option<tokio::sync::MutexGuard<'static, ()>>,
+)> {
+    let guard = if isolated {
+        Some(TRANSFER.lock().await)
+    } else {
+        None
+    };
+    let inst = ready_instance(cwd, name).await.map_err(unavailable)?;
+    if isolated {
+        super::sync::reconcile(cwd, &inst).await?;
+    }
+    Ok((inst, guard))
+}
+
 const WORKSPACE: &str = "/workspace";
 
 // Isolated VMs need the source tree and user-authored assets. Dependency
@@ -195,12 +216,6 @@ pub async fn run(cwd: &Path, request: Value, cancel: &CancellationToken) -> Resu
     if cancel.is_cancelled() {
         return Err(Error::Cancelled);
     }
-    let _transfer = if isolated(&settings) {
-        Some(TRANSFER.lock().await)
-    } else {
-        None
-    };
-    let inst = ready_instance(cwd, "default").await.map_err(unavailable)?;
     let mut request = request;
     request["version"] = Value::from(1);
     let root = workspace_root(cwd);
@@ -209,26 +224,25 @@ pub async fn run(cwd: &Path, request: Value, cancel: &CancellationToken) -> Resu
         .and_then(|path| path.strip_prefix(&format!("{root}/")))
         .unwrap_or("")
         .to_owned();
-    if isolated(&settings) {
-        let write = matches!(request["op"].as_str(), Some("write") | Some("edit"));
-        if write
-            && (relative.is_empty()
-                || relative.split('/').any(|p| is_sync_excluded(p.as_ref()))
-                || crate::sensitive::is_sensitive_path(&cwd.join(&relative)))
-        {
-            return Err(unavailable("file excluded from isolated workspace sync"));
+    let write =
+        isolated(&settings) && matches!(request["op"].as_str(), Some("write") | Some("edit"));
+    if write
+        && (relative.is_empty()
+            || relative.split('/').any(|p| is_sync_excluded(p.as_ref()))
+            || crate::sensitive::is_sensitive_path(&cwd.join(&relative)))
+    {
+        return Err(unavailable("file excluded from isolated workspace sync"));
+    }
+    let (inst, _transfer) = prepare(cwd, "default", isolated(&settings)).await?;
+    if write {
+        request["root"] = Value::String(root);
+        request["relative"] = Value::String(relative.clone());
+        request["exclude"] = serde_json::json!(SYNC_EXCLUDED_DIRS);
+        let expected = super::sync::expected(cwd, &inst, &relative)?;
+        if !request["expected_hash"].is_null() && request["expected_hash"] != expected {
+            return Err(unavailable("file changed since read"));
         }
-        super::sync::reconcile(cwd, &inst, Some(&relative)).await?;
-        if write {
-            request["root"] = Value::String(root);
-            request["relative"] = Value::String(relative.clone());
-            request["exclude"] = serde_json::json!(SYNC_EXCLUDED_DIRS);
-            let expected = super::sync::expected(cwd, &inst, &relative)?;
-            if !request["expected_hash"].is_null() && request["expected_hash"] != expected {
-                return Err(unavailable("file changed since read"));
-            }
-            request["expected_hash"] = expected;
-        }
+        request["expected_hash"] = expected;
     }
     let encoded = serde_json::to_vec(&request)
         .map_err(|e| Error::Tool {
@@ -262,8 +276,13 @@ pub async fn run(cwd: &Path, request: Value, cancel: &CancellationToken) -> Resu
     }
     let value: Value = serde_json::from_str(output.trim())
         .map_err(|e| unavailable(format!("invalid VM workspace response: {e}")))?;
-    if isolated(&settings) && matches!(request["op"].as_str(), Some("write") | Some("edit")) {
-        super::sync::reconcile(cwd, &inst, Some(&relative)).await?;
+    if write {
+        super::sync::reconcile(cwd, &inst).await?;
+        if value["ok"] == true && value["hash"] != super::sync::expected(cwd, &inst, &relative)? {
+            return Err(unavailable(
+                "Concurrent host save took precedence. Re-read the file before editing again.",
+            ));
+        }
     }
     Ok(Some(value))
 }

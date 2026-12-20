@@ -3,7 +3,7 @@
 //! Linux + KVM  → Firecracker backend (run inside a docker "jailer" container:
 //!                cap-drop ALL + NET_ADMIN, /dev/kvm + /dev/net/tun passthrough,
 //!                host network ns so the tap device lands on the host).
-//! macOS / no KVM → QEMU backend (Hypervisor.framework accel, user-mode net +
+//! macOS / Linux → QEMU backend (Hypervisor.framework accel, user-mode net +
 //!                hostfwd; works fully unprivileged).
 //!
 //! Instance directories under the per-project NonoClaw data root:
@@ -63,7 +63,7 @@ fn project_key_with_roots(
     root.join("projects").join(key)
 }
 
-fn private_data_root(cwd: &Path) -> PathBuf {
+pub(super) fn private_data_root(cwd: &Path) -> PathBuf {
     canonical_and_private_root(
         cwd,
         nonoclaw_core::nonoclaw_data_dir(),
@@ -136,6 +136,19 @@ pub fn supervisor_owned_by(cwd: &Path, name: &str) -> bool {
         return false;
     };
     same_dir(cwd, Path::new(raw.trim()))
+}
+
+// QEMU pidfiles are project-local but the owner record is shared by name.
+// Do not orphan a guest when another client opens a different project.
+pub(super) fn other_owner_live(cwd: &Path, name: &str) -> bool {
+    let Some(owner) = supervisor_owner_file(cwd, name).and_then(|p| fs::read_to_string(p).ok())
+    else {
+        return false;
+    };
+    let other = Path::new(owner.trim());
+    other.is_absolute()
+        && !same_dir(cwd, other)
+        && load_instance(other, name).is_some_and(|i| supervisor_process_up(other, &i))
 }
 
 pub fn same_dir(a: &Path, b: &Path) -> bool {
@@ -238,14 +251,17 @@ pub struct VmInstance {
     pub vnc_port: u16,
     #[serde(default)]
     pub started_project: Option<String>,
+    /// Cold backup until the destination passes authenticated SSH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_migration: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub enum VmBackend {
     /// Firecracker + KVM (Linux only).
-    #[default]
     Firecracker,
-    /// QEMU with HVF/TCG (macOS or no-KVM Linux).
+    /// QEMU with HVF on macOS or KVM on Linux.
+    #[default]
     Qemu,
 }
 
@@ -281,6 +297,15 @@ pub fn vm_mode() -> bool {
 }
 
 pub fn load_vm_settings() -> VmSettings {
+    let mut settings = read_vm_settings();
+    // QEMU user networking has no NFS export.
+    if settings.backend.as_deref() != Some("firecracker") {
+        settings.workspace_mode = Some("isolated".into());
+    }
+    settings
+}
+
+fn read_vm_settings() -> VmSettings {
     let Some(home) = nonoclaw_core::nonoclaw_data_dir() else {
         return VmSettings::default();
     };
@@ -324,7 +349,7 @@ fn supervisor_live_for_project(cwd: &Path, inst: &VmInstance) -> bool {
     supervisor_process_up(cwd, inst) && supervisor_owned_by(cwd, &inst.name)
 }
 
-fn supervisor_process_up(cwd: &Path, inst: &VmInstance) -> bool {
+pub(super) fn supervisor_process_up(cwd: &Path, inst: &VmInstance) -> bool {
     match inst.backend {
         VmBackend::Firecracker => {
             let cid = crate::vm::firecracker::container_name(&inst.name);
@@ -334,20 +359,7 @@ fn supervisor_process_up(cwd: &Path, inst: &VmInstance) -> bool {
                 .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "true")
                 .unwrap_or(false)
         }
-        VmBackend::Qemu => {
-            let Ok(pid) = fs::read_to_string(instance_dir(cwd, &inst.name).join("qemu.pid")) else {
-                return false;
-            };
-            let pid = pid.trim();
-            !pid.is_empty()
-                && std::process::Command::new("kill")
-                    .args(["-0", pid])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false)
-        }
+        VmBackend::Qemu => super::qemu::process_up(&instance_dir(cwd, &inst.name)),
     }
 }
 
@@ -394,10 +406,13 @@ pub fn load_instance(cwd: &Path, name: &str) -> Option<VmInstance> {
 pub fn save_instance(cwd: &Path, inst: &VmInstance) -> std::io::Result<()> {
     let dir = instance_dir(cwd, &inst.name);
     fs::create_dir_all(&dir)?;
-    fs::write(
-        dir.join("state.json"),
-        serde_json::to_string_pretty(inst).unwrap_or_default(),
-    )
+    let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
+    serde_json::to_writer_pretty(&mut tmp, inst)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(dir.join("state.json"))?;
+    #[cfg(unix)]
+    fs::File::open(dir)?.sync_all()?;
+    Ok(())
 }
 
 /// Move a stopped legacy instance out of the NFS-exported project tree.
@@ -594,6 +609,7 @@ mod tests {
             cdp_port: 0,
             vnc_port: 0,
             started_project: None,
+            pending_migration: None,
         }
     }
 

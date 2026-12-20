@@ -1,4 +1,4 @@
-//! microVM subsystem (Firecracker on Linux/KVM, QEMU fallback on macOS / no-KVM).
+//! microVM subsystem (QEMU by default, optional Firecracker on Linux/KVM).
 //!
 //! A persistent microVM gives the agent a complete disposable Linux machine with
 //! a real browser (Chrome + CDP), a filesystem and terminal (SSH), MCP-style
@@ -17,6 +17,7 @@ pub mod bash_route;
 pub mod cdp;
 pub mod desktop;
 pub mod firecracker;
+mod migration;
 pub mod qemu;
 pub mod ssh;
 mod sync;

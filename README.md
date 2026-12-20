@@ -482,17 +482,19 @@ On **macOS 12 (Intel)** Homebrew no longer provides bottles; see
 included) from the UTM 4.6.3 bundle with a tiny dlopen launcher.
 
 Build the image on Linux with privileged Docker. In VM mode, the desktop/web backend starts the selected project's guest automatically, stops the previous guest on project switch and stops the current one on normal exit. Disks persist across sessions.
-Use `VmBrowser` for websites and `VmDesktop` for graphical applications. Bash and project file tools run in the guest without automatic host fallback. For QEMU set `vm.workspaceMode` to `isolated`.
+Use `VmBrowser` for websites and `VmDesktop` for graphical applications. Bash and project file tools run in the guest without automatic host fallback. QEMU uses isolated workspaces automatically.
+
+QEMU is the default. On Linux install `qemu-system-x86_64` and enable access to `/dev/kvm`. To switch back on Linux, set `vm.backend` to `firecracker` in `~/.nonoclaw/settings.json` and restart the guest. Keep `vm.workspaceMode` set to `isolated` to retain the same workspace layout. Switching in either direction requires Docker for the Firecracker check. Each switch on a stopped guest saves a full cold copy under `~/.nonoclaw/projects/<project>/vm/.backend-backups/<name>/<uuid>/`, then boots the current disk, including later edits. Failed trial boots restore the previous disk and metadata once the guest is offline. Allow space for the backup and an additional disk for recovery. Backups are retained until removed manually.
 In isolated mode, save files in the active default VM under `/workspace/<project>`. The desktop/Web backend checks both copies periodically, including when the viewer is closed. It waits for two matching scans before copying background changes. Tool calls and normal shutdown also reconcile changes. Only saved regular files sync. Symlinks, sensitive paths, `.git`, `.nonoclaw`, `node_modules`, `target`, `release`, `.cache`, `coverage` and `.next` are excluded.
 
-If both sides change the same file differently, expand the conflict notice in **VM Screen Viewer**. Each recovery directory contains `info.json` and the available `host` and `guest` copies. A missing copy means that version was deleted or absent. Merge the file manually and save identical content on both sides, or delete both copies if intended. Other files continue syncing. Shell commands wait for conflicts to be resolved. On first use with an existing disk, review differences before accepting files found only in the VM.
+Before a VM tool runs, NonoClaw synchronizes the project. Changes made only in the VM still flow back to the host. If both sides diverge, the host wins, including host deletions. NonoClaw first saves the available copies and `info.json` under the instance’s `conflicts/<id>/`. It handles old conflicts and guest-only files on first adoption the same way. If backup or synchronization fails, the tool stops before using stale files.
 
 Platform differences:
 
 | | Build image | Runtime backend | Notes |
 |---|---|---|---|
-| **Linux + KVM** | native (docker) | **Firecracker** (docker as jailer, `/dev/kvm` passthrough) | primary path; full feature set |
-| **Linux, no KVM** | native (docker) | QEMU (TCG software emulation) | works, but slow |
+| **Linux + KVM** | native (docker) | **QEMU + KVM** | optional Firecracker via Docker |
+| **Linux, no KVM** | native (docker) | unavailable | KVM required |
 | **macOS** | not supported — pre-build on a Linux host, then copy `~/.nonoclaw/vm/` over | **QEMU** (Hypervisor.framework accel, user-mode net + hostfwd; fully unprivileged) | shares the same ext4/kernel assets |
 | **Windows** | not supported | none (no VM backend) | use WSL2 as a Linux target |
 
@@ -1597,18 +1599,20 @@ bash scripts/vm/build-image.sh
 ```
 构建全程在特权 docker 容器内进行（loop mount + chroot），因此**只能在 Linux 上跑**。
 VM 模式下，桌面端和 Web 后端会自动启动当前项目的虚拟机。切换项目会停止上一个实例，正常退出后端会停止当前实例，项目磁盘保留。
-网页交互优先使用 `VmBrowser`，桌面应用使用 `VmDesktop`。Bash 和项目文件工具在虚拟机中执行，失败时不会自动回退到宿主机。QEMU 请设置 `vm.workspaceMode=isolated`。
+网页交互优先使用 `VmBrowser`，桌面应用使用 `VmDesktop`。Bash 和项目文件工具在虚拟机中执行，失败时不会自动回退到宿主机。QEMU 自动使用隔离目录。
+
+默认后端为 QEMU。Linux 需要安装 `qemu-system-x86_64` 并有权访问 `/dev/kvm`。如需切回 Firecracker，在 `~/.nonoclaw/settings.json` 中设置 `vm.backend` 为 `firecracker`，保留 `vm.workspaceMode=isolated`，再重启虚拟机。双向切换均需 Docker 检查 Firecracker 状态。每次更换后端会在停机后将磁盘和状态备份到 `~/.nonoclaw/projects/<项目>/vm/.backend-backups/<实例名>/<uuid>/`，再用当前磁盘启动，保留切换后的改动。试启动失败时，确认停机后自动恢复上一次磁盘和状态。请为备份和恢复各预留一份磁盘空间。备份会一直保留，需手动清理。
 
 隔离模式下，在当前默认 VM 的 `/workspace/<项目目录名>` 内保存文件。即使关闭查看器，桌面端或 Web 后端仍会定期检查两边的文件。后台连续两次看到相同变更后同步，工具调用和正常退出时也会检查。只同步已保存的普通文件，跳过符号链接、敏感路径、`.git`、`.nonoclaw`、`node_modules`、`target`、`release`、`.cache`、`coverage` 和 `.next`。
 
-两边对同一文件的改动不一致时，展开 **VM Screen Viewer** 的冲突提示，按提示路径打开恢复目录。`info.json` 记录原路径和版本，`host` 和 `guest` 分别是两边的副本。某一份缺失表示该侧文件已删除或不存在。手动合并后在两边保存相同内容，或确认后在两边都删除，后台会自动恢复同步。其他文件继续同步，Shell 命令需要等冲突解决后再执行。首次接管旧磁盘时，仅 VM 中存在的文件也需要核对。
+VM 工具执行前会先同步项目。只有 VM 改动时，文件仍会回传宿主机。两边改动不一致时，以宿主机为准，包括宿主机已删除的文件。同步前会将现有版本保存到实例目录下的 `conflicts/<编号>/`，其中 `info.json` 记录原路径和版本，`host` 和 `guest` 保存各自的内容。历史冲突和首次接管旧磁盘时仅 VM 中存在的文件也按此规则处理，无需手动合并。备份或同步失败时，工具会停止，避免使用过期文件。
 
 平台差异：
 
 | | 构建镜像 | 运行期后端 | 说明 |
 |---|---|---|---|
-| **Linux + KVM** | 原生（docker） | **Firecracker**（docker 当 jailer，直通 `/dev/kvm`） | 主路径；功能最完整 |
-| **Linux，无 KVM** | 原生（docker） | QEMU（TCG 软件模拟） | 可用，但慢 |
+| **Linux + KVM** | 原生（docker） | **QEMU + KVM** | 可选 Docker 运行 Firecracker |
+| **Linux，无 KVM** | 原生（docker） | 不可用 | 需要 KVM |
 | **macOS** | 不支持——在 Linux 机器上预构建后，把 `~/.nonoclaw/vm/` 拷过来 | **QEMU**（Hypervisor.framework 加速，用户态网络 + hostfwd；完全无需 root） | 与 Linux 共用同一套 ext4/内核资产 |
 | **Windows** | 不支持 | 无（无 VM 后端） | 用 WSL2 当 Linux 目标 |
 

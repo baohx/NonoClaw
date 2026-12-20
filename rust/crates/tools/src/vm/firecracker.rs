@@ -10,7 +10,7 @@
 //! supplies the process/cgroup/namespace isolation the official jailer would.
 //!
 //! Networking: the guest uses plain DHCP (standard cloud-image behaviour).
-//! This container runs a dnsmasq on tap0 handing out exactly one lease
+//! This container runs a dnsmasq on the guest TAP handing out exactly one lease
 //! (172.29.N.2) plus DNS forwarding, and iptables NAT for egress.
 
 use std::fs;
@@ -86,9 +86,10 @@ impl VmSupervisor for FirecrackerBackend {
         };
 
         let cid = container_name(name);
-        // Fresh start if a stale container exists.
+        // Never force-remove a live container during rollback.
+        // Docker refuses a plain rm of a running container.
         let _ = Command::new("docker")
-            .args(["rm", "-f", &cid])
+            .args(["rm", &cid])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
@@ -105,6 +106,7 @@ impl VmSupervisor for FirecrackerBackend {
              {nfs_arg}{proxy_arg}"
         );
         let initrd_path = "/host-assets/initrd.img".to_string();
+        let tap = format!("nclaw{}", inst.slot);
         let cfg = serde_json::json!({
             "boot-source": {
                 "kernel_image_path": "/host-assets/kernel.img",
@@ -120,7 +122,7 @@ impl VmSupervisor for FirecrackerBackend {
             "network-interfaces": [{
                 "iface_id": "eth0",
                 "guest_mac": guest_mac_for(inst.slot),
-                "host_dev_name": "tap0",
+                "host_dev_name": tap,
             }],
             "machine-config": {
                 "vcpu_count": inst.cpus,
@@ -185,7 +187,7 @@ impl VmSupervisor for FirecrackerBackend {
                 "sh",
                 "-c",
             ])
-            .arg(entry_script(&tap_ip, &guest_ip))
+            .arg(entry_script(&tap_ip, &guest_ip, &tap))
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .output()
@@ -315,7 +317,7 @@ pub(crate) const PROXY_BRIDGE_PORT: u16 = 20_172;
 /// Republish a loopback-only proxy on the tap address so the guest can use it.
 ///
 /// Transparent-proxy firewalls (v2rayA) bind their inbound on 127.0.0.1 and
-/// redirect only loopback traffic, so they never see tap0 packets — the guest is
+/// redirect only loopback traffic, so they never see guest TAP packets — the guest is
 /// left with no egress at all, and sites that need the proxy stay unreachable.
 /// `socat` re-publishes the proxy at `tap_ip:20_172`; the guest points its HTTP
 /// client there. When no proxy is running the bridge is torn down and the guest
@@ -390,7 +392,7 @@ async fn ensure_forwarding_enabled() {
 ///
 /// Guests cannot reach a loopback-bound proxy directly, and the usual
 /// transparent-proxy setups (v2rayA/tproxy) redirect *loopback* traffic only, so
-/// they never see packets arriving from tap0 — without a bridge a guest has no
+/// they never see packets arriving from the guest TAP — without a bridge a guest has no
 /// egress at all while such a firewall is active. Bridging is also what makes
 /// blocked sites (pypi, raw.githubusercontent) reachable, so the guest follows
 /// whatever the host is configured to use: proxy when one is up, plain NAT when
@@ -422,16 +424,19 @@ async fn detect_host_proxy() -> Option<u16> {
 
 /// Script run inside the runtime container: tap up + NAT + exec firecracker.
 /// NAT rules are idempotent (guarded by -C checks).
-fn entry_script(tap_ip: &str, guest_ip: &str) -> String {
+fn entry_script(tap_ip: &str, guest_ip: &str, tap: &str) -> String {
     format!(
         r#"set -eu
-# --network host means tap0 lives in the host netns and survives a crashed
-# boot. Delete any stale one first so `tuntap add` can't fail with EBUSY
-# (ioctl(TUNSETIFF): Resource busy) on a retry.
-ip link delete tap0 2>/dev/null || true
-ip tuntap add mode tap dev tap0
-ip link set tap0 up
-ip addr add {tap_ip}/30 dev tap0
+# Never delete a host interface or a live guest's TAP. A persistent
+# per-slot TAP can be reused only after the old process has detached.
+if ip link show dev {tap} >/dev/null 2>&1; then
+    test "$(cat /sys/class/net/{tap}/operstate)" = down
+    test -f /sys/class/net/{tap}/tun_flags
+else
+    ip tuntap add mode tap dev {tap}
+fi
+ip link set {tap} up
+ip addr replace {tap_ip}/30 dev {tap}
 # ip_forward lives in the HOST netns (--network host) and /proc/sys is
 # bind-mounted read-only here, so `sysctl -w` failed with EROFS and the old
 # `|| true` hid it -- the guest only had egress if the host already had it on.
@@ -442,25 +447,25 @@ if [ "$(cat /proc/sys/net/ipv4/ip_forward)" != "1" ]; then
   echo "nonoclaw-vm: run 'sysctl -w net.ipv4.ip_forward=1' on the host." >&2
 fi
 # NAT for guest egress (idempotent; 172.29.0.0/16 is the VM subnet pool)
-iptables -t nat -C POSTROUTING -s 172.29.0.0/16 ! -o tap0 -j MASQUERADE 2>/dev/null || \
-  iptables -t nat -A POSTROUTING -s 172.29.0.0/16 ! -o tap0 -j MASQUERADE
-iptables -C FORWARD -i tap0 -j ACCEPT 2>/dev/null || iptables -A FORWARD -i tap0 -j ACCEPT
-iptables -C FORWARD -o tap0 -j ACCEPT 2>/dev/null || iptables -A FORWARD -o tap0 -j ACCEPT
+iptables -t nat -C POSTROUTING -s 172.29.0.0/16 ! -o {tap} -j MASQUERADE 2>/dev/null || \
+  iptables -t nat -A POSTROUTING -s 172.29.0.0/16 ! -o {tap} -j MASQUERADE
+iptables -C FORWARD -i {tap} -j ACCEPT 2>/dev/null || iptables -A FORWARD -i {tap} -j ACCEPT
+iptables -C FORWARD -o {tap} -j ACCEPT 2>/dev/null || iptables -A FORWARD -o {tap} -j ACCEPT
 # Transparent-proxy bypass for the guest. Host firewall setups (v2rayA/tproxy)
 # install nat PREROUTING rules at `dstnat-5` that REDIRECT every dport-53 packet
 # to a loopback-only stub (observed: 127.0.0.1:52353) and redirect other TCP to a
-# loopback port. Packets arriving on tap0 match them, get rewritten to 127.0.0.1,
+# loopback port. Packets arriving on {tap} match them, get rewritten to 127.0.0.1,
 # and die there -- the guest loses ALL DNS and direct TCP. Those rules honour mark
 # 0x80 as "bypass", so tag guest traffic (and dnsmasq's own upstream queries,
 # which leave with saddr=tap_ip) at mangle priority, which runs before dstnat-5.
 # Guest traffic therefore goes direct by default; when the host runs a proxy the
 # guest is pointed at the bridge instead (see HOST_PROXY in vmconfig/guest env).
-iptables -t mangle -C PREROUTING -i tap0 -j MARK --set-mark 0x80 2>/dev/null || \
-  iptables -t mangle -A PREROUTING -i tap0 -j MARK --set-mark 0x80
+iptables -t mangle -C PREROUTING -i {tap} -j MARK --set-mark 0x80 2>/dev/null || \
+  iptables -t mangle -A PREROUTING -i {tap} -j MARK --set-mark 0x80
 iptables -t mangle -C OUTPUT -s {tap_ip} -j MARK --set-mark 0x80 2>/dev/null || \
   iptables -t mangle -A OUTPUT -s {tap_ip} -j MARK --set-mark 0x80
 # DHCP + DNS for the single guest address on this /30
-dnsmasq --no-daemon --interface=tap0 --bind-interfaces \
+dnsmasq --no-daemon --interface={tap} --bind-interfaces \
   --except-interface=lo \
   --dhcp-range={guest_ip},{guest_ip},255.255.255.252,12h \
   --dhcp-option=option:router,{tap_ip} \

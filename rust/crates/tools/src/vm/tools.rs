@@ -20,7 +20,7 @@ use super::backend::{
     supervisor_owned_by, vm_assets_dir, write_supervisor_owner, VmBackend, VmInstance, VmState,
     VM_LIFECYCLE_LOCK,
 };
-use super::ssh;
+use super::{migration, ssh};
 
 // ---------------------------------------------------------------------------
 // Vm — lifecycle
@@ -39,10 +39,10 @@ create, start, stop, destroy. VM mode starts default automatically. For named VM
 idempotently creates+starts the instance and returns once it's running. \
 Input: {\"type\": <action>, \"name\": <instance>, \"image\"?: string}. The \
 default instance is named \"default\". The VM's disk survives stop/start and \
-across sessions. Linux+KVM uses Firecracker, otherwise QEMU (macOS included)."
+across sessions. QEMU is the default (Linux KVM, macOS HVF). Firecracker is optional on Linux."
     }
     fn description(&self) -> &str {
-        "Persistent Linux microVM lifecycle (Firecracker on Linux/KVM, QEMU on macOS)."
+        "Persistent Linux microVM lifecycle (QEMU or Firecracker)."
     }
     fn snippet(&self) -> String {
         "Persistent Linux microVM lifecycle: create/start/stop/status/list/destroy.".into()
@@ -103,6 +103,11 @@ across sessions. Linux+KVM uses Firecracker, otherwise QEMU (macOS included)."
             super::desktop_sync(cwd, true).await;
         }
         let _guard = VM_LIFECYCLE_LOCK.lock().await;
+        let _lock = if matches!(action.as_str(), "create" | "start" | "stop" | "destroy") {
+            Some(migration::lock(cwd, &name)?)
+        } else {
+            None
+        };
         match action.as_str() {
             "list" => {
                 let insts = scan_instances(cwd);
@@ -118,8 +123,8 @@ across sessions. Linux+KVM uses Firecracker, otherwise QEMU (macOS included)."
                         i.name,
                         i.state,
                         i.backend,
-                        guest_ip_for(i.slot),
-                        i.ssh_port,
+                        ssh::ssh_host_for(&i),
+                        ssh::ssh_port_for(&i),
                         i.cdp_port
                     ));
                 }
@@ -175,7 +180,7 @@ across sessions. Linux+KVM uses Firecracker, otherwise QEMU (macOS included)."
                 if guest_ready_for_project(cwd, &inst) {
                     return Ok(ToolResult::ok(format!("'{name}' already running")));
                 }
-                retire_guest(cwd, &inst).await;
+                retire_guest(cwd, &inst).await?;
                 start_instance(cwd, inst).await
             }
             // Idempotent "make it ready": create the instance if missing, start
@@ -187,18 +192,18 @@ across sessions. Linux+KVM uses Firecracker, otherwise QEMU (macOS included)."
                 let inst = ensure_locked(cwd, &name, image).await?;
                 Ok(ToolResult::ok(format!(
                     "'{name}' running: ip={} ssh={}",
-                    guest_ip_for(inst.slot),
-                    inst.ssh_port
+                    ssh::ssh_host_for(&inst),
+                    ssh::ssh_port_for(&inst)
                 )))
             }
             "stop" => {
                 let mut inst = load_instance(cwd, &name)
                     .ok_or_else(|| Error::Other(format!("no VM instance named '{name}'")))?;
-                if inst.state == VmState::Running {
-                    let sup = backend_for(&inst);
-                    sup.stop(cwd, &inst)
-                        .await
-                        .map_err(|e| Error::Other(format!("stop failed: {e}")))?;
+                if foreign_guest_live(cwd, &inst) {
+                    return Err(Error::Other("VM belongs to another project".into()));
+                }
+                if super::backend::supervisor_process_up(cwd, &inst) {
+                    retire_guest(cwd, &inst).await?;
                 }
                 clear_supervisor_owner(cwd, &inst.name);
                 inst.state = VmState::Stopped;
@@ -210,9 +215,12 @@ across sessions. Linux+KVM uses Firecracker, otherwise QEMU (macOS included)."
                 let Some(mut inst) = load_instance(cwd, &name) else {
                     return Ok(ToolResult::error(format!("no VM instance named '{name}'")));
                 };
-                if inst.state == VmState::Running {
+                if foreign_guest_live(cwd, &inst) {
+                    return Err(Error::Other("VM belongs to another project".into()));
+                }
+                if super::backend::supervisor_process_up(cwd, &inst) {
                     let sup = backend_for(&inst);
-                    let _ = sup.stop(cwd, &inst).await;
+                    sup.stop(cwd, &inst).await.map_err(Error::Other)?;
                     inst.state = VmState::Stopped;
                 }
                 clear_supervisor_owner(cwd, &inst.name);
@@ -293,6 +301,7 @@ fn create_instance(cwd: &Path, name: &str, image: Option<String>) -> Result<(Pat
         cdp_port: 0,
         vnc_port: 0,
         started_project: None,
+        pending_migration: None,
     };
     save_instance(cwd, &inst).map_err(|e| Error::Other(e.to_string()))?;
     ssh::ensure_key(cwd, name).map_err(Error::Other)?;
@@ -303,7 +312,7 @@ fn create_instance(cwd: &Path, name: &str, image: Option<String>) -> Result<(Pat
 /// to Stopped on failure). Shared by the `start` and `ensure` actions.
 async fn start_instance(cwd: &Path, mut inst: VmInstance) -> Result<ToolResult> {
     let name = inst.name.clone();
-    if foreign_guest_live(cwd, &inst) {
+    if foreign_guest_live(cwd, &inst) || super::backend::other_owner_live(cwd, &name) {
         return Err(Error::Other(format!(
             "VM {name:?} is running outside this project; stop it there first"
         )));
@@ -311,6 +320,7 @@ async fn start_instance(cwd: &Path, mut inst: VmInstance) -> Result<ToolResult> 
     inst.state = VmState::Stopped;
     migrate_legacy_instance(cwd, &inst)
         .map_err(|e| Error::Other(format!("migrate VM state: {e}")))?;
+    inst = migration::prepare(cwd, inst, pick_backend(&load_vm_settings())).await?;
     let bound = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
     inst.started_project = Some(bound.to_string_lossy().into_owned());
     inst.state = VmState::Starting;
@@ -326,18 +336,37 @@ async fn start_instance(cwd: &Path, mut inst: VmInstance) -> Result<ToolResult> 
     save_instance(cwd, &inst).map_err(|e| Error::Other(e.to_string()))?;
     write_supervisor_owner(cwd, &inst.name).map_err(|e| Error::Other(e.to_string()))?;
     let sup = backend_for(&inst);
-    match sup.start(cwd, &inst).await {
+    let mut boot = sup.start(cwd, &inst).await;
+    if boot.is_ok()
+        && inst.pending_migration.is_some()
+        && inst.backend == VmBackend::Firecracker
+        && !matches!(ssh::exec(cwd, &inst, "true", 10).await, Ok((0, _)))
+    {
+        boot = Err("Firecracker SSH authentication failed".into());
+    }
+    match boot {
         Ok(()) => {
+            inst.pending_migration = None;
+            inst.updated_at = chrono::Utc::now().timestamp();
             inst.state = VmState::Running;
             save_instance(cwd, &inst).map_err(|e| Error::Other(e.to_string()))?;
             Ok(ToolResult::ok(format!(
                 "'{name}' started: ip={} ssh={}",
-                guest_ip_for(inst.slot),
-                inst.ssh_port
+                ssh::ssh_host_for(&inst),
+                ssh::ssh_port_for(&inst)
             )))
         }
         Err(e) => {
-            retire_guest(cwd, &inst).await;
+            retire_guest(cwd, &inst).await?;
+            if inst.pending_migration.is_some() {
+                let old = migration::rollback(cwd, inst).await.map_err(|err| {
+                    Error::Other(format!("boot failed: {e}, rollback pending: {err}"))
+                })?;
+                return Err(Error::Other(format!(
+                    "boot failed: {e}, restored {:?} disk and state",
+                    old.backend
+                )));
+            }
             inst.state = VmState::Stopped;
             inst.started_project = None;
             save_instance(cwd, &inst).map_err(|e| Error::Other(e.to_string()))?;
@@ -349,13 +378,22 @@ async fn start_instance(cwd: &Path, mut inst: VmInstance) -> Result<ToolResult> 
 pub async fn release_project_vms(cwd: &Path) {
     super::desktop_sync(cwd, true).await;
     let _guard = VM_LIFECYCLE_LOCK.lock().await;
-    for mut inst in instances_on_disk(cwd) {
-        let running = matches!(inst.state, VmState::Running | VmState::Starting);
+    for record in instances_on_disk(cwd) {
+        let Ok(_lock) = migration::lock(cwd, &record.name) else {
+            continue;
+        };
+        let Some(mut inst) = load_instance(cwd, &record.name) else {
+            continue;
+        };
+        let running = matches!(record.state, VmState::Running | VmState::Starting);
         let owns = super::backend::supervisor_owned_by(cwd, &inst.name);
         if !owns {
             continue;
         }
-        retire_guest(cwd, &inst).await;
+        if let Err(e) = retire_guest(cwd, &inst).await {
+            tracing::warn!(%e,"VM stop failed");
+            continue;
+        }
         if running {
             inst.state = VmState::Stopped;
             inst.started_project = None;
@@ -367,17 +405,25 @@ pub async fn release_project_vms(cwd: &Path) {
     }
 }
 
-async fn retire_guest(cwd: &Path, inst: &VmInstance) {
+async fn retire_guest(cwd: &Path, inst: &VmInstance) -> Result<()> {
     if supervisor_owned_by(cwd, &inst.name) {
-        if let Err(error) = backend_for(inst).stop(cwd, inst).await {
-            tracing::warn!(name = %inst.name, %error, "stopping VM failed");
+        if super::backend::supervisor_process_up(cwd, inst) {
+            if inst.state == VmState::Running {
+                let _ = ssh::exec(cwd, inst, "sync", 10).await;
+            }
+            backend_for(inst)
+                .stop(cwd, inst)
+                .await
+                .map_err(Error::Other)?;
         }
         clear_supervisor_owner(cwd, &inst.name);
     }
+    Ok(())
 }
 
 // Callers hold VM_LIFECYCLE_LOCK across the entire load/create/start transition.
 async fn ensure_locked(cwd: &Path, name: &str, image: Option<String>) -> Result<VmInstance> {
+    let _lock = migration::lock(cwd, name)?;
     let inst = match load_instance(cwd, name) {
         Some(inst) => inst,
         None => {
@@ -389,7 +435,7 @@ async fn ensure_locked(cwd: &Path, name: &str, image: Option<String>) -> Result<
     if guest_ready_for_project(cwd, &inst) {
         return Ok(inst);
     }
-    retire_guest(cwd, &inst).await;
+    retire_guest(cwd, &inst).await?;
     start_instance(cwd, inst).await?;
     load_instance(cwd, name)
         .filter(|i| guest_ready_for_project(cwd, i))
@@ -423,18 +469,8 @@ pub async fn prewarm_default(cwd: &Path) {
 
 fn pick_backend(settings: &super::backend::VmSettings) -> VmBackend {
     match settings.backend.as_deref() {
-        Some("qemu") => VmBackend::Qemu,
         Some("firecracker") => VmBackend::Firecracker,
-        _ => {
-            #[cfg(target_os = "linux")]
-            {
-                VmBackend::Firecracker
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                VmBackend::Qemu
-            }
-        }
+        _ => VmBackend::Qemu,
     }
 }
 
@@ -494,15 +530,7 @@ impl Tool for VmExecTool {
         let command = input["command"].as_str().unwrap_or_default().to_string();
         let timeout_ms = input["timeoutMs"].as_u64().unwrap_or(60_000);
         let isolated = load_vm_settings().workspace_mode.as_deref() == Some("isolated");
-        let _transfer = if isolated {
-            Some(super::workspace::TRANSFER.lock().await)
-        } else {
-            None
-        };
-        let inst = ready_instance(ctx.cwd, name).await.map_err(Error::Other)?;
-        if isolated {
-            super::sync::reconcile(ctx.cwd, &inst, None).await?;
-        }
+        let (inst, _transfer) = super::workspace::prepare(ctx.cwd, name, isolated).await?;
         let workdir = if isolated {
             super::workspace::workspace_root(ctx.cwd)
         } else {
@@ -529,7 +557,7 @@ impl Tool for VmExecTool {
         );
         let result = ssh::exec(ctx.cwd, &inst, &cmdline, timeout_ms / 1000).await;
         if isolated {
-            super::sync::reconcile(ctx.cwd, &inst, None).await?;
+            super::sync::reconcile(ctx.cwd, &inst).await?;
         }
         match result {
             Ok((code, out)) => Ok(ToolResult::ok(format!("[exit {code}]\n{out}"))),
@@ -599,7 +627,8 @@ impl Tool for VmFsTool {
     ) -> Result<ToolResult> {
         let name = input["vm"].as_str().unwrap_or("default");
         let action = input["type"].as_str().unwrap_or_default();
-        let inst = ready_instance(ctx.cwd, name).await.map_err(Error::Other)?;
+        let isolated = load_vm_settings().workspace_mode.as_deref() == Some("isolated");
+        let (inst, _transfer) = super::workspace::prepare(ctx.cwd, name, isolated).await?;
         match action {
             "put" => {
                 let local = input["localPath"].as_str().unwrap_or_default();
@@ -761,7 +790,8 @@ impl Tool for VmBrowserTool {
     ) -> Result<ToolResult> {
         let name = input["vm"].as_str().unwrap_or("default");
         let action = input["type"].as_str().unwrap_or_default();
-        let inst = ready_instance(ctx.cwd, name).await.map_err(Error::Other)?;
+        let isolated = load_vm_settings().workspace_mode.as_deref() == Some("isolated");
+        let (inst, _transfer) = super::workspace::prepare(ctx.cwd, name, isolated).await?;
         match action {
             "navigate" => {
                 let url = input["url"].as_str().unwrap_or("about:blank");
@@ -988,6 +1018,7 @@ mod tests {
             cdp_port: 0,
             vnc_port: 0,
             started_project: Some(project.to_string_lossy().into_owned()),
+            pending_migration: None,
         };
         save_instance(&project, &inst).unwrap();
         write_supervisor_owner(&project, &name).unwrap();

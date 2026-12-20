@@ -11,7 +11,7 @@ In VM mode the desktop/web backend starts the selected project's default guest a
 
 Prefer VmBrowser for websites, VmDesktop for graphical applications, Bash or VmExec for commands and the file tools for project files. Never retry failures on the host. Package installation, Docker and remote Git commands also run in the guest and may lack credentials or services.
 
-With Firecracker shared mode the selected directory is mounted in the guest at `/workspace`. On macOS, QEMU does not mount the project. Use isolated mode for QEMU. In isolated mode file and command tools synchronize a filtered copy under `/workspace/<project>`. Desktop saves sync automatically for the active default guest. Resolve conflicts by making both copies identical. Never force an overwrite. Git metadata and credential files are excluded. Prefer relative paths.
+With Firecracker shared mode the selected directory is mounted in the guest at `/workspace`. On macOS, QEMU does not mount the project. Use isolated mode for QEMU. In isolated mode file and command tools synchronize a filtered copy under `/workspace/<project>`. Desktop saves sync automatically for the active default guest. Before tools run, sync applies the host version on conflicts after backing up divergent guest data. Guest-only changes still sync back. No manual merge is required. Git metadata and credential files are excluded. Prefer relative paths.
 ";
 
 pub fn vm_usage_section() -> String {

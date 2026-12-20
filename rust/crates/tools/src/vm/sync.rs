@@ -149,7 +149,67 @@ fn set(files: &mut Files, path: &str, value: Option<&String>) {
     }
 }
 
-async fn pass(cwd: &Path, inst: &VmInstance, background: bool, target: Option<&str>) -> Result<()> {
+fn backup_valid(dir: &Path, path: &str, versions: &Pair) -> bool {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if !meta.is_dir() {
+        return false;
+    }
+    let Ok(info) = fs::read(dir.join("info.json")) else {
+        return false;
+    };
+    let Ok(info) = serde_json::from_slice::<Value>(&info) else {
+        return false;
+    };
+    info["path"] == path
+        && info["versions"] == json!(versions)
+        && [("host", &versions.host), ("guest", &versions.guest)]
+            .into_iter()
+            .all(|(name, version)| match version {
+                Some(hash) => host::get(dir, name, hash).is_ok(),
+                None => fs::symlink_metadata(dir.join(name))
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+            })
+}
+
+async fn backup(
+    dir: &Path,
+    path: &str,
+    base: Option<&String>,
+    pair: &Pair,
+    host_bytes: Option<&[u8]>,
+    bridge: &mut Bridge,
+) -> Result<()> {
+    let id = format!("{:x}", Sha256::digest(serde_json::to_vec(&(path, pair))?));
+    let recovery = dir.join("conflicts");
+    fs::create_dir_all(&recovery)?;
+    let mut dest = recovery.join(&id);
+    if dest.try_exists()? {
+        if backup_valid(&dest, path, pair) {
+            return Ok(());
+        }
+        // Keep damaged or manually edited recovery files intact.
+        dest = recovery.join(format!("{id}-{}", uuid::Uuid::new_v4()));
+    }
+    let temp = tempfile::tempdir_in(&recovery)?;
+    if let Some(bytes) = host_bytes {
+        fs::write(temp.path().join("host"), bytes)?;
+    }
+    if let Some(hash) = &pair.guest {
+        fs::write(temp.path().join("guest"), bridge.get(path, hash).await?.0)?;
+    }
+    fs::write(
+        temp.path().join("info.json"),
+        serde_json::to_vec_pretty(&json!({"path":path,"base":base,"versions":pair}))?,
+    )?;
+    fs::rename(temp.path(), &dest)?;
+    tracing::info!(%path, recovery=%dest.display(), "VM conflict backed up before applying host version");
+    Ok(())
+}
+
+// Return true if files were transferred so foreground callers can rescan.
+async fn pass(cwd: &Path, inst: &VmInstance, background: bool) -> Result<bool> {
     ensure!(
         backend::guest_ready_for_project(cwd, inst),
         "VM is not bound to this project"
@@ -158,8 +218,18 @@ async fn pass(cwd: &Path, inst: &VmInstance, background: bool, target: Option<&s
     #[cfg(unix)]
     let _lock = {
         let lock = fs::File::create(dir.join("sync.lock"))?;
-        rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
-            .context("workspace is syncing in another process")?;
+        // A second backend or MCP client may be finishing a background pass.
+        // Foreground tools wait within the overall sync deadline.
+        loop {
+            match rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => break,
+                Err(rustix::io::Errno::WOULDBLOCK) if background => return Ok(false),
+                Err(rustix::io::Errno::WOULDBLOCK) => {
+                    tokio::time::sleep(Duration::from_millis(100)).await
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
         lock
     };
     let manifest = dir.join("sync-v2.json");
@@ -189,6 +259,7 @@ async fn pass(cwd: &Path, inst: &VmInstance, background: bool, target: Option<&s
     let mut uploads = Vec::new();
     let mut size = 0;
     let mut dirty = init;
+    let mut transferred = false;
     for path in paths {
         if path.split('/').any(|part| {
             part.is_empty()
@@ -230,43 +301,20 @@ async fn pass(cwd: &Path, inst: &VmInstance, background: bool, target: Option<&s
         }
         match action {
             Change::Equal => unreachable!(),
-            Change::Conflict => {
-                // A directory per version pair also deduplicates retries after a crash.
-                let id = format!("{:x}", Sha256::digest(serde_json::to_vec(&(&path, &pair))?));
-                let dest = dir.join("conflicts").join(&id);
-                if !dest.exists() {
-                    let temp = tempfile::tempdir_in(&dir)?;
-                    if let Some(hash) = h {
-                        fs::write(temp.path().join("host"), host::get(cwd, &path, hash)?.0)?;
-                    }
-                    if let Some(hash) = g {
-                        fs::write(temp.path().join("guest"), bridge.get(&path, hash).await?.0)?;
-                    }
-                    fs::write(
-                        temp.path().join("info.json"),
-                        serde_json::to_vec_pretty(
-                            &json!({"path":path,"base":base,"versions":pair}),
-                        )?,
-                    )?;
-                    fs::create_dir_all(dest.parent().unwrap())?;
-                    fs::rename(temp.path(), &dest)?;
-                    tracing::warn!(%path, recovery=%dest.display(),"VM sync conflict, both versions preserved");
-                }
-                if state.conflicts.get(&path) != Some(&id) {
-                    state.conflicts.insert(path.clone(), id);
-                    dirty = true;
-                }
-                pending.insert(path, pair);
-                continue;
-            }
-            Change::Upload => {
+            Change::Conflict | Change::Upload => {
                 let (data, mode) = if let Some(hash) = h {
                     let (bytes, mode) = host::get(cwd, &path, hash)?;
                     size += bytes.len();
-                    (Some(STANDARD.encode(bytes)), mode)
+                    (Some(bytes), mode)
                 } else {
                     (None, 0)
                 };
+                if action == Change::Conflict {
+                    backup(&dir, &path, base, &pair, data.as_deref(), &mut bridge).await?;
+                    // The updated state is published only after all conditional uploads succeed.
+                    state.conflicts.remove(&path);
+                }
+                let data = data.map(|bytes| STANDARD.encode(bytes));
                 uploads
                     .push(json!({"op":"apply","path":path,"expected":g,"data":data,"mode":mode}));
                 if size >= 1024 * 1024 || uploads.len() >= 128 {
@@ -286,6 +334,7 @@ async fn pass(cwd: &Path, inst: &VmInstance, background: bool, target: Option<&s
                 set(&mut state.base, &path, g);
             }
         }
+        transferred = true;
         dirty = true;
     }
     bridge.upload(&mut uploads).await?;
@@ -293,38 +342,26 @@ async fn pass(cwd: &Path, inst: &VmInstance, background: bool, target: Option<&s
         state.pending = pending;
         save(&manifest, &state)?;
     }
-    if !background {
-        if let Some((path, id)) = state
-            .conflicts
-            .iter()
-            .find(|(path, _)| target.map_or(true, |t| t == path.as_str()))
-        {
-            bail!("VM sync conflict for {path}. Resolve both copies to identical contents. Recovery: {}",dir.join("conflicts").join(id).display());
-        }
-    }
-    Ok(())
+    Ok(transferred)
 }
 
-async fn timed(
-    cwd: &Path,
-    inst: &VmInstance,
-    background: bool,
-    target: Option<&str>,
-) -> Result<()> {
-    tokio::time::timeout(
-        Duration::from_secs(120),
-        pass(cwd, inst, background, target),
-    )
+async fn timed(cwd: &Path, inst: &VmInstance, background: bool) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(120), async {
+        // Reconcile changes made while a batch was in flight before handing
+        // the workspace to a tool. A busy editor must not cause an endless loop.
+        for _ in 0..3 {
+            if !pass(cwd, inst, background).await? || background {
+                return Ok(());
+            }
+        }
+        bail!("Workspace still changing after sync, retry the operation")
+    })
     .await
     .map_err(|_| anyhow!("VM sync timed out"))?
 }
 
-pub(super) async fn reconcile(
-    cwd: &Path,
-    inst: &VmInstance,
-    target: Option<&str>,
-) -> nonoclaw_core::Result<()> {
-    timed(cwd, inst, false, target)
+pub(super) async fn reconcile(cwd: &Path, inst: &VmInstance) -> nonoclaw_core::Result<()> {
+    timed(cwd, inst, false)
         .await
         .map_err(|e| nonoclaw_core::Error::Tool {
             tool: "VmWorkspace".into(),
@@ -350,7 +387,7 @@ pub async fn desktop_sync(cwd: &Path, flush: bool) {
     else {
         return;
     };
-    if let Err(e) = timed(cwd, &inst, !flush, None).await {
+    if let Err(e) = timed(cwd, &inst, !flush).await {
         tracing::warn!(error=%format!("{e:#}"),"isolated desktop sync pending");
     }
 }
@@ -376,6 +413,29 @@ pub fn sync_conflicts(cwd: &Path) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recovery_reuse_checks_both_content_and_deletion() {
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path();
+        let versions = Pair {
+            host: None,
+            guest: Some(format!("{:x}", Sha256::digest(b"vm"))),
+        };
+        fs::write(
+            dir.join("info.json"),
+            serde_json::to_vec(&json!({"path":"a","versions":versions})).unwrap(),
+        )
+        .unwrap();
+        fs::write(dir.join("guest"), b"vm").unwrap();
+        assert!(backup_valid(dir, "a", &versions));
+        assert!(!backup_valid(dir, "b", &versions));
+        fs::write(dir.join("host"), b"unexpected").unwrap();
+        assert!(!backup_valid(dir, "a", &versions));
+        fs::remove_file(dir.join("host")).unwrap();
+        fs::write(dir.join("guest"), b"changed").unwrap();
+        assert!(!backup_valid(dir, "a", &versions));
+    }
+
     #[test]
     fn three_way_merge_preserves_divergent_edits_and_deletions() {
         use Change::*;

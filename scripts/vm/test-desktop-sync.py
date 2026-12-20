@@ -1,4 +1,5 @@
 """Opt-in Linux test. Requires QEMU/KVM, built VM assets and a NonoClaw binary."""
+import fcntl
 import json
 import os
 import shlex
@@ -43,7 +44,7 @@ def verify(home, binary, port):
     (data / "settings.json").write_text(json.dumps({
         "vm": {"defaultExecution": "vm", "backend": "qemu", "workspaceMode": "isolated"}
     }))
-    for name in ["gui", "both", "gone", "delconf", "reverse", "last", "safe", ".env"]:
+    for name in ["gui", "both", "gone", "delconf", "reverse", "last", "safe", "removed", "legacy", "preflight", ".env"]:
         (project / name).write_text("base")
     assets = os.environ.get("NONOCLAW_VM_DIR", str(Path.home() / ".nonoclaw/vm"))
     env = dict(os.environ, HOME=str(home), NONOCLAW_HOME=str(data),
@@ -71,27 +72,59 @@ def verify(home, binary, port):
               "xdotool windowactivate --sync $w && xdotool type gui-save && xdotool key ctrl+s")
         wait(lambda: (project / "gui").read_text() == "gui-save")
         print("GUI save passed", flush=True)
-        (project / "both").write_text("host")
-        (project / "delconf").write_text("local")
-        (project / "reverse").write_text("local")
-        guest("printf VM >both; rm delconf gone; printf new >'new file'; mkdir node_modules; "
-              "echo skipped >node_modules/a; rm safe; ln -s /etc/passwd safe")
+        # Stage both sides between watcher passes, including a legacy conflict
+        # whose host hash still matches the base. The VM must not win that case.
+        with (instance / "sync.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            previous = json.loads(manifest.read_text())
+            previous["conflicts"]["legacy"] = "old-record"
+            manifest.write_text(json.dumps(previous))
+            (project / "both").write_text("host")
+            (project / "removed").unlink()
+            (project / "delconf").write_text("local")
+            (project / "reverse").write_text("local")
+            guest("printf VM >both; rm delconf gone; printf new >'new file'; mkdir node_modules; "
+                  "printf stale >legacy; printf modified >removed; "
+                  "echo skipped >node_modules/a; rm safe; ln -s /etc/passwd safe")
+
+        def recovered():
+            return {json.loads(info.read_text())["path"]: info.parent
+                    for info in instance.glob("conflicts/*/info.json")}
+
         wait(lambda: (project / "new file").exists() and not (project / "gone").exists()
-             and len(json.loads(manifest.read_text())["conflicts"]) == 2)
+             and len(recovered()) == 4 and not json.loads(manifest.read_text())["conflicts"])
         assert (project / "both").read_text() == "host"
         assert (project / "delconf").read_text() == "local"
-        assert guest("cat both reverse") == "VMlocal"
+        assert (project / "legacy").read_text() == "base"
+        assert not (project / "removed").exists()
+        assert guest("test ! -e removed && cat both reverse delconf legacy") == "hostlocallocalbase"
         assert (project / "safe").read_text() == "base"
         assert not (project / "node_modules").exists()
-        files = json.loads(manifest.read_text())["conflicts"]
-        folder = instance / "conflicts" / files["both"]
-        assert (folder / "guest").read_text() == "VM"
-        assert (folder / "host").read_text() == "host"
-        assert not (instance / "conflicts" / files["delconf"] / "guest").exists()
-        time.sleep(4)
-        assert len(list(instance.glob("conflicts/*/info.json"))) == 2
-        guest("printf host >both; printf local >delconf")
-        wait(lambda: not json.loads(manifest.read_text())["conflicts"])
+        files = recovered()
+        assert (files["both"] / "guest").read_text() == "VM"
+        assert (files["both"] / "host").read_text() == "host"
+        assert (files["removed"] / "guest").read_text() == "modified"
+        assert not (files["delconf"] / "guest").exists()
+        assert (files["legacy"] / "guest").read_text() == "stale"
+
+        # A foreground tool must not depend on the next background scan.
+        with (instance / "sync.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            (project / "preflight").write_text("new-host")
+            guest("printf old-guest >preflight")
+            request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                  "params": {"name": "Bash", "arguments": {"command": "cat preflight"}}})
+            client = subprocess.Popen([binary, "--mcp-serve"], cwd=project, env=env,
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            client.stdin.write(request + "\n")
+            client.stdin.flush()
+            time.sleep(0.3)
+            assert client.poll() is None
+        response, _ = client.communicate(timeout=45)
+        result = json.loads(response)["result"]
+        assert not result["isError"] and "new-host" in result["content"][0]["text"], result
+        assert (recovered()["preflight"] / "guest").read_text() == "old-guest"
+        print("Host wins, old conflicts, recovery and tool preflight passed", flush=True)
         guest("printf resolved >both")
         wait(lambda: (project / "both").read_text() == "resolved")
         guest("printf final >last")

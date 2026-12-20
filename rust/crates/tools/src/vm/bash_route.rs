@@ -3,7 +3,7 @@
 //! Commands run in the bound project's mounted or synchronized workspace.
 
 use crate::tool::ToolResult;
-use crate::vm::{backend::load_vm_settings, ready_instance, ssh};
+use crate::vm::{backend::load_vm_settings, ssh};
 use nonoclaw_core::Error;
 use serde_json::Value;
 use std::path::Path;
@@ -27,20 +27,11 @@ pub async fn maybe_run_in_vm(
         return None;
     }
     let isolated = settings.workspace_mode.as_deref() == Some("isolated");
-    let _transfer = if isolated {
-        Some(super::workspace::TRANSFER.lock().await)
-    } else {
-        None
+    let (inst, _transfer) = match super::workspace::prepare(cwd, "default", isolated).await {
+        Ok(prepared) => prepared,
+        Err(e) => return Some(Err(e)),
     };
-    let inst = match ready_instance(cwd, "default").await {
-        Ok(inst) => inst,
-        Err(e) => return Some(Err(vm_required(e))),
-    };
-    if isolated {
-        if let Err(e) = super::sync::reconcile(cwd, &inst, None).await {
-            return Some(Err(vm_required(e.to_string())));
-        }
-    } else {
+    if !isolated {
         match ssh::exec(cwd, &inst, &format!("mountpoint -q {WORKSPACE}"), 15).await {
             Ok((0, _)) => (),
             Ok(_) => {
@@ -72,7 +63,7 @@ pub async fn maybe_run_in_vm(
     match result {
         Ok((exit_code, output)) => {
             if isolated {
-                if let Err(e) = super::sync::reconcile(cwd, &inst, None).await {
+                if let Err(e) = super::sync::reconcile(cwd, &inst).await {
                     return Some(Err(vm_required(e.to_string())));
                 }
             }

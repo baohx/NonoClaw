@@ -89,7 +89,7 @@ fn scp_opts(cwd: &Path, inst: &VmInstance) -> Vec<String> {
         .collect()
 }
 
-fn ssh_host_for(inst: &VmInstance) -> String {
+pub(super) fn ssh_host_for(inst: &VmInstance) -> String {
     match inst.backend {
         super::backend::VmBackend::Firecracker => guest_ip_for(inst.slot),
         // QEMU hostfwd binds on 127.0.0.1
@@ -97,7 +97,7 @@ fn ssh_host_for(inst: &VmInstance) -> String {
     }
 }
 
-fn ssh_port_for(inst: &VmInstance) -> u16 {
+pub(super) fn ssh_port_for(inst: &VmInstance) -> u16 {
     match inst.backend {
         // direct L3 → guest port 22
         super::backend::VmBackend::Firecracker => 22,
@@ -215,6 +215,7 @@ mod tests {
             cdp_port: 0,
             vnc_port: 0,
             started_project: None,
+            pending_migration: None,
         }
     }
 
