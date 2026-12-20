@@ -1913,16 +1913,40 @@
       .api-log-empty__dir { margin-top: 6px; font-family: var(--font-mono); font-size: 11px; color: var(--faint); }
       .api-log-error { margin-top: 10px; padding: 10px 12px; border-radius: var(--radius-md); background: rgba(255, 107, 107, 0.12); color: #ff6b6b; font-size: 13px; }
       /* ── VM Screen drawer ──────────────────────────────────────────── */
-      .vm-screen-drawer { overflow: hidden; }
-      .vm-screen-body { display: flex; flex: 1; min-height: 0; gap: 12px; margin-top: 10px; }
-      .vm-screen-list { flex: 0 0 200px; min-height: 0; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-md); padding: 6px; display: flex; flex-direction: column; gap: 4px; }
-      .vm-screen-entry--off { opacity: 0.45; cursor: not-allowed; }
-      .vm-screen-entry__name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-      .vm-screen-entry__meta { display: flex; gap: 8px; color: var(--faint); font-size: 10px; margin-top: 2px; }
-      .vm-screen-view { flex: 1; min-height: 0; display: flex; flex-direction: column; border: 1px solid var(--border); border-radius: var(--radius-md); overflow: hidden; background: rgba(0, 0, 0, 0.35); }
-      .vm-screen-status { padding: 8px 12px; color: var(--faint); font-size: 12px; font-family: var(--font-mono); border-bottom: 1px solid var(--border); }
-      .vm-screen-canvas { flex: 1; min-height: 0; overflow: hidden; }
-      .vm-screen-canvas div { width: 100%; height: 100%; }
+      .dialog.vm-screen-drawer {
+        display: flex; flex-direction: column; overflow: hidden;
+        max-width: none !important; padding: 0; border-radius: 12px;
+      }
+      .vm-screen-drawer.is-maximized { height: 100%; border: 0; border-radius: 0; }
+      .vm-screen-toolbar, .vm-screen-controls, .vm-screen-controls label {
+        display: flex; align-items: center; gap: 10px;
+      }
+      .vm-screen-toolbar {
+        flex: none; flex-wrap: wrap; padding: 7px 12px;
+        font: 13px var(--font-sans); color: var(--text); background: var(--glass-2);
+      }
+      .vm-screen-toolbar select, .vm-screen-toolbar button {
+        background: transparent; color: inherit; font: inherit; cursor: pointer;
+        border-radius: 6px; padding: 5px 8px; border: 1px solid transparent;
+      }
+      .vm-screen-toolbar select { border-color: var(--border-strong); max-width: min(260px, 100%); }
+      .vm-screen-toolbar option { background: var(--bg); }
+      .vm-screen-toolbar button:hover { background: var(--bg-soft); }
+      .vm-screen-controls { margin-left: auto; gap: 4px; }
+      .vm-screen-controls label { color: var(--muted); font-variant-numeric: tabular-nums; }
+      .vm-screen-controls input { width: clamp(70px, 10vw, 160px); accent-color: var(--text); cursor: pointer; }
+      .vm-screen-controls button:last-child { font-size: 21px; line-height: 18px; }
+      /* noVNC fits the actual framebuffer inside this initial 16:9 guest viewport. */
+      .vm-screen-view { position: relative; width: 100%; aspect-ratio: 16 / 9; flex: 1 1 auto; min-height: 0; background: #111; }
+      .vm-screen-canvas { position: absolute; inset: 0; overflow: hidden; }
+      .vm-screen-status { position: absolute; inset: 0; display: grid; place-items: center; color: #ddd; font-size: 13px; }
+      @media (max-width: 780px), (max-height: 480px) {
+        .vm-screen-toolbar strong { display: none; }
+        .vm-screen-toolbar { gap: 4px; padding: 4px; font-size: 12px; }
+        .vm-screen-controls { flex-wrap: wrap; justify-content: flex-end; }
+        .vm-screen-controls label { gap: 4px; }
+        .vm-screen-controls button { padding: 5px; }
+      }
       .btn {
         appearance: none;
         font-family: var(--font-sans);
