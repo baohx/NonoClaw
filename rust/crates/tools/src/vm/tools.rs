@@ -816,7 +816,7 @@ impl Tool for VmBrowserTool {
                         let _ = tokio::fs::create_dir_all(&spool).await;
                         let n = SHOT_SEQ.fetch_add(1, Ordering::SeqCst);
                         let path = spool.join(format!("shot-{n}.png"));
-                        let bytes = base64_decode(&b64).map_err(|e| Error::Other(e))?;
+                        let bytes = crate::base64_decode(&b64).map_err(Error::Other)?;
                         tokio::fs::write(&path, &bytes)
                             .await
                             .map_err(|e| Error::Other(e.to_string()))?;
@@ -918,32 +918,6 @@ const SNAPSHOT_JS: &str = r#"(() => {
   return `URL: ${location.href}\nTITLE: ${document.title}\nscrollY: ${scrollY} viewport: ${innerWidth}x${innerHeight}\n\n== text ==\n${text}\n\n== interactive elements ==\n${out.join('\n')}`;
 })()"#;
 
-/// std-only base64 decode (RFC 4648) — avoids a new dependency.
-fn base64_decode(s: &str) -> std::result::Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(s.len() * 3 / 4);
-    let mut buf: u32 = 0;
-    let mut bits = 0u32;
-    for &b in s.as_bytes() {
-        let v = match b {
-            b'A'..=b'Z' => (b - b'A') as u32,
-            b'a'..=b'z' => (b - b'a' + 26) as u32,
-            b'0'..=b'9' => (b - b'0' + 52) as u32,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' | b'\n' | b'\r' => continue,
-            _ => return Err(format!("bad base64 byte {b:#x}")),
-        };
-        buf = (buf << 6) | v;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((buf >> bits) as u8);
-            buf &= (1 << bits) - 1;
-        }
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -951,30 +925,18 @@ mod tests {
     #[test]
     fn base64_roundtrip() {
         let data = b"hello png \x00\x01\x02".to_vec();
-        // encode
-        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut enc = String::new();
-        for chunk in data.chunks(3) {
-            let b = [
-                chunk[0],
-                *chunk.get(1).unwrap_or(&0),
-                *chunk.get(2).unwrap_or(&0),
-            ];
-            let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
-            enc.push(T[(n >> 18) as usize & 63] as char);
-            enc.push(T[(n >> 12) as usize & 63] as char);
-            enc.push(if chunk.len() > 1 {
-                T[(n >> 6) as usize & 63] as char
-            } else {
-                '='
-            });
-            enc.push(if chunk.len() > 2 {
-                T[n as usize & 63] as char
-            } else {
-                '='
-            });
-        }
-        assert_eq!(base64_decode(&enc).unwrap(), data);
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let enc = STANDARD.encode(&data);
+        assert_eq!(crate::base64_decode(&enc).unwrap(), data);
+    }
+
+    #[test]
+    fn accepts_wrapped_and_unpadded_base64() {
+        assert_eq!(crate::base64_decode("a=G\r\nk").unwrap(), b"hi");
+        assert_eq!(
+            crate::base64_decode("?").unwrap_err(),
+            "bad base64 byte 0x3f"
+        );
     }
 
     #[test]

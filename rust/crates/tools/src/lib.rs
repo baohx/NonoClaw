@@ -43,3 +43,30 @@ pub use background::{
 };
 pub use builtin::{TodoStatus, TodoStore};
 pub use environment::{CommandOutput, DockerEnvironment, Environment, GlobEntry, LocalEnvironment};
+
+/// Legacy session indexes and VM screenshots accept line wrapping, stray padding
+/// and unpadded tails. Keep those formats readable even on malformed input.
+fn base64_decode(s: &str) -> std::result::Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits = 0u32;
+    for &b in s.as_bytes() {
+        let v = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\n' | b'\r' => continue,
+            _ => return Err(format!("bad base64 byte {b:#x}")),
+        };
+        buf = (buf << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+            buf &= (1 << bits) - 1;
+        }
+    }
+    Ok(out)
+}

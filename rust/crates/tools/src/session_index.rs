@@ -15,6 +15,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 
 use crate::memory::{cosine_similarity, embed, VECTOR_DIM, VECTOR_NOISE_FLOOR};
@@ -48,66 +49,19 @@ fn encode_vector(vec: &[f64]) -> String {
         .iter()
         .map(|v| (v.clamp(-1.0, 1.0) * 127.0).round() as i8 as u8)
         .collect();
-    base64_encode(&bytes)
+    STANDARD.encode(&bytes)
 }
 
 fn decode_vector(encoded: &str) -> Vec<f64> {
-    let bytes = match base64_decode(encoded) {
-        Some(b) => b,
-        None => return vec![0.0; VECTOR_DIM],
+    let bytes = match crate::base64_decode(encoded) {
+        Ok(b) => b,
+        Err(_) => return vec![0.0; VECTOR_DIM],
     };
     let mut out = Vec::with_capacity(bytes.len());
     for b in bytes {
         out.push(b as i8 as f64 / 127.0);
     }
     out
-}
-
-/// Minimal base64 (standard alphabet, padded) without a new dependency.
-fn base64_encode(data: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let b = [
-            chunk[0],
-            *chunk.get(1).unwrap_or(&0),
-            *chunk.get(2).unwrap_or(&0),
-        ];
-        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
-        out.push(TABLE[(n >> 18) as usize & 63] as char);
-        out.push(TABLE[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[(n >> 6) as usize & 63] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[n as usize & 63] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
-
-fn base64_decode(data: &str) -> Option<Vec<u8>> {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = Vec::with_capacity(data.len() / 4 * 3);
-    let mut buf: u32 = 0;
-    let mut bits = 0u32;
-    for c in data.bytes() {
-        if c == b'=' || c == b'\n' || c == b'\r' {
-            continue;
-        }
-        let val = TABLE.iter().position(|&t| t == c)? as u32;
-        buf = (buf << 6) | val;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((buf >> bits) as u8);
-        }
-    }
-    Some(out)
 }
 
 /// File fingerprint used for incremental rebuilds.
@@ -405,7 +359,7 @@ mod tests {
                 .map(|i| i.wrapping_mul(37).wrapping_add(len as u8))
                 .collect();
             assert_eq!(
-                base64_decode(&base64_encode(&data)).unwrap(),
+                crate::base64_decode(&STANDARD.encode(&data)).unwrap(),
                 data,
                 "len={len}"
             );
