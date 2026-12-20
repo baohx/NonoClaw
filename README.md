@@ -2,9 +2,9 @@
 
 A **Rust rewrite** of [Claude Code](https://claude.ai/code) (Anthropic's agent CLI). Full agentic loop, tool dispatch, permission system, session persistence, MCP client/server, a **Web UI** with PWA, an **Electron desktop app** (Linux / Windows), and mobile-to-desktop session sync. Actively developed with an enhanced system prompt, surgical-editing rules, and anti-overengineering patterns.
 
-> **Version**: v0.5.0 | **Goal**: a native CLI coding agent with Apple-style UI, voice input, ECharts/SVG/Mermaid rendering, cross-session memory, multimodal document understanding, **declarative agent graphs** (reusable DAG pipelines with router/gate/checkpoint), **progressive skill disclosure**, **session-pinned MCP tool selection**, **exact BPE tokenization**, **local vector search**, **cache hit-rate visualization**, **high-fidelity DOCX/PDF export**, **AutoDream background memory consolidation**, and **adversarial verification agents**.
+> **Version**: v1.0.0 | **Goal**: a native CLI coding agent with Apple-style UI, voice input, ECharts/SVG/Mermaid rendering, cross-session memory, multimodal document understanding, **declarative agent graphs** (reusable DAG pipelines with router/gate/checkpoint), **progressive skill disclosure**, **session-pinned MCP tool selection**, **exact BPE tokenization**, **local vector search**, **cache hit-rate visualization**, **high-fidelity DOCX/PDF export**, **AutoDream background memory consolidation**, and **adversarial verification agents**.
 
-NonoClaw 0.5.0 uses QEMU + KVM by default on Linux. Each project keeps its own persistent VM disk. In isolated mode, file and command tools run in the VM, desktop changes sync with the host, and host changes take precedence after a conflict backup. The VM Screen Viewer shows the full desktop. Existing Firecracker disks migrate on first start with a cold backup and automatic recovery if the new guest fails to boot. The application version appears under the top-right More menu.
+NonoClaw 1.0.0 uses QEMU + KVM by default on Linux. Each project keeps its own persistent VM disk. In isolated mode, file and command tools run in the VM, desktop changes sync with the host, and host changes take precedence after a conflict backup. The VM Screen Viewer shows the full desktop. Existing Firecracker disks migrate on first start with a cold backup and automatic recovery if the new guest fails to boot. The application version appears under the top-right More menu.
 
 ---
 
@@ -1186,9 +1186,9 @@ Compatibility remains part of the architecture: existing CLI flags, tool names/s
 
 NonoClaw 是 [Claude Code](https://claude.ai/code)（Anthropic 的智能体 CLI）的 **Rust 重写版本**。完整的智能体循环、工具调度、权限系统、会话持久化、MCP 客户端/服务端、带 PWA 的 **Web 界面**以及手机与桌面端会话同步。配备增强型系统提示词、手术级编辑规则和反过度工程模式。
 
-> **版本**: v0.5.0 | **目标**: 一个原生 CLI 编程智能体，具备 Apple 风格 UI、语音输入、ECharts/SVG/Mermaid 图表渲染、跨会话记忆、多模态文档理解、**声明式 agent graph**（可复用 DAG 管线，支持路由/看门/断点续跑）、**技能渐进式披露**、**MCP 会话级工具选择**、**精确 BPE 分词**、**本地向量搜索**、**缓存命中率可视化**、**高保真 DOCX/PDF 导出**、**AutoDream 后台记忆整理**和**对抗性验证 agent**。
+> **版本**: v1.0.0 | **目标**: 一个原生 CLI 编程智能体，具备 Apple 风格 UI、语音输入、ECharts/SVG/Mermaid 图表渲染、跨会话记忆、多模态文档理解、**声明式 agent graph**（可复用 DAG 管线，支持路由/看门/断点续跑）、**技能渐进式披露**、**MCP 会话级工具选择**、**精确 BPE 分词**、**本地向量搜索**、**缓存命中率可视化**、**高保真 DOCX/PDF 导出**、**AutoDream 后台记忆整理**和**对抗性验证 agent**。
 
-NonoClaw 0.5.0 在 Linux 上默认使用 QEMU + KVM。每个项目保留独立、持久的虚拟机磁盘。隔离模式下文件与命令工具在 VM 内运行，桌面文件自动与宿主机同步，冲突时先备份再以宿主机内容为准。VM Screen Viewer 可查看完整桌面。旧 Firecracker 磁盘首次启动时自动迁移并创建冷备份，新虚拟机启动失败时自动恢复。应用版本号位于右上角“更多”菜单。
+NonoClaw 1.0.0 在 Linux 上默认使用 QEMU + KVM。每个项目保留独立、持久的虚拟机磁盘。隔离模式下文件与命令工具在 VM 内运行，桌面文件自动与宿主机同步，冲突时先备份再以宿主机内容为准。VM Screen Viewer 可查看完整桌面。旧 Firecracker 磁盘首次启动时自动迁移并创建冷备份，新虚拟机启动失败时自动恢复。应用版本号位于右上角“更多”菜单。
 
 ---
 
