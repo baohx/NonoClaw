@@ -1,3 +1,4 @@
+import { version } from "../../package.json";
 import { openDesktop } from "../desktop";
 import { toggleTheme, useTheme } from "../theme";
 import { sessionLabel } from "../sessionLabel";
@@ -78,6 +79,7 @@ export default function StatusBar({ onNew, onOpenSessions, onShowQr, onWorkspace
           <button onClick={() => openDesktop("settings")}><Icon name="settings"/>全局设置</button>
         </>}
         <hr/><small>本次会话 · {tokens.toLocaleString()} tokens</small>
+        <small>NonoClaw v{version}</small>
       </div>}
     </div>
   </header>;
