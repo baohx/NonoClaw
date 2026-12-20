@@ -1175,7 +1175,6 @@ mod tests {
             revision: 7,
             timestamp_ms: 1_700_000_000_003,
             messages: vec![],
-            display_messages: vec![],
             remaining: 0,
         };
         let done = ServerMsg::Done {

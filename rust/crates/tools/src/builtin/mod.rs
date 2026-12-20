@@ -100,6 +100,7 @@ pub fn register_all() -> (ToolRegistry, Arc<TodoStore>) {
     reg.register(std::sync::Arc::new(crate::vm::VmExecTool));
     reg.register(std::sync::Arc::new(crate::vm::VmFsTool));
     reg.register(std::sync::Arc::new(crate::vm::VmBrowserTool));
+    reg.register(std::sync::Arc::new(crate::vm::desktop::VmDesktopTool));
     reg.register(std::sync::Arc::new(MemoryTool));
     reg.register(std::sync::Arc::new(LspTool::new()));
     reg.register(std::sync::Arc::new(AgentTool));

@@ -1,0 +1,403 @@
+//! Three-way reconciliation for an isolated project. The baseline records only
+//! versions actually shared by the two sides, never an unverified rescan.
+use super::{backend, ssh, sync_host as host, workspace, VmInstance};
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+    process::Stdio,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::{Child, ChildStdout, Command},
+};
+
+type Files = BTreeMap<String, String>;
+
+#[derive(Serialize, Deserialize, Default, PartialEq)]
+struct State {
+    base: Files,
+    conflicts: BTreeMap<String, String>,
+    pending: BTreeMap<String, Pair>,
+}
+
+#[derive(Serialize, Deserialize, PartialEq)]
+struct Pair {
+    host: Option<String>,
+    guest: Option<String>,
+}
+
+#[derive(Debug, PartialEq)]
+enum Change {
+    Equal,
+    Upload,
+    Download,
+    Conflict,
+}
+
+fn change(base: Option<&String>, h: Option<&String>, g: Option<&String>, conflict: bool) -> Change {
+    if h == g {
+        Change::Equal
+    } else if conflict {
+        Change::Conflict
+    } else if h == base {
+        Change::Download
+    } else if g == base {
+        Change::Upload
+    } else {
+        Change::Conflict
+    }
+}
+
+#[derive(Deserialize)]
+struct Scan {
+    fresh: bool,
+    files: Files,
+    blocked: Vec<String>,
+}
+
+struct Bridge {
+    child: Child,
+    reader: BufReader<ChildStdout>,
+    root: String,
+}
+
+impl Bridge {
+    fn open(cwd: &Path, inst: &VmInstance) -> Result<Self> {
+        let script = include_str!("sync_guest.py").replace('\'', "'\\''");
+        let mut child = Command::new("ssh")
+            .args(ssh::base_ssh_args(cwd, inst))
+            .arg(format!("python3 -I -c '{script}'"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let reader = BufReader::new(child.stdout.take().unwrap());
+        Ok(Self {
+            child,
+            reader,
+            root: workspace::workspace_root(cwd),
+        })
+    }
+
+    async fn call(&mut self, mut req: Value) -> Result<Value> {
+        req["root"] = json!(self.root);
+        req["exclude"] = json!(workspace::SYNC_EXCLUDED_DIRS);
+        let mut bytes = serde_json::to_vec(&req)?;
+        bytes.push(b'\n');
+        let stream = self.child.stdin.as_mut().unwrap();
+        stream.write_all(&bytes).await?;
+        let mut line = String::new();
+        if self.reader.read_line(&mut line).await? == 0 {
+            use tokio::io::AsyncReadExt;
+            let mut err = String::new();
+            self.child
+                .stderr
+                .take()
+                .unwrap()
+                .take(4096)
+                .read_to_string(&mut err)
+                .await?;
+            bail!("VM sync bridge ended: {}", err.trim());
+        }
+        Ok(serde_json::from_str(&line)?)
+    }
+
+    async fn get(&mut self, path: &str, expected: &str) -> Result<(Vec<u8>, u32)> {
+        let r = self
+            .call(json!({"op":"get","path":path,"expected":expected}))
+            .await?;
+        let data = STANDARD.decode(r["data"].as_str().context("missing VM data")?)?;
+        ensure!(
+            format!("{:x}", Sha256::digest(&data)) == expected,
+            "VM changed during download: {path}"
+        );
+        Ok((data, serde_json::from_value(r["mode"].clone())?))
+    }
+
+    async fn upload(&mut self, items: &mut Vec<Value>) -> Result<()> {
+        if !items.is_empty() {
+            let r = self
+                .call(json!({"op":"batch","items":std::mem::take(items)}))
+                .await?;
+            ensure!(r == json!({}), "VM rejected upload");
+        }
+        Ok(())
+    }
+}
+
+fn save(path: &Path, state: &State) -> Result<()> {
+    let temp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+    serde_json::to_writer(temp.as_file(), state)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)?;
+    Ok(())
+}
+
+fn set(files: &mut Files, path: &str, value: Option<&String>) {
+    if let Some(hash) = value {
+        files.insert(path.to_owned(), hash.clone());
+    } else {
+        files.remove(path);
+    }
+}
+
+async fn pass(cwd: &Path, inst: &VmInstance, background: bool, target: Option<&str>) -> Result<()> {
+    ensure!(
+        backend::guest_ready_for_project(cwd, inst),
+        "VM is not bound to this project"
+    );
+    let dir = backend::instance_dir(cwd, &inst.name);
+    #[cfg(unix)]
+    let _lock = {
+        let lock = fs::File::create(dir.join("sync.lock"))?;
+        rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+            .context("workspace is syncing in another process")?;
+        lock
+    };
+    let manifest = dir.join("sync-v2.json");
+    let (mut state, init) = match fs::read(&manifest) {
+        Ok(bytes) => (serde_json::from_slice::<State>(&bytes)?, false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (State::default(), true),
+        Err(e) => return Err(e.into()),
+    };
+    let root = cwd.to_owned();
+    let (local, mut blocked) = tokio::task::spawn_blocking(move || host::scan(&root)).await??;
+    let mut bridge = Bridge::open(cwd, inst)?;
+    let remote: Scan =
+        serde_json::from_value(bridge.call(json!({"op":"scan","init":init})).await?)?;
+    // Legacy manifests were written before upload; never infer a deletion from
+    // an incomplete old tree. An existing untracked guest file may be stale.
+    let adopting = init && !remote.fresh;
+    blocked.extend(remote.blocked);
+    let blocked: BTreeSet<_> = blocked.into_iter().collect();
+    let paths: BTreeSet<_> = local
+        .keys()
+        .chain(remote.files.keys())
+        .chain(state.base.keys())
+        .chain(state.conflicts.keys())
+        .cloned()
+        .collect();
+    let mut pending = BTreeMap::new();
+    let mut uploads = Vec::new();
+    let mut size = 0;
+    let mut dirty = init;
+    for path in paths {
+        if path.split('/').any(|part| {
+            part.is_empty()
+                || part == "."
+                || part == ".."
+                || part.contains(['\\', ':', '\0'])
+                || part.starts_with(".nonoclaw-sync-")
+                || workspace::is_sync_excluded(part.as_ref())
+        }) || crate::sensitive::is_sensitive_path(&cwd.join(&path))
+            || Path::new(&path)
+                .ancestors()
+                .any(|p| blocked.contains(p.to_str().unwrap_or_default()))
+        {
+            continue;
+        }
+        let h = local.get(&path);
+        let g = remote.files.get(&path);
+        let base = state.base.get(&path);
+        let action = change(
+            base,
+            h,
+            g,
+            state.conflicts.contains_key(&path) || (adopting && g.is_some()),
+        );
+        if action == Change::Equal {
+            dirty |= state.conflicts.remove(&path).is_some() || h != base;
+            if h != base {
+                set(&mut state.base, &path, h);
+            }
+            continue;
+        }
+        let pair = Pair {
+            host: h.cloned(),
+            guest: g.cloned(),
+        };
+        if background && !init && state.pending.get(&path) != Some(&pair) {
+            pending.insert(path, pair);
+            continue;
+        }
+        match action {
+            Change::Equal => unreachable!(),
+            Change::Conflict => {
+                // A directory per version pair also deduplicates retries after a crash.
+                let id = format!("{:x}", Sha256::digest(serde_json::to_vec(&(&path, &pair))?));
+                let dest = dir.join("conflicts").join(&id);
+                if !dest.exists() {
+                    let temp = tempfile::tempdir_in(&dir)?;
+                    if let Some(hash) = h {
+                        fs::write(temp.path().join("host"), host::get(cwd, &path, hash)?.0)?;
+                    }
+                    if let Some(hash) = g {
+                        fs::write(temp.path().join("guest"), bridge.get(&path, hash).await?.0)?;
+                    }
+                    fs::write(
+                        temp.path().join("info.json"),
+                        serde_json::to_vec_pretty(
+                            &json!({"path":path,"base":base,"versions":pair}),
+                        )?,
+                    )?;
+                    fs::create_dir_all(dest.parent().unwrap())?;
+                    fs::rename(temp.path(), &dest)?;
+                    tracing::warn!(%path, recovery=%dest.display(),"VM sync conflict, both versions preserved");
+                }
+                if state.conflicts.get(&path) != Some(&id) {
+                    state.conflicts.insert(path.clone(), id);
+                    dirty = true;
+                }
+                pending.insert(path, pair);
+                continue;
+            }
+            Change::Upload => {
+                let (data, mode) = if let Some(hash) = h {
+                    let (bytes, mode) = host::get(cwd, &path, hash)?;
+                    size += bytes.len();
+                    (Some(STANDARD.encode(bytes)), mode)
+                } else {
+                    (None, 0)
+                };
+                uploads
+                    .push(json!({"op":"apply","path":path,"expected":g,"data":data,"mode":mode}));
+                if size >= 1024 * 1024 || uploads.len() >= 128 {
+                    bridge.upload(&mut uploads).await?;
+                    size = 0;
+                }
+                set(&mut state.base, &path, h);
+            }
+            Change::Download => {
+                let (data, mode) = if let Some(hash) = g {
+                    let (bytes, mode) = bridge.get(&path, hash).await?;
+                    (Some(bytes), mode)
+                } else {
+                    (None, 0)
+                };
+                host::apply(cwd, &path, h.map(String::as_str), data.as_deref(), mode)?;
+                set(&mut state.base, &path, g);
+            }
+        }
+        dirty = true;
+    }
+    bridge.upload(&mut uploads).await?;
+    if dirty || state.pending != pending {
+        state.pending = pending;
+        save(&manifest, &state)?;
+    }
+    if !background {
+        if let Some((path, id)) = state
+            .conflicts
+            .iter()
+            .find(|(path, _)| target.map_or(true, |t| t == path.as_str()))
+        {
+            bail!("VM sync conflict for {path}. Resolve both copies to identical contents. Recovery: {}",dir.join("conflicts").join(id).display());
+        }
+    }
+    Ok(())
+}
+
+async fn timed(
+    cwd: &Path,
+    inst: &VmInstance,
+    background: bool,
+    target: Option<&str>,
+) -> Result<()> {
+    tokio::time::timeout(
+        Duration::from_secs(120),
+        pass(cwd, inst, background, target),
+    )
+    .await
+    .map_err(|_| anyhow!("VM sync timed out"))?
+}
+
+pub(super) async fn reconcile(
+    cwd: &Path,
+    inst: &VmInstance,
+    target: Option<&str>,
+) -> nonoclaw_core::Result<()> {
+    timed(cwd, inst, false, target)
+        .await
+        .map_err(|e| nonoclaw_core::Error::Tool {
+            tool: "VmWorkspace".into(),
+            message: format!("{e:#}"),
+        })
+}
+
+pub async fn desktop_sync(cwd: &Path, flush: bool) {
+    if backend::load_vm_settings().workspace_mode.as_deref() != Some("isolated") {
+        return;
+    }
+    let _guard = if flush {
+        workspace::TRANSFER.lock().await
+    } else {
+        let Ok(guard) = workspace::TRANSFER.try_lock() else {
+            return;
+        };
+        guard
+    };
+    let _life = backend::VM_LIFECYCLE_LOCK.lock().await;
+    let Some(inst) =
+        backend::load_instance(cwd, "default").filter(|i| backend::guest_ready_for_project(cwd, i))
+    else {
+        return;
+    };
+    if let Err(e) = timed(cwd, &inst, !flush, None).await {
+        tracing::warn!(error=%format!("{e:#}"),"isolated desktop sync pending");
+    }
+}
+
+pub(super) fn expected(cwd: &Path, inst: &VmInstance, path: &str) -> nonoclaw_core::Result<Value> {
+    let bytes = fs::read(backend::instance_dir(cwd, &inst.name).join("sync-v2.json"))
+        .map_err(|e| nonoclaw_core::Error::Other(e.to_string()))?;
+    let state: State =
+        serde_json::from_slice(&bytes).map_err(|e| nonoclaw_core::Error::Other(e.to_string()))?;
+    Ok(json!(state.base.get(path)))
+}
+
+pub fn sync_conflicts(cwd: &Path) -> Option<Value> {
+    let dir = backend::instance_dir(cwd, "default");
+    let bytes = fs::read(dir.join("sync-v2.json")).ok()?;
+    let state: State = serde_json::from_slice(&bytes).ok()?;
+    if state.conflicts.is_empty() {
+        return None;
+    }
+    Some(json!({"recovery":dir.join("conflicts"), "files":state.conflicts}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn three_way_merge_preserves_divergent_edits_and_deletions() {
+        use Change::*;
+        let (a, b, c) = ("base".to_owned(), "host".to_owned(), "guest".to_owned());
+        let (a, b, c) = (Some(&a), Some(&b), Some(&c));
+        for (base, h, g, expected) in [
+            (a, a, c, Download),
+            (a, b, a, Upload),
+            (a, b, c, Conflict),
+            (a, b, b, Equal),
+            (None, None, c, Download),
+            (None, b, None, Upload),
+            (None, b, c, Conflict),
+            (a, None, a, Upload),
+            (a, a, None, Download),
+            (a, b, None, Conflict),
+            (a, None, c, Conflict),
+            (a, None, None, Equal),
+        ] {
+            assert_eq!(change(base, h, g, false), expected);
+        }
+        assert_eq!(change(a, a, c, true), Conflict);
+        assert_eq!(change(a, c, c, true), Equal);
+    }
+}

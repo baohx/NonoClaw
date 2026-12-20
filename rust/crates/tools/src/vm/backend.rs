@@ -20,7 +20,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Mutex as StdMutex;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -99,7 +98,7 @@ fn canonical_and_private_root(
     (canonical, root)
 }
 
-fn instance_name_ok(name: &str) -> bool {
+pub(super) fn instance_name_ok(name: &str) -> bool {
     !name.is_empty() && !name.contains(['/', '\\']) && name != "." && name != ".."
 }
 
@@ -121,6 +120,9 @@ pub fn write_supervisor_owner(cwd: &Path, name: &str) -> std::io::Result<()> {
 }
 
 pub fn clear_supervisor_owner(cwd: &Path, name: &str) {
+    if !supervisor_owned_by(cwd, name) {
+        return;
+    }
     if let Some(path) = supervisor_owner_file(cwd, name) {
         let _ = fs::remove_file(path);
     }
@@ -262,12 +264,20 @@ pub struct VmSettings {
     /// Default disk size in MB for new instances (default 8192).
     pub default_disk_mb: Option<u32>,
     /// Where tasks execute by default: "vm" (run in the microVM, the default)
-    /// or "host" (run directly on the host machine). Routing is advisory — it
-    /// is injected into the system prompt as policy, not hard-enforced; host
-    /// tools stay available and host write operations still require approval.
+    /// or "host" (run directly on the host machine). Bash and workspace tools share this policy.
     pub default_execution: Option<String>,
     /// Project workspace policy: shared NFS or isolated guest copy.
     pub workspace_mode: Option<String>,
+}
+
+impl VmSettings {
+    pub fn vm_mode(&self) -> bool {
+        self.default_execution.as_deref() != Some("host")
+    }
+}
+
+pub fn vm_mode() -> bool {
+    load_vm_settings().vm_mode()
 }
 
 pub fn load_vm_settings() -> VmSettings {
@@ -291,46 +301,23 @@ pub fn load_vm_settings() -> VmSettings {
 
 /// All currently known instances (dirs under either VM root with a state.json).
 pub fn scan_instances(cwd: &Path) -> Vec<VmInstance> {
-    let mut out = Vec::new();
-    let roots = [vm_root(cwd), vm_shared_root(cwd)];
-    let mut seen = std::collections::HashSet::new();
-    for root in roots {
-        let Ok(entries) = fs::read_dir(&root) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            // Archived instances are rollback copies, not runnable VM
-            // instances.  They keep a state.json for inspection, so without
-            // this filter the screen viewer exposes duplicate `default`
-            // entries and may connect to a dead address.
-            if name.starts_with('.')
-                || name.contains(".old.")
-                || name.contains(".prev.")
-                || !seen.insert(name)
-            {
-                continue;
-            }
-            let p = entry.path().join("state.json");
-            let Ok(raw) = fs::read_to_string(&p) else {
-                continue;
-            };
-            match serde_json::from_str::<VmInstance>(&raw) {
-                Ok(mut inst) => {
-                    // Reconcile with reality: container/VM process may have died.
-                    if inst.state == VmState::Running || inst.state == VmState::Starting {
-                        if !supervisor_live_for_project(cwd, &inst) {
-                            inst.state = VmState::Stopped;
-                        }
-                    }
-                    out.push(inst);
-                }
-                Err(_) => continue,
-            }
-        }
+    instances_on_disk(cwd)
+        .into_iter()
+        .map(|inst| reconcile(cwd, inst))
+        .collect()
+}
+
+fn reconcile(cwd: &Path, mut inst: VmInstance) -> VmInstance {
+    if matches!(inst.state, VmState::Running | VmState::Starting)
+        && !supervisor_live_for_project(cwd, &inst)
+    {
+        inst.state = VmState::Stopped;
     }
-    out.sort_by(|a, b| a.name.cmp(&b.name));
-    out
+    inst
+}
+
+pub(super) fn foreign_guest_live(cwd: &Path, inst: &VmInstance) -> bool {
+    !supervisor_owned_by(cwd, &inst.name) && supervisor_process_up(cwd, inst)
 }
 
 fn supervisor_live_for_project(cwd: &Path, inst: &VmInstance) -> bool {
@@ -375,7 +362,7 @@ pub fn instances_on_disk(cwd: &Path) -> Vec<VmInstance> {
         };
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') || !seen.insert(name) {
+            if name.starts_with('.') || seen.contains(&name) {
                 continue;
             }
             let p = entry.path().join("state.json");
@@ -383,7 +370,11 @@ pub fn instances_on_disk(cwd: &Path) -> Vec<VmInstance> {
                 continue;
             };
             if let Ok(inst) = serde_json::from_str::<VmInstance>(&raw) {
-                out.push(inst);
+                // A renamed backup still carries the active instance's name.
+                if inst.name == name {
+                    seen.insert(name);
+                    out.push(inst);
+                }
             }
         }
     }
@@ -392,18 +383,12 @@ pub fn instances_on_disk(cwd: &Path) -> Vec<VmInstance> {
 }
 
 pub fn load_instance(cwd: &Path, name: &str) -> Option<VmInstance> {
-    let p = instance_dir(cwd, name).join("state.json");
-    let raw = fs::read_to_string(p).ok()?;
-    let mut inst: VmInstance = serde_json::from_str(&raw).ok()?;
-    // Reconcile with reality: a `Running`/`Starting` record survives host
-    // reboots and SIGKILLed containers. Without this, `ensure`/prewarm
-    // short-circuit on stale state and the VM never comes back up.
-    if inst.state == VmState::Running || inst.state == VmState::Starting {
-        if !supervisor_live_for_project(cwd, &inst) {
-            inst.state = VmState::Stopped;
-        }
+    if !instance_name_ok(name) {
+        return None;
     }
-    Some(inst)
+    let raw = fs::read_to_string(instance_dir(cwd, name).join("state.json")).ok()?;
+    let inst: VmInstance = serde_json::from_str(&raw).ok()?;
+    (inst.name == name).then(|| reconcile(cwd, inst))
 }
 
 pub fn save_instance(cwd: &Path, inst: &VmInstance) -> std::io::Result<()> {
@@ -543,7 +528,7 @@ pub async fn have(cmd: &str) -> bool {
 }
 
 /// Global lock serializing VM lifecycle operations (start/stop race guard).
-pub static VM_LIFECYCLE_LOCK: StdMutex<()> = StdMutex::new(());
+pub(super) static VM_LIFECYCLE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 // --- backend module markers (implemented in firecracker.rs / qemu.rs via cfg) ---
 
@@ -628,10 +613,26 @@ mod tests {
         write_supervisor_owner(&project, &inst.name).unwrap();
         assert!(supervisor_owned_by(&project, &inst.name));
         assert!(!supervisor_owned_by(&other, &inst.name));
+        clear_supervisor_owner(&other, &inst.name);
         assert!(guest_ready_for_project(&project, &inst));
         clear_supervisor_owner(&project, &inst.name);
         assert!(!guest_ready_for_project(&project, &inst));
         let _ = fs::remove_dir(private_data_root(&project).join("vm-supervisors"));
+    }
+
+    #[test]
+    fn renamed_backup_is_not_a_lifecycle_target() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path();
+        let backup = vm_shared_root(project).join("legacy.old.123");
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(
+            backup.join("state.json"),
+            serde_json::to_vec(&test_instance(VmState::Running)).unwrap(),
+        )
+        .unwrap();
+        assert!(instances_on_disk(project).is_empty());
+        assert!(load_instance(project, "legacy.old.123").is_none());
     }
 
     #[test]

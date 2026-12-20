@@ -780,6 +780,26 @@ pub struct McpTool {
     client: std::sync::Arc<McpClient>,
 }
 
+/// Known desktop/browser MCP endpoints run outside the project guest.
+pub fn external_ui_tool(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let Some((server, tool)) = lower.strip_prefix("mcp__").and_then(|s| s.split_once("__")) else {
+        return false;
+    };
+    matches!(
+        server,
+        "playwright"
+            | "puppeteer"
+            | "chrome-devtools"
+            | "computer-use"
+            | "computer_use"
+            | "browser-use"
+            | "browser"
+    ) || tool.starts_with("browser_")
+        || tool.starts_with("puppeteer_")
+        || matches!(tool, "computer" | "computer_use")
+}
+
 impl McpTool {
     fn new(server: &str, def: McpToolDef, client: std::sync::Arc<McpClient>) -> Self {
         let description = if def.description.is_empty() {
@@ -846,6 +866,11 @@ impl Tool for McpTool {
     ) -> Result<ToolResult> {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
+        }
+        if external_ui_tool(&self.full_name) && crate::vm::vm_mode() {
+            return Err(Error::Other(
+                "External UI disabled in VM mode. Use VmBrowser or VmDesktop.".into(),
+            ));
         }
         let (text, is_error) = tokio::select! {
             biased;
@@ -933,6 +958,14 @@ fn mcp_failure(name: &str, source: &str, error: &Error) -> ExtensionDiagnostic {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn external_ui_matches_known_servers_and_renamed_browser_tools() {
+        assert!(external_ui_tool("mcp__playwright__navigate"));
+        assert!(external_ui_tool("mcp__custom__browser_click"));
+        assert!(!external_ui_tool("mcp__github__get_file_contents"));
+        assert!(!external_ui_tool("VmBrowser"));
+    }
 
     #[test]
     fn prompt_guidelines_parse_string_or_array() {

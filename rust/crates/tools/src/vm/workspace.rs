@@ -1,15 +1,13 @@
 //! Structured file operations executed inside the selected VM workspace.
-use crate::vm::{
-    backend::{guest_ready_for_project, load_instance, load_vm_settings},
-    ssh,
-};
+use crate::vm::{backend::load_vm_settings, ready_instance, ssh};
 use nonoclaw_core::{Error, Result};
 use serde_json::Value;
-use sha2::Digest;
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 use tokio_util::sync::CancellationToken;
+
+// The desktop watcher and tools share a single per-instance baseline.
+// Hold through execution and sync-out, not just the upload.
+pub(super) static TRANSFER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const WORKSPACE: &str = "/workspace";
 
@@ -17,7 +15,9 @@ const WORKSPACE: &str = "/workspace";
 // installs, compiler outputs, caches, and NonoClaw's own state are either
 // reproducible or private to the host. Copying them made small projects fill
 // an 8 GiB guest disk before the agent could start working.
-const SYNC_EXCLUDED_DIRS: &[&str] = &[
+pub(super) const SYNC_EXCLUDED_DIRS: &[&str] = &[
+    ".git",
+    "release",
     ".nonoclaw",
     "node_modules",
     "target",
@@ -26,7 +26,7 @@ const SYNC_EXCLUDED_DIRS: &[&str] = &[
     ".next",
 ];
 
-fn is_sync_excluded(name: &std::ffi::OsStr) -> bool {
+pub(super) fn is_sync_excluded(name: &std::ffi::OsStr) -> bool {
     SYNC_EXCLUDED_DIRS
         .iter()
         .any(|excluded| name == std::ffi::OsStr::new(excluded))
@@ -130,6 +130,14 @@ def path(s):
  if p != root and not p.startswith(root+os.sep): fail('path outside /workspace')
  return p
 def digest(b): return hashlib.sha256(b).hexdigest()
+def publish(p,data):
+ if 'root' in q:
+  mode=os.stat(p,follow_symlinks=False).st_mode if os.path.exists(p) else 0o644
+  request(dict(op='apply',root=q['root'],exclude=q['exclude'],path=q['relative'],
+               expected=q['expected_hash'],data=base64.b64encode(data).decode(),mode=mode))
+ else:
+  os.makedirs(os.path.dirname(p),exist_ok=True)
+  tmp=p+'.nonoclaw-tmp'; open(tmp,'wb').write(data); os.replace(tmp,p)
 def main():
  op=q.get('op'); p=path(q.get('path',''))
  if op=='read':
@@ -141,13 +149,8 @@ def main():
   for i,line in list(enumerate(lines))[start:start+limit]: out.append(f'{i+1:>6}\t{line[:4000]}'+(f'…[{len(line)-4000} chars truncated]' if len(line)>4000 else ''))
   return {'ok':True,'data':'\n'.join(out)+'\n' if out else ('<system-reminder>File exists but is empty: '+p+'</system-reminder>' if not text else ''),'hash':digest(b),'raw':text,'path':p}
  if op=='write':
-  data=bytes.fromhex(q.get('content','')); old=bytes.fromhex(q['expected_hash']) if q.get('expected_hash') else None
-  try: current=open(p,'rb').read() if os.path.exists(p) else None
-  except Exception as e: fail(f'write read {p}: {e}')
-  if old is not None and current!=old: fail('file changed since it was read')
-  try:
-   os.makedirs(os.path.dirname(p),exist_ok=True); tmp=p+'.nonoclaw-tmp'
-   open(tmp,'wb').write(data); os.replace(tmp,p)
+  data=bytes.fromhex(q.get('content',''))
+  try: publish(p,data)
   except Exception as e: fail(f'write replace {p}: {e}')
   return {'ok':True,'hash':digest(data),'bytes':len(data),'path':p}
  if op=='edit':
@@ -165,7 +168,7 @@ def main():
    if n>1 and not q.get('replace_all'): fail('old_string is not unique')
    result=text.replace(old,new) if q.get('replace_all') else text.replace(old,new,1)
   try:
-   out=result.encode(); tmp=p+'.nonoclaw-tmp'; open(tmp,'wb').write(out); os.replace(tmp,p)
+   out=result.encode(); publish(p,out)
   except Exception as e: fail(f'edit replace {p}: {e}')
   return {'ok':True,'hash':digest(out),'path':p}
  if op=='glob':
@@ -186,23 +189,46 @@ pub async fn run(cwd: &Path, request: Value, cancel: &CancellationToken) -> Resu
     if cfg!(test) {
         return Ok(None);
     }
-    if settings.default_execution.as_deref() != Some("vm") {
+    if !settings.vm_mode() {
         return Ok(None);
     }
     if cancel.is_cancelled() {
         return Err(Error::Cancelled);
     }
-    let inst = load_instance(cwd, "default")
-        .ok_or_else(|| unavailable("VM instance `default` is unavailable. Run Vm ensure first."))?;
-    if !guest_ready_for_project(cwd, &inst) {
-        return Err(unavailable(
-            "VM workspace is not ready for this project. Run Vm ensure first.",
-        ));
-    }
+    let _transfer = if isolated(&settings) {
+        Some(TRANSFER.lock().await)
+    } else {
+        None
+    };
+    let inst = ready_instance(cwd, "default").await.map_err(unavailable)?;
     let mut request = request;
     request["version"] = Value::from(1);
+    let root = workspace_root(cwd);
+    let relative = request["path"]
+        .as_str()
+        .and_then(|path| path.strip_prefix(&format!("{root}/")))
+        .unwrap_or("")
+        .to_owned();
     if isolated(&settings) {
-        sync_in(cwd, &inst).await?;
+        let write = matches!(request["op"].as_str(), Some("write") | Some("edit"));
+        if write
+            && (relative.is_empty()
+                || relative.split('/').any(|p| is_sync_excluded(p.as_ref()))
+                || crate::sensitive::is_sensitive_path(&cwd.join(&relative)))
+        {
+            return Err(unavailable("file excluded from isolated workspace sync"));
+        }
+        super::sync::reconcile(cwd, &inst, Some(&relative)).await?;
+        if write {
+            request["root"] = Value::String(root);
+            request["relative"] = Value::String(relative.clone());
+            request["exclude"] = serde_json::json!(SYNC_EXCLUDED_DIRS);
+            let expected = super::sync::expected(cwd, &inst, &relative)?;
+            if !request["expected_hash"].is_null() && request["expected_hash"] != expected {
+                return Err(unavailable("file changed since read"));
+            }
+            request["expected_hash"] = expected;
+        }
     }
     let encoded = serde_json::to_vec(&request)
         .map_err(|e| Error::Tool {
@@ -212,7 +238,20 @@ pub async fn run(cwd: &Path, request: Value, cancel: &CancellationToken) -> Resu
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
-    let command = format!("python3 -c {} {}", shell_quote(PY), shell_quote(&encoded));
+    let script = if request["root"].is_string() {
+        let helper = include_str!("sync_guest.py")
+            .split_once("if __name__ ==")
+            .unwrap()
+            .0;
+        format!("{helper}\n{PY}")
+    } else {
+        PY.to_owned()
+    };
+    let command = format!(
+        "python3 -I -c {} {}",
+        shell_quote(&script),
+        shell_quote(&encoded)
+    );
     let (code, output) = ssh::exec(cwd, &inst, &command, 120)
         .await
         .map_err(unavailable)?;
@@ -224,7 +263,7 @@ pub async fn run(cwd: &Path, request: Value, cancel: &CancellationToken) -> Resu
     let value: Value = serde_json::from_str(output.trim())
         .map_err(|e| unavailable(format!("invalid VM workspace response: {e}")))?;
     if isolated(&settings) && matches!(request["op"].as_str(), Some("write") | Some("edit")) {
-        sync_out(cwd, &inst).await?;
+        super::sync::reconcile(cwd, &inst, Some(&relative)).await?;
     }
     Ok(Some(value))
 }
@@ -257,251 +296,6 @@ fn unavailable(message: impl Into<String>) -> Error {
         tool: "VmWorkspace".into(),
         message: message.into(),
     }
-}
-
-fn manifest_path(cwd: &Path) -> PathBuf {
-    cwd.join(".nonoclaw/vm/default/workspace-manifest.json")
-}
-
-fn host_manifest(root: &Path) -> std::io::Result<BTreeMap<String, String>> {
-    fn visit(root: &Path, dir: &Path, out: &mut BTreeMap<String, String>) -> std::io::Result<()> {
-        for entry in std::fs::read_dir(dir)? {
-            let entry = entry?;
-            if entry.file_name() == ".nonoclaw" {
-                continue;
-            }
-            let path = entry.path();
-            if path.is_dir() {
-                if is_sync_excluded(&entry.file_name()) {
-                    continue;
-                }
-                visit(root, &path, out)?;
-            } else if path.is_file() {
-                let bytes = std::fs::read(&path)?;
-                let hash = format!("{:x}", sha2::Sha256::digest(&bytes));
-                out.insert(
-                    path.strip_prefix(root)
-                        .unwrap_or(&path)
-                        .to_string_lossy()
-                        .into_owned(),
-                    hash,
-                );
-            }
-        }
-        Ok(())
-    }
-    let mut out = BTreeMap::new();
-    visit(root, root, &mut out)?;
-    Ok(out)
-}
-
-async fn guest_manifest(
-    cwd: &Path,
-    inst: &crate::vm::VmInstance,
-    root: &str,
-) -> Result<BTreeMap<String, String>> {
-    let command = format!(
-        "find {} -type f -not -path '*/.nonoclaw/*' -print0 | xargs -0 sha256sum",
-        shell_quote(root)
-    );
-    let (code, output) = ssh::exec(cwd, inst, &command, 120)
-        .await
-        .map_err(unavailable)?;
-    if code != 0 {
-        return Err(unavailable(format!("guest manifest failed: {output}")));
-    }
-    let mut out = BTreeMap::new();
-    for line in output.lines() {
-        let Some((hash, path)) = line.split_once("  ") else {
-            continue;
-        };
-        let prefix = format!("{root}/");
-        if let Some(relative) = path.strip_prefix(&prefix) {
-            out.insert(relative.to_string(), hash.to_string());
-        }
-    }
-    Ok(out)
-}
-
-pub async fn sync_in(cwd: &Path, inst: &crate::vm::VmInstance) -> Result<()> {
-    let root = workspace_root(cwd);
-    let base = host_manifest(cwd).map_err(|e| unavailable(e.to_string()))?;
-    // A failed download must not strand a multi-gigabyte staging tree on the
-    // host. It is generated data and can always be recreated.
-    let local_sync_root = cwd.join(".nonoclaw/vm");
-    tokio::fs::remove_dir_all(local_sync_root.join("sync-out"))
-        .await
-        .ok();
-    tokio::fs::remove_dir_all(local_sync_root.join("sync-in"))
-        .await
-        .ok();
-    if let Some(parent) = manifest_path(cwd).parent() {
-        std::fs::create_dir_all(parent).map_err(|e| unavailable(e.to_string()))?;
-    }
-    std::fs::write(
-        manifest_path(cwd),
-        serde_json::to_vec_pretty(&base).unwrap(),
-    )
-    .map_err(|e| unavailable(e.to_string()))?;
-    // Reclaim reproducible state left by commands from earlier runs. These
-    // caches are outside the project workspace, so clearing them is safe and
-    // prevents an already-used 8 GiB instance from staying full forever.
-    let (cleanup_code, cleanup_output) = ssh::exec(
-        cwd,
-        inst,
-        "used=$(df -Pk / | awk 'NR==2 {gsub(\"%\",\"\",$5); print $5}'); if [ \"${used:-0}\" -ge 85 ]; then rm -rf /root/.cargo/registry /root/.npm/_cacache /root/.cache /tmp/nonoclaw-* 2>/dev/null || true; fi",
-        60,
-    )
-    .await
-    .map_err(unavailable)?;
-    if cleanup_code != 0 {
-        return Err(unavailable(format!(
-            "clean VM caches failed: {cleanup_output}"
-        )));
-    }
-    ssh::exec(
-        cwd,
-        inst,
-        &format!(
-            "mkdir -p /workspace && rm -rf {} && mkdir -p {}",
-            shell_quote(&root),
-            shell_quote(&root)
-        ),
-        30,
-    )
-    .await
-    .map_err(unavailable)?;
-    let staging_parent = cwd.join(".nonoclaw/vm/sync-in");
-    let staging = staging_parent.join(cwd.file_name().unwrap_or_default());
-    tokio::fs::remove_dir_all(&staging_parent).await.ok();
-    tokio::fs::create_dir_all(&staging_parent)
-        .await
-        .map_err(|e| unavailable(e.to_string()))?;
-    copy_tree_filtered(cwd, &staging).map_err(|e| unavailable(e.to_string()))?;
-    ssh::put(cwd, inst, &staging, "/workspace/")
-        .await
-        .map_err(unavailable)?;
-    tokio::fs::remove_dir_all(&staging_parent).await.ok();
-    // `scp -r` does not provide a stable ownership/mode contract across the
-    // guest images used by QEMU and Firecracker. Normalize the isolated copy
-    // before a file bridge operation can replace a file through a sibling
-    // temporary path. This is intentionally limited to the VM copy.
-    let (code, output) = ssh::exec(
-        cwd,
-        inst,
-        &format!(
-            "find {} -type d -exec chmod u+rwx {{}} +; find {} -type f -exec chmod u+rw {{}} +",
-            shell_quote(&root),
-            shell_quote(&root)
-        ),
-        60,
-    )
-    .await
-    .map_err(unavailable)?;
-    if code != 0 {
-        return Err(unavailable(format!(
-            "normalize VM workspace permissions failed: {output}"
-        )));
-    }
-    Ok(())
-}
-
-pub async fn sync_out(cwd: &Path, inst: &crate::vm::VmInstance) -> Result<()> {
-    let root = workspace_root(cwd);
-    let base: BTreeMap<String, String> = std::fs::read(manifest_path(cwd))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
-    let current = host_manifest(cwd).map_err(|e| unavailable(e.to_string()))?;
-    // Discard reproducible build/dependency trees before downloading the guest
-    // workspace. They are deliberately excluded from the host manifest and
-    // must not consume the VM or the temporary sync-out directory.
-    let cleanup = format!(
-        "find {} -type d \\( {} \\) -prune -exec rm -rf {{}} +",
-        shell_quote(&root),
-        SYNC_EXCLUDED_DIRS
-            .iter()
-            .map(|name| format!("-name {}", shell_quote(name)))
-            .collect::<Vec<_>>()
-            .join(" -o ")
-    );
-    let _ = ssh::exec(cwd, inst, &cleanup, 60).await;
-    let guest = guest_manifest(cwd, inst, &root).await?;
-    if current != base {
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let conflict = cwd.join(format!(".nonoclaw/vm/conflicts/{stamp}"));
-        std::fs::create_dir_all(&conflict).map_err(|e| unavailable(e.to_string()))?;
-        if let Err(error) = ssh::get(cwd, inst, &root, &conflict).await {
-            return Err(unavailable(format!(
-                "save VM conflict copy failed: {error}"
-            )));
-        }
-        return Err(unavailable(format!(
-            "project changed during VM execution; guest copy saved in {}",
-            conflict.display()
-        )));
-    }
-    let temp = cwd.join(".nonoclaw/vm/sync-out");
-    tokio::fs::remove_dir_all(&temp).await.ok();
-    tokio::fs::create_dir_all(&temp)
-        .await
-        .map_err(|e| unavailable(e.to_string()))?;
-    if let Err(error) = ssh::get(cwd, inst, &root, &temp).await {
-        tokio::fs::remove_dir_all(&temp).await.ok();
-        return Err(unavailable(format!(
-            "download VM workspace failed: {error}"
-        )));
-    }
-    let source = temp.join(cwd.file_name().unwrap_or_default());
-    for relative in current.keys().filter(|p| !guest.contains_key(*p)) {
-        std::fs::remove_file(cwd.join(relative)).ok();
-    }
-    copy_tree(&source, cwd).map_err(|e| unavailable(e.to_string()))?;
-    let next = host_manifest(cwd).map_err(|e| unavailable(e.to_string()))?;
-    std::fs::write(
-        manifest_path(cwd),
-        serde_json::to_vec_pretty(&next).unwrap(),
-    )
-    .map_err(|e| unavailable(e.to_string()))?;
-    tokio::fs::remove_dir_all(&temp).await.ok();
-    Ok(())
-}
-
-fn copy_tree(source: &Path, target: &Path) -> std::io::Result<()> {
-    if source.is_dir() {
-        std::fs::create_dir_all(target)?;
-        for entry in std::fs::read_dir(source)? {
-            let entry = entry?;
-            if entry.file_name() != ".nonoclaw" {
-                copy_tree(&entry.path(), &target.join(entry.file_name()))?;
-            }
-        }
-    } else {
-        std::fs::copy(source, target)?;
-    }
-    Ok(())
-}
-
-fn copy_tree_filtered(source: &Path, target: &Path) -> std::io::Result<()> {
-    if source.is_dir() {
-        std::fs::create_dir_all(target)?;
-        for entry in std::fs::read_dir(source)? {
-            let entry = entry?;
-            if is_sync_excluded(&entry.file_name()) {
-                continue;
-            }
-            copy_tree_filtered(&entry.path(), &target.join(entry.file_name()))?;
-        }
-    } else {
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::copy(source, target)?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

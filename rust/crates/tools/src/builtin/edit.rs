@@ -90,17 +90,17 @@ impl Tool for EditTool {
                 tool: "Edit".into(), message: format!("hash_line '{target_hash}' not found. Re-read the file to get current line hashes.")
             })?;
             remote_edit["line_index"] = serde_json::json!(index);
+            remote_edit["expected_hash"] = snapshot["hash"].clone();
         }
         if let Some(result) = crate::vm::workspace::run(ctx.cwd, remote_edit, &cancel).await? {
             if !result["ok"].as_bool().unwrap_or(false) {
-                return Ok(ToolResult::error(
-                    result["error"].as_str().unwrap_or("VM edit failed"),
-                ));
+                return Ok(
+                    ToolResult::error(result["error"].as_str().unwrap_or("VM edit failed")).in_vm(),
+                );
             }
-            return Ok(ToolResult::ok(format!(
-                "Successfully edited {} [vm]",
-                path.display()
-            )));
+            return Ok(
+                ToolResult::ok(format!("Successfully edited {} [vm]", path.display())).in_vm(),
+            );
         }
 
         let bytes = ctx.environment.read_bytes(&path).await?;

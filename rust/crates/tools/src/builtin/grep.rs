@@ -126,14 +126,14 @@ impl Tool for GrepTool {
             "pattern": pattern, "args": remote_args
         }), &cancel).await? {
             let code = result["code"].as_i64().unwrap_or(2);
-            if code > 1 { return Ok(ToolResult::error(result["error"].as_str().unwrap_or("VM grep failed"))); }
+            if code > 1 { return Ok(ToolResult::error(result["error"].as_str().unwrap_or("VM grep failed")).in_vm()); }
             let isolated = crate::vm::backend::load_vm_settings().workspace_mode.as_deref() == Some("isolated");
             let data = crate::vm::workspace::display_guest_search_output(
                 ctx.cwd,
                 result["data"].as_str().unwrap_or_default(),
                 isolated,
             );
-            return Ok(ToolResult::ok(format!("{data}\n[vm]")));
+            return Ok(ToolResult::ok(format!("{data}\n[vm]")).in_vm());
         }
 
         let mut argv: Vec<String> = vec![

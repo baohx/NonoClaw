@@ -50,7 +50,7 @@ fn known_hosts_path(cwd: &Path, inst: &VmInstance) -> PathBuf {
     instance_dir(cwd, &inst.name).join("known_hosts")
 }
 
-fn base_ssh_args(cwd: &Path, inst: &VmInstance) -> Vec<String> {
+pub(super) fn base_ssh_args(cwd: &Path, inst: &VmInstance) -> Vec<String> {
     let key = vm_assets_dir().join("ssh_key");
     let ip = ssh_host_for(inst);
     vec![

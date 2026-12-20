@@ -207,7 +207,7 @@ apt-get -qq install -y openssh-server chromium xvfb xdotool fonts-noto-cjk \
     ca-certificates curl less procps iproute2 cloud-guest-utils socat x11vnc \
     nfs-common git ripgrep python3 jq unzip tar gzip \
     build-essential pkg-config libssl-dev python3-dev python3-pip python3-venv \
-    xfce4-session xfwm4 xfce4-panel xfdesktop4 thunar xfce4-terminal dbus-x11 \
+    xfce4-session xfwm4 xfce4-panel xfdesktop4 thunar xfce4-terminal dbus-x11 python3-gi gir1.2-gtk-3.0 \
     >/dev/null
 
 # Default dev toolchain. Binaries land in /usr/local/bin and /usr/bin, which

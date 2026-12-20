@@ -89,6 +89,7 @@ pub(super) enum WebSocketAuthKind {
 }
 
 pub(super) struct AppState {
+    pub(super) vm_lifecycle: super::vm_lifecycle::VmLifecycle,
     pub(super) registry: Arc<ToolRegistry>,
     pub(super) todos: Arc<TodoStore>,
     /// Atomically published cwd/config/skills/upload snapshot. Every operation
@@ -399,6 +400,7 @@ pub(super) fn upload_exploration_state(
     ));
     let project_service = Arc::new(ProjectService::new(Arc::clone(&registry), None));
     Arc::new(AppState {
+        vm_lifecycle: Default::default(),
         registry,
         todos,
         projects,
@@ -791,6 +793,7 @@ pub async fn serve(
         public_url.clone(),
     ));
     let state = Arc::new(AppState {
+        vm_lifecycle: Default::default(),
         active_model: Arc::new(Mutex::new(active_model)),
         registry,
         todos,
@@ -822,21 +825,6 @@ pub async fn serve(
 
     // AutoDream: consolidate memory while the user is idle.
     super::dream::spawn_dream_scheduler(Arc::clone(&state), Arc::clone(&state.last_activity));
-
-    // Spawn one watcher that follows atomically published project contexts.
-    crate::skill_watcher::spawn_project_skill_watcher(state.projects.clone());
-
-    // Prewarm the microVM so the first VM-bound tool call doesn't pay the
-    // cold-boot latency. No-op unless vm.defaultExecution is "vm" (the
-    // default); idempotent and non-fatal (a failed prewarm just means the
-    // first real call cold-boots). Runs detached so serve startup is not
-    // blocked by the ~7s boot.
-    {
-        let cwd = cwd.clone();
-        tokio::spawn(async move {
-            nonoclaw_tools::vm::prewarm_default(&cwd).await;
-        });
-    }
 
     // Build vector indexes in the background so the first Memory search of a
     // session is already warm: facts index + full-transcript session index.
@@ -973,7 +961,7 @@ pub async fn serve(
         )
         .route("/manifest.json", get(super::static_service::serve_manifest))
         .route("/sw.js", get(super::static_service::serve_sw))
-        .with_state(state);
+        .with_state(Arc::clone(&state));
 
     // Optionally serve the built frontend from frontend/dist/.
     let app = if let Some(fe_dir) = super::static_service::frontend_dir(&cwd) {
@@ -988,11 +976,29 @@ pub async fn serve(
         app
     };
 
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await?;
+    let stop = tokio_util::sync::CancellationToken::new();
+    let skills =
+        crate::skill_watcher::spawn_project_skill_watcher(state.projects.clone(), stop.clone());
+    let watcher = tokio::spawn(super::vm_lifecycle::VmLifecycle::watch(
+        Arc::clone(&state),
+        stop.clone(),
+    ));
+    let result = tokio::select! {
+        result = async { axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        ).await } => result,
+        signal = super::vm_lifecycle::shutdown_signal() => signal,
+    };
+    let _transition = state.projects.lock_transition().await;
+    let _ = state
+        .session_hub
+        .cancel_all_runs_and_wait("server shutdown")
+        .await;
+    stop.cancel();
+    watcher.await?;
+    skills.await?;
+    result?;
     Ok(())
 }
 
@@ -3307,7 +3313,7 @@ async fn handle_ws(
                 *state.active_model.lock().await = selected_model.clone();
                 *state.permission_mode.lock().await = initial_permission_mode(next.config());
                 project_generation = next.generation();
-                state.projects.replace(Arc::clone(&next));
+                state.vm_lifecycle.switch(&state, Arc::clone(&next)).await;
                 state.load_pending_permissions().await;
 
                 state
@@ -3316,19 +3322,7 @@ async fn handle_ws(
                     .await;
                 shared_sid = Some(sid.clone());
                 *session.lock().await = Some(handle);
-                let new_cwd = next.cwd().to_path_buf();
-                let retarget = if !nonoclaw_tools::vm::same_dir(current_project.cwd(), &new_cwd) {
-                    nonoclaw_tools::vm::release_project_vms(current_project.cwd()).await;
-                    Some(new_cwd)
-                } else {
-                    None
-                };
                 drop(project_transition);
-                if let Some(cwd) = retarget {
-                    tokio::spawn(async move {
-                        nonoclaw_tools::vm::prewarm_default(&cwd).await;
-                    });
-                }
                 tracing::info!(dir = %resolved.display(), "project switched");
 
                 let cumulative_usage = state.session_hub.cumulative_usage_json(&sid).await;

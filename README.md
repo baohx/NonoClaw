@@ -481,13 +481,11 @@ On **macOS 12 (Intel)** Homebrew no longer provides bottles; see
 `scripts/vm/macos-qemu-launcher/README.md` for extracting QEMU 9.1.2 (hvf
 included) from the UTM 4.6.3 bundle with a tiny dlopen launcher.
 
-Note: `defaultExecution=vm` for Bash currently falls back to the host on macOS
-(the `/workspace` NFS share is a Linux/Firecracker feature). VM-backed Bash on
-macOS needs 9p/virtfs support — tracked separately.
-The build runs entirely inside a privileged docker container (loop mount +
-chroot), so **it only works on Linux**. Once built, the agent starts instances
-with the `Vm` tool (per-instance dirs under `<cwd>/.nonoclaw/vm/<name>/`), or you
-can route `Bash` into the guest via `defaultExecution=vm`.
+Build the image on Linux with privileged Docker. In VM mode, the desktop/web backend starts the selected project's guest automatically, stops the previous guest on project switch and stops the current one on normal exit. Disks persist across sessions.
+Use `VmBrowser` for websites and `VmDesktop` for graphical applications. Bash and project file tools run in the guest without automatic host fallback. For QEMU set `vm.workspaceMode` to `isolated`.
+In isolated mode, save files in the active default VM under `/workspace/<project>`. The desktop/Web backend checks both copies periodically, including when the viewer is closed. It waits for two matching scans before copying background changes. Tool calls and normal shutdown also reconcile changes. Only saved regular files sync. Symlinks, sensitive paths, `.git`, `.nonoclaw`, `node_modules`, `target`, `release`, `.cache`, `coverage` and `.next` are excluded.
+
+If both sides change the same file differently, expand the conflict notice in **VM Screen Viewer**. Each recovery directory contains `info.json` and the available `host` and `guest` copies. A missing copy means that version was deleted or absent. Merge the file manually and save identical content on both sides, or delete both copies if intended. Other files continue syncing. Shell commands wait for conflicts to be resolved. On first use with an existing disk, review differences before accepting files found only in the VM.
 
 Platform differences:
 
@@ -1598,8 +1596,12 @@ bash scripts/vm/build-image.sh
 # 产物写入 ~/.nonoclaw/vm/：kernel.img、initrd.img、rootfs-bare.ext4、ssh_key{,.pub}
 ```
 构建全程在特权 docker 容器内进行（loop mount + chroot），因此**只能在 Linux 上跑**。
-构建完成后，agent 用 `Vm` 工具启动实例（实例目录在 `<cwd>/.nonoclaw/vm/<name>/`），
-或通过 `defaultExecution=vm` 把 `Bash` 路由进 guest。
+VM 模式下，桌面端和 Web 后端会自动启动当前项目的虚拟机。切换项目会停止上一个实例，正常退出后端会停止当前实例，项目磁盘保留。
+网页交互优先使用 `VmBrowser`，桌面应用使用 `VmDesktop`。Bash 和项目文件工具在虚拟机中执行，失败时不会自动回退到宿主机。QEMU 请设置 `vm.workspaceMode=isolated`。
+
+隔离模式下，在当前默认 VM 的 `/workspace/<项目目录名>` 内保存文件。即使关闭查看器，桌面端或 Web 后端仍会定期检查两边的文件。后台连续两次看到相同变更后同步，工具调用和正常退出时也会检查。只同步已保存的普通文件，跳过符号链接、敏感路径、`.git`、`.nonoclaw`、`node_modules`、`target`、`release`、`.cache`、`coverage` 和 `.next`。
+
+两边对同一文件的改动不一致时，展开 **VM Screen Viewer** 的冲突提示，按提示路径打开恢复目录。`info.json` 记录原路径和版本，`host` 和 `guest` 分别是两边的副本。某一份缺失表示该侧文件已删除或不存在。手动合并后在两边保存相同内容，或确认后在两边都删除，后台会自动恢复同步。其他文件继续同步，Shell 命令需要等冲突解决后再执行。首次接管旧磁盘时，仅 VM 中存在的文件也需要核对。
 
 平台差异：
 

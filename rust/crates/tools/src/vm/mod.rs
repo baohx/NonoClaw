@@ -15,19 +15,24 @@
 pub mod backend;
 pub mod bash_route;
 pub mod cdp;
+pub mod desktop;
 pub mod firecracker;
 pub mod qemu;
 pub mod ssh;
+mod sync;
+mod sync_host;
 pub mod tools;
 pub mod usage;
 pub mod workspace;
 
 pub use backend::{
-    guest_ip_for, instances_dir, load_vm_settings, same_dir, scan_instances, vm_root, VmBackend,
-    VmInstance, VmSettings, VmState,
+    guest_ip_for, instances_dir, load_vm_settings, same_dir, scan_instances, vm_mode, vm_root,
+    VmBackend, VmInstance, VmSettings, VmState,
 };
 pub use bash_route::maybe_run_in_vm;
+pub use sync::{desktop_sync, sync_conflicts};
 pub use tools::{
-    prewarm_default, release_project_vms, VmBrowserTool, VmExecTool, VmFsTool, VmTool,
+    prewarm_default, ready_instance, release_project_vms, VmBrowserTool, VmExecTool, VmFsTool,
+    VmTool,
 };
 pub use usage::ensure_user_vm_usage;

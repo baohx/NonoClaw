@@ -217,6 +217,10 @@ pub struct ToolResult {
     pub data: String,
     #[serde(default)]
     pub new_messages: Vec<Message>,
+    #[serde(skip)]
+    pub desktop_frame: Option<nonoclaw_core::ImageSource>,
+    #[serde(skip)]
+    pub ran_in_vm: bool,
     /// Internal structured mutations for the engine event stream. Omitted from
     /// the legacy serialized shape when no task tool was involved.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -227,16 +231,19 @@ impl ToolResult {
     pub fn ok<S: Into<String>>(data: S) -> Self {
         ToolResult {
             data: data.into(),
-            new_messages: Vec::new(),
-            task_changes: Vec::new(),
+            ..Default::default()
         }
     }
     pub fn error<S: Into<String>>(message: S) -> Self {
         ToolResult {
             data: message.into(),
-            new_messages: Vec::new(),
-            task_changes: Vec::new(),
+            ..Default::default()
         }
+    }
+
+    pub fn in_vm(mut self) -> Self {
+        self.ran_in_vm = true;
+        self
     }
 
     pub fn with_task_change(mut self, change: nonoclaw_core::TaskChange) -> Self {

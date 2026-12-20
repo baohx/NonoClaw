@@ -67,7 +67,7 @@ impl Tool for GlobTool {
             let body = result["paths"].as_array().into_iter().flatten().filter_map(Value::as_str)
                 .map(|p| crate::vm::workspace::display_guest_path(ctx.cwd, p, isolated))
                 .collect::<Vec<_>>().join("\n");
-            return Ok(ToolResult::ok(if body.is_empty() { "No files matched.".into() } else { body }));
+            return Ok(ToolResult::ok(if body.is_empty() { "No files matched.".into() } else { body }).in_vm());
         }
 
         let mut found = ctx.environment.glob(&base, pattern).await?;

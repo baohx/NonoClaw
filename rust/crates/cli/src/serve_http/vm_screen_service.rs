@@ -34,6 +34,7 @@ const RFB_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 #[derive(Serialize)]
 pub struct VmScreenList {
     pub instances: Vec<VmScreenInstance>,
+    pub conflicts: Option<serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -78,7 +79,19 @@ pub async fn list_vm_screens(
             reachable: inst.state == VmState::Running,
         })
         .collect();
-    sensitive_json(VmScreenList { instances })
+    let conflicts = if nonoclaw_tools::vm::load_vm_settings()
+        .workspace_mode
+        .as_deref()
+        == Some("isolated")
+    {
+        nonoclaw_tools::vm::sync_conflicts(&cwd)
+    } else {
+        None
+    };
+    sensitive_json(VmScreenList {
+        instances,
+        conflicts,
+    })
 }
 
 /// `GET /api/vm/screen/ws?name=…` — upgrade to a byte-level RFB tunnel.

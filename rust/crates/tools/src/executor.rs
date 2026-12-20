@@ -80,6 +80,8 @@ pub struct ToolExecutionResult {
     pub trace: Vec<ToolTraceRecord>,
     pub local_reference: Option<PathBuf>,
     pub original_chars: usize,
+    pub ran_in_vm: bool,
+    pub desktop_frame: Option<nonoclaw_core::ImageSource>,
 }
 
 #[derive(Debug, Clone)]
@@ -202,6 +204,8 @@ impl ToolExecutor {
                             local_reference: None,
                             metadata: None,
                             original_chars: 0,
+                            ran_in_vm: false,
+                            desktop_frame: None,
                             task_changes: vec![],
                             trace: vec![],
                         });
@@ -257,6 +261,8 @@ impl ToolExecutor {
                 trace,
                 local_reference: None,
                 original_chars: 0,
+                ran_in_vm: false,
+                desktop_frame: None,
             };
         };
         trace.push(trace_record(ToolTraceStage::Lookup, true, "tool resolved"));
@@ -452,6 +458,8 @@ impl ToolExecutor {
             _ = context.cancel.cancelled() => Err(nonoclaw_core::Error::Cancelled),
             result = tool.call(effective_input.clone(), &tool_context, context.cancel.child_token()) => result,
         };
+        let mut desktop_frame = None;
+        let mut ran_in_vm = false;
         let (raw_content, is_error, task_changes) = match invocation {
             Ok(result) => {
                 trace.push(trace_record_elapsed(
@@ -460,6 +468,8 @@ impl ToolExecutor {
                     "call succeeded",
                     call_started,
                 ));
+                ran_in_vm = result.ran_in_vm;
+                desktop_frame = result.desktop_frame;
                 (result.data, false, result.task_changes)
             }
             Err(error) => {
@@ -520,6 +530,8 @@ impl ToolExecutor {
             trace,
             local_reference: normalized.local_reference,
             original_chars: normalized.original_chars,
+            desktop_frame,
+            ran_in_vm,
         }
     }
 }
@@ -783,6 +795,8 @@ fn failed_result(
         trace,
         local_reference: None,
         original_chars,
+        ran_in_vm: false,
+        desktop_frame: None,
     }
 }
 

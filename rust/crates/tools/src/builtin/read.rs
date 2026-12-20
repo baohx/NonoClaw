@@ -114,9 +114,10 @@ impl Tool for ReadTool {
                 return Ok(ToolResult::ok(format!(
                     "({} — file appears to be binary, skipped)",
                     path.display()
-                )));
+                ))
+                .in_vm());
             }
-            return Ok(ToolResult::ok(result["data"].as_str().unwrap_or_default()));
+            return Ok(ToolResult::ok(result["data"].as_str().unwrap_or_default()).in_vm());
         }
 
         let bytes = ctx.environment.read_bytes(&path).await?;

@@ -22,6 +22,7 @@ mod speech_service;
 mod static_service;
 mod upload_service;
 mod video_service;
+mod vm_lifecycle;
 mod vm_screen_service;
 
 pub use connection::serve;

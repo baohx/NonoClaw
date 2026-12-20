@@ -338,10 +338,13 @@ function startServer(port) {
     const seeded = fs.existsSync(path.join(home, "settings.json"));
     console.log(`[desktop] settings.json seeded=${seeded}`);
   }
+  if (process.platform === "win32") env = { ...env, NONOCLAW_DESKTOP_PIPE: "1" };
   serverProc = spawn(bin, ["--serve-http", `127.0.0.1:${port}`, "--no-open"], {
     cwd,
     env,
-    stdio: ["ignore", "pipe", "pipe"],
+    // Windows child.kill terminates immediately. Pipe EOF allows Rust to
+    // release the project VM before exiting on that platform.
+    stdio: [process.platform === "win32" ? "pipe" : "ignore", "pipe", "pipe"],
   });
 
   const forward = (buf) => process.stderr.write(`[nonoclaw] ${buf}`);
@@ -354,9 +357,13 @@ function startServer(port) {
     console.log(`[desktop] nonoclaw exited code=${code} signal=${signal}`);
     lastBackendExit = { code, signal, stderr: backendErrChunks.join("").slice(-4000) };
     serverProc = null;
+    if (shuttingDown) {
+      app.quit();
+      return;
+    }
     // If the backend dies unexpectedly, close windows so the user notices
     // instead of staring at a dead page. Skip during intentional shutdown.
-    if (!shuttingDown && !app.isQuittingForServerExit) {
+    if (!app.isQuittingForServerExit) {
       for (const win of BrowserWindow.getAllWindows()) win.close();
     }
   });
@@ -365,15 +372,15 @@ function startServer(port) {
 }
 
 function killServer() {
+  if (shuttingDown || !serverProc) return;
   shuttingDown = true;
-  if (!serverProc) return;
   try {
-    // SIGTERM lets tokio shut down gracefully (flush session writer actor).
-    serverProc.kill("SIGTERM");
+    if (process.platform === "win32") serverProc.stdin.end();
+    else serverProc.kill("SIGTERM");
   } catch {
     // already gone
   }
-  // Hard fallback if it ignores SIGTERM for >3s.
+  // Allow in-flight guest startup and cleanup to drain before forced exit.
   const proc = serverProc;
   setTimeout(() => {
     try {
@@ -381,7 +388,7 @@ function killServer() {
     } catch {
       // already gone
     }
-  }, 3000).unref();
+  }, 150_000).unref();
 }
 
 // Poll until the port accepts TCP connections.
@@ -648,5 +655,9 @@ if (!gotLock) {
     if (process.platform !== "darwin") app.quit();
   });
 
-  app.on("before-quit", killServer);
+  app.on("before-quit", (event) => {
+    if (!serverProc) return;
+    event.preventDefault();
+    killServer();
+  });
 }

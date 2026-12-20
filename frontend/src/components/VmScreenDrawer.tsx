@@ -12,6 +12,7 @@ interface VmScreenInstance {
 
 interface VmScreenList {
   instances: VmScreenInstance[];
+  conflicts?: { files: Record<string, string>; recovery: string } | null;
 }
 
 function vmScreenUrl(path: string): string {
@@ -38,22 +39,28 @@ export default function VmScreenDrawer({ onClose }: { onClose: () => void }) {
 
   useEffect(() => {
     let alive = true;
-    (async () => {
+    let timer: number | undefined;
+    async function refresh() {
       try {
         const res = await fetch(vmScreenUrl("/api/vm/screen"));
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data: VmScreenList = await res.json();
         if (!alive) return;
+        setError(null);
         setList(data);
         const first = data.instances.find((i) => i.reachable);
-        if (first) setSelected(first.name);
+        if (first) setSelected(current => current ?? first.name);
       } catch (e) {
         if (!alive) return;
         setError(e instanceof Error ? e.message : String(e));
+      } finally {
+        if (alive) timer = window.setTimeout(refresh, 4000);
       }
-    })();
+    }
+    void refresh();
     return () => {
       alive = false;
+      window.clearTimeout(timer);
     };
   }, []);
 
@@ -134,9 +141,18 @@ export default function VmScreenDrawer({ onClose }: { onClose: () => void }) {
             <button aria-label="关闭虚拟机屏幕" title="关闭" onClick={onClose}>×</button>
           </div>
         </div>
+        {selected === "default" && list?.conflicts && (
+          <details className="vm-sync-conflicts">
+            <summary>有 {Object.keys(list.conflicts.files).length} 个文件同步冲突，点击查看恢复位置</summary>
+            <p>冲突文件已暂停同步。请核对宿主机和虚拟机的版本，将两边保存为相同内容后自动恢复。</p>
+            {Object.entries(list.conflicts.files).map(([path, id]) => (
+              <div key={path}><strong>{path}</strong> <code>{list.conflicts!.recovery}/{id}</code></div>
+            ))}
+          </details>
+        )}
         <div className="vm-screen-view">
           <div ref={holder} className="vm-screen-canvas" />
-          {(error || status || !selected) && (
+          {((error && !selected) || status || !selected) && (
             <div className="vm-screen-status" role="status">
               {error || status || (!list ? "正在加载…" : "暂无运行中的虚拟机，请先启动实例。")}
             </div>

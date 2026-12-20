@@ -107,10 +107,8 @@ impl VmSupervisor for QemuBackend {
         // Wait for SSH.
         let deadline = Instant::now() + Duration::from_secs(120);
         while Instant::now() < deadline {
-            if tokio::net::TcpStream::connect(("127.0.0.1", ssh_port))
-                .await
-                .is_ok()
-            {
+            // slirp accepts TCP before the guest has even loaded its kernel.
+            if matches!(super::ssh::exec(cwd, inst, "true", 4).await, Ok((0, _))) {
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(200)).await;

@@ -7,17 +7,11 @@ const END: &str = "<!-- /nonoclaw:vm-usage -->";
 const BODY: &str = "\
 ## MicroVM
 
-`vm.defaultExecution` in `~/.nonoclaw/settings.json` selects where shell work runs. `vm` is the default and uses the microVM. `host` runs commands on the host.
+In VM mode the desktop/web backend starts the selected project's default guest automatically. Switching projects in the web UI stops the previous project's guest. Normal backend exit stops the guest and preserves its disk. Only explicit `vm.defaultExecution=host` selects local execution.
 
-On Linux with Firecracker, the selected project directory is exported over NFS and mounted in the guest at `/workspace`. The files are the same ones as on the host. `VmExec`, and `Bash` when it is routed into the guest, start in `/workspace`. The export is chosen when that guest boots. Switching projects in the web UI stops the previous project's guest. When `vm.defaultExecution` is `vm`, NonoClaw then starts this project's guest, so `/workspace` is the project you just selected. A guest booted for another directory is not used for the new project.
+Prefer VmBrowser for websites, VmDesktop for graphical applications, Bash or VmExec for commands and the file tools for project files. Never retry failures on the host. Package installation, Docker and remote Git commands also run in the guest and may lack credentials or services.
 
-Prepare the guest with the `Vm` tool, action `ensure` (the instance name is `default` when omitted). Run a command with `VmExec` and a `command` string. Packages installed with apt stay on that project's VM disk across stop and start.
-
-`VmFs` `put` and `get` move files that live outside the project. Files inside the project are already at `/workspace`.
-
-`docker`, `systemctl`, `sudo`, host `apt`, and git commands that talk to a remote (`fetch`, `pull`, `push`, `clone`) stay on the host. The guest does not have the host credentials or the Docker socket.
-
-On macOS, QEMU does not mount the project at `/workspace`. `Bash` stays on the host when that mount is missing. `VmExec` still runs inside the guest, and `cd /workspace` does nothing until the directory is mounted. Use `VmFs` to copy project files into or out of the guest.
+With Firecracker shared mode the selected directory is mounted in the guest at `/workspace`. On macOS, QEMU does not mount the project. Use isolated mode for QEMU. In isolated mode file and command tools synchronize a filtered copy under `/workspace/<project>`. Desktop saves sync automatically for the active default guest. Resolve conflicts by making both copies identical. Never force an overwrite. Git metadata and credential files are excluded. Prefer relative paths.
 ";
 
 pub fn vm_usage_section() -> String {

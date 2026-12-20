@@ -212,7 +212,10 @@ fn bind_project_watcher(
 }
 
 /// Spawn one long-lived watcher that rebinds whenever ProjectContext changes.
-pub fn spawn_project_skill_watcher(projects: ProjectContextStore) -> tokio::task::JoinHandle<()> {
+pub fn spawn_project_skill_watcher(
+    projects: ProjectContextStore,
+    stop: tokio_util::sync::CancellationToken,
+) -> tokio::task::JoinHandle<()> {
     tokio::task::spawn_blocking(move || {
         let (event_tx, event_rx) = std::sync::mpsc::channel::<WatchEvent>();
         let initial = projects.snapshot();
@@ -222,7 +225,7 @@ pub fn spawn_project_skill_watcher(projects: ProjectContextStore) -> tokio::task
         let mut pending_dirs: Vec<PathBuf> = Vec::new();
         let mut last_event = std::time::Instant::now();
 
-        loop {
+        while !stop.is_cancelled() {
             let current = projects.snapshot();
             if current.generation() != generation {
                 generation = current.generation();

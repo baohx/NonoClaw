@@ -476,7 +476,9 @@ async fn main() -> Result<()> {
     ));
 
     // Spawn file watcher for hot-reloading skills in headless mode.
-    skill_watcher::spawn_skill_watcher(Arc::clone(&skills_manager), cwd.clone());
+    if cli.serve_http.is_none() {
+        skill_watcher::spawn_skill_watcher(Arc::clone(&skills_manager), cwd.clone());
+    }
 
     let mut options = resolved
         .resolve_run(RunConfigOverrides {

@@ -325,7 +325,7 @@
           "type": "string"
         },
         "type": {
-          "description": "Lifecycle action. 'ensure' idempotently creates+starts the VM and returns once it's running (use this before any VM work). 'viewer' returns the VNC address for a human to watch/drive the live browser.",
+          "description": "Lifecycle action. 'ensure' idempotently creates+starts the VM and returns once it's running. 'viewer' returns the VNC address for a human to watch/drive the live browser.",
           "enum": [
             "list",
             "status",
@@ -464,6 +464,62 @@
       "type": "object"
     },
     "name": "VmBrowser"
+  },
+  {
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "button": {
+          "description": "click only, default left",
+          "enum": [
+            "left",
+            "double",
+            "right"
+          ],
+          "type": "string"
+        },
+        "dy": {
+          "description": "scroll wheel steps, positive down, negative up",
+          "maximum": 20,
+          "minimum": -20,
+          "type": "integer"
+        },
+        "key": {
+          "description": "key action, one chord such as ctrl+l or Return",
+          "type": "string"
+        },
+        "text": {
+          "description": "type action, literal text into the focused window",
+          "type": "string"
+        },
+        "type": {
+          "enum": [
+            "screenshot",
+            "move",
+            "click",
+            "scroll",
+            "key",
+            "type"
+          ],
+          "type": "string"
+        },
+        "x": {
+          "description": "move/click/scroll desktop x",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "y": {
+          "description": "move/click/scroll desktop y",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    "name": "VmDesktop"
   },
   {
     "input_schema": {

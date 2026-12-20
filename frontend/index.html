@@ -1930,6 +1930,13 @@
         border-radius: 6px; padding: 5px 8px; border: 1px solid transparent;
       }
       .vm-screen-toolbar select { border-color: var(--border-strong); max-width: min(260px, 100%); }
+      .vm-sync-conflicts {
+        flex: none; max-height: 23vh; overflow: auto; padding: 7px 12px;
+        font: 13px/1.5 var(--font-sans); color: var(--text); background: var(--bg-soft);
+        overflow-wrap: anywhere; user-select: text;
+      }
+      .vm-sync-conflicts summary { cursor: pointer; font-weight: 600; }
+      .vm-sync-conflicts code { display: block; margin-bottom: 6px; color: var(--muted); }
       .vm-screen-toolbar option { background: var(--bg); }
       .vm-screen-toolbar button:hover { background: var(--bg-soft); }
       .vm-screen-controls { margin-left: auto; gap: 4px; }

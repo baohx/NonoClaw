@@ -85,13 +85,15 @@ impl Tool for WriteTool {
             if !result["ok"].as_bool().unwrap_or(false) {
                 return Ok(ToolResult::error(
                     result["error"].as_str().unwrap_or("VM write failed"),
-                ));
+                )
+                .in_vm());
             }
             return Ok(ToolResult::ok(format!(
                 "Successfully wrote {} bytes to {} [vm]",
                 content.len(),
                 path.display()
-            )));
+            ))
+            .in_vm());
         }
 
         ctx.environment
