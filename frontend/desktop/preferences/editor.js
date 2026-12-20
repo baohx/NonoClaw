@@ -59,7 +59,7 @@ const titles = {
 };
 const choices = {
   tokenMode: ["standard", "ultra"],
-  promptProfile: ["full", "minimal", "ultra"],
+  promptProfile: ["full", "minimal", "ultra", "lean"],
   skillDisclosure: ["all", "index", "search"],
   mcpNoMatchPolicy: ["none", "safe", "all"],
   proxyMode: ["auto", "on", "off"],

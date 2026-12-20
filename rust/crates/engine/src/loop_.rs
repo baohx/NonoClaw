@@ -903,6 +903,27 @@ fn sticky_selected_tools(
     texts: &[String],
     activated: &std::collections::HashSet<String>,
 ) -> (std::collections::HashSet<String>, Vec<String>) {
+    // Discovery-only runs need no replay. Preserve configured MCP fallback
+    // and explicit activations even when the conversation has no plain text.
+    if options.discovery_only() {
+        let mut visible = selected_tool_names(registry, options, "", activated);
+        // Restricted agents may lack ToolSearch. Keep their allowed tools
+        // discoverable through the same registry filter used by the payload.
+        if !options.allowed_tools.is_empty()
+            && !options
+                .allowed_tools
+                .iter()
+                .any(|name| name == "ToolSearch")
+        {
+            visible.extend(
+                registry
+                    .definitions(Some(&options.allowed_tools))
+                    .into_iter()
+                    .map(|d| d.name),
+            );
+        }
+        return (visible, Vec::new());
+    }
     let core: std::collections::HashSet<&str> = options
         .core_tools
         .iter()
@@ -1190,6 +1211,11 @@ pub struct EngineOptions {
 }
 
 impl EngineOptions {
+    fn discovery_only(&self) -> bool {
+        self.prompt_profile == crate::prompt::PromptProfile::Lean
+            && self.tool_auto_select_top_k == 0
+    }
+
     /// Apply per-model overrides from a [`ModelProfile`].  Called after the
     /// options are built but before the engine runs, so model-specific
     /// `maxTokens`, `charsPerToken`, and `contextWindow` take effect.
@@ -1953,15 +1979,15 @@ impl QueryEngine {
             nonoclaw_tools::builtin::tool_search::activated_tools_ordered(&tool_scope);
         let activated_tools: std::collections::HashSet<String> =
             activated_order.iter().cloned().collect();
-        // Sticky selection: union over every plain user text so far. The
-        // current user message is already in self.messages, so a follow-up
-        // like "继续" cannot shrink tools that earlier prompts established.
-        let (mut visible_tools, extras_order) = sticky_selected_tools(
-            &self.registry,
-            &self.options,
-            &plain_user_texts(&self.messages),
-            &activated_tools,
-        );
+        // Only intent-based profiles need to replay prior user text.
+        let texts = if self.options.discovery_only() {
+            Vec::new()
+        } else {
+            plain_user_texts(&self.messages)
+        };
+        let (mut visible_tools, extras_order) =
+            sticky_selected_tools(&self.registry, &self.options, &texts, &activated_tools);
+        drop(texts);
         let mut run_prompt = self.options.append_system_prompt.clone();
         let mut core_tools = self.options.core_tools.clone();
         if nonoclaw_tools::vm::vm_mode() {
@@ -5317,6 +5343,73 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["ToolSearch"]
         );
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn lean_payload_defers_history_tools_and_respects_activation_and_allowlist() {
+        let (mut registry, _) = nonoclaw_tools::register_all();
+        registry.register(Arc::new(nonoclaw_tools::builtin::ToolSearchTool::new(
+            registry.search_entries(),
+        )));
+        let texts =
+            ["search web rust docs", "Agent memory", "grep files", "继续"].map(String::from);
+        let measure = |options: &EngineOptions, activated: &[String]| {
+            let (visible, extras) = sticky_selected_tools(
+                &registry,
+                options,
+                &texts,
+                &activated.iter().cloned().collect(),
+            );
+            let priority = tool_payload_priority(&options.core_tools, activated, &extras);
+            let allow =
+                (!options.allowed_tools.is_empty()).then_some(options.allowed_tools.as_slice());
+            let (schemas, prompts) =
+                build_tool_payload(&registry, &visible, allow, &priority, usize::MAX);
+            let (blocks, _) = crate::prompt::build_system_blocks_with_profile_measured_and_limits(
+                Path::new("/__lean_fixture__"),
+                &Default::default(),
+                &None,
+                &prompts,
+                &None,
+                &None,
+                &options.prompt_profile,
+                options.skill_disclosure,
+                usize::MAX,
+                Default::default(),
+            );
+            let count = |s: &str| crate::tokens::count_text_tokens(Some("gpt-4o"), s);
+            let system: usize = blocks.iter().map(|b| count(&b.text)).sum();
+            let tools = count(&serde_json::to_string(&schemas).unwrap());
+            let names: Vec<_> = schemas.into_iter().map(|s| s.name).collect();
+            eprintln!(
+                "{:?}: system={system} schemas={tools} total={} count={}",
+                options.prompt_profile,
+                system + tools,
+                names.len()
+            );
+            (names, system + tools)
+        };
+        let mut options = EngineOptions::default();
+        let (_, full) = measure(&options, &[]);
+        crate::settings::apply_settings(
+            &mut options,
+            &serde_json::from_value(serde_json::json!({"tokenMode":"ultra"})).unwrap(),
+        );
+        let (_, ultra) = measure(&options, &[]);
+        options = EngineOptions::default();
+        crate::settings::apply_settings(
+            &mut options,
+            &serde_json::from_value(serde_json::json!({"promptProfile":"lean"})).unwrap(),
+        );
+        let (core, lean) = measure(&options, &[]);
+        assert_eq!(core, ["ToolSearch", "Read", "Edit", "Bash"]);
+        assert!(lean < full && lean < ultra);
+        let (expanded, _) = measure(&options, &["Write".into()]);
+        assert!(expanded.starts_with(&core));
+        assert_eq!(expanded.last().unwrap(), "Write");
+        options.allowed_tools = vec!["Grep".into()];
+        assert_eq!(measure(&options, &["Write".into()]).0, ["Grep"]);
     }
 
     #[test]

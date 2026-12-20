@@ -161,7 +161,7 @@ pub const CONFIG_REFERENCE: &[ConfigFieldReference] = &[
     },
     ConfigFieldReference {
         name: "promptProfile",
-        description: "System-prompt section profile: \"full\", \"minimal\", or \"ultra\".",
+        description: "System-prompt section profile: \"full\", \"minimal\", \"ultra\", or \"lean\".",
     },
     ConfigFieldReference {
         name: "skillDisclosure",
@@ -271,7 +271,7 @@ pub struct SettingsFile {
     /// Per-partition token caps. Partial objects merge across settings layers.
     #[serde(rename = "contextBudget", default)]
     pub context_budget: Option<ContextBudgetSettings>,
-    /// System-prompt section profile: full, minimal, or ultra.
+    /// System-prompt section profile: full, minimal, ultra, or lean.
     #[serde(rename = "promptProfile", default)]
     pub prompt_profile: Option<String>,
     /// Static skill prompt policy: all (legacy), index (default), or search.
@@ -1768,6 +1768,7 @@ impl ResolvedConfig {
                 }))
                 .collect(),
         };
+        apply_lean_defaults(&mut options, &self.settings);
         if overrides.max_turns.is_some() {
             set_scalar_source(&mut sources, "maxTurns", overrides.source.clone());
         }
@@ -2461,14 +2462,14 @@ fn validate_settings(
     if let Some(profile) = settings.prompt_profile.as_deref() {
         if !matches!(
             profile.to_ascii_lowercase().as_str(),
-            "full" | "minimal" | "ultra"
+            "full" | "minimal" | "ultra" | "lean"
         ) {
             diagnostics.push(ConfigDiagnostic::error(
                 "invalid_prompt_profile",
                 format!("unknown prompt profile `{profile}`"),
                 Some("promptProfile".into()),
                 source("promptProfile"),
-                "Use full, minimal, or ultra.",
+                "Use full, minimal, ultra, or lean.",
             ));
         }
     }
@@ -3717,6 +3718,29 @@ pub fn apply_env(settings: &SettingsFile) {
     }
 }
 
+// Both layered configuration and the legacy settings path must honor overrides.
+// Zero here means discovery only, not an explicitly configured top-K value.
+fn apply_lean_defaults(options: &mut EngineOptions, settings: &SettingsFile) {
+    if options.prompt_profile != crate::prompt::PromptProfile::Lean {
+        return;
+    }
+    if settings.core_tools.is_none() {
+        options.core_tools = ["ToolSearch", "Read", "Edit", "Bash"]
+            .map(String::from)
+            .into();
+    }
+    if settings
+        .tool_auto_select_top_k
+        .or(settings.auto_select_mcp_top_k)
+        .is_none()
+    {
+        options.tool_auto_select_top_k = 0;
+    }
+    if settings.skill_disclosure.is_none() {
+        options.skill_disclosure = crate::skills::SkillDisclosure::Search;
+    }
+}
+
 /// Legacy compatibility only. Canonical callers use `ResolvedConfig::resolve_run`.
 #[deprecated(note = "use ResolvedConfig::resolve_run")]
 pub fn apply_settings(options: &mut EngineOptions, settings: &SettingsFile) {
@@ -3790,6 +3814,7 @@ pub fn apply_settings(options: &mut EngineOptions, settings: &SettingsFile) {
     }
     if let Some(profile) = settings.prompt_profile.as_deref() {
         options.prompt_profile = crate::prompt::PromptProfile::parse(profile);
+        apply_lean_defaults(options, settings);
     }
     if let Some(disclosure) = settings.skill_disclosure.as_deref() {
         options.skill_disclosure = crate::skills::SkillDisclosure::parse(disclosure);
@@ -4277,6 +4302,41 @@ mod tests {
         // Nothing selected -> untouched.
         let cfg = resolved.resolve_run(RunConfigOverrides::default());
         assert_eq!(cfg.options.reasoning_effort, None);
+    }
+
+    #[test]
+    fn lean_profile_preserves_explicit_settings_and_context_budget() {
+        let resolve = |json| {
+            let config = resolve_layers(
+                &[layer("lean.json", json)],
+                &ConfigEnvironment::default(),
+                Path::new("/project"),
+            );
+            assert!(!config
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "invalid_prompt_profile"));
+            config.resolve_run(RunConfigOverrides::default()).options
+        };
+        let lean = resolve(serde_json::json!({"promptProfile":"lean"}));
+        assert_eq!(
+            lean.context_budget,
+            resolve(serde_json::json!({})).context_budget
+        );
+        assert_eq!(lean.core_tools, ["ToolSearch", "Read", "Edit", "Bash"]);
+        assert_eq!(lean.tool_auto_select_top_k, 0);
+        assert_eq!(
+            lean.skill_disclosure,
+            crate::skills::SkillDisclosure::Search
+        );
+        let custom = resolve(serde_json::json!({
+            "promptProfile":"lean", "tokenMode":"ultra", "coreTools":["Read"],
+            "toolAutoSelectTopK":2, "skillDisclosure":"all"
+        }));
+        assert_eq!(custom.core_tools, ["Read"]);
+        assert_eq!(custom.tool_auto_select_top_k, 2);
+        assert_eq!(custom.skill_disclosure, crate::skills::SkillDisclosure::All);
+        assert_eq!(custom.context_budget, ContextBudget::ultra());
     }
 
     #[test]
