@@ -170,7 +170,6 @@ export default function App() {
 
   const addMessage = useStore((s) => s.addMessage);
 
-  const setAgentRunning = useStore((s) => s.setAgentRunning);
   const agentRunning = useStore((s) => s.agentRunning);
   const multiRun = useStore((s) => s.multiRun);
   const cancelling = useStore((s) => s.cancelling);

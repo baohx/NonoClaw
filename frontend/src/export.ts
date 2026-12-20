@@ -30,9 +30,6 @@ export interface RasterExportPage {
 }
 
 function utf8(value: string): Uint8Array { return new TextEncoder().encode(value); }
-function xml(value: string): string {
-  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-}
 function le16(value: number): Uint8Array { return Uint8Array.of(value & 255, value >>> 8 & 255); }
 function le32(value: number): Uint8Array { return Uint8Array.of(value & 255, value >>> 8 & 255, value >>> 16 & 255, value >>> 24 & 255); }
 function concat(parts: Uint8Array[]): Uint8Array {

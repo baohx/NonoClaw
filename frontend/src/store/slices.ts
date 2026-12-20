@@ -330,7 +330,7 @@ function boundaryCleanup(state: AppState, sessionId: string): Partial<AppState> 
   };
 }
 
-export const createConnectionSlice: Slice<ConnectionSlice> = (set, get) => ({
+export const createConnectionSlice: Slice<ConnectionSlice> = (set) => ({
   connectionStatus: "disconnected",
   connectionGeneration: 0,
   outboundQueue: [],
@@ -602,7 +602,7 @@ export const createSessionSlice: Slice<SessionSlice> = (set, get) => ({
   })),
 });
 
-export const createRunSlice: Slice<RunSlice> = (set, get) => ({
+export const createRunSlice: Slice<RunSlice> = (set) => ({
   runSequences: {},
   terminalRuns: {},
   runOrder: [],
@@ -672,7 +672,7 @@ export const createRunSlice: Slice<RunSlice> = (set, get) => ({
   }),
 });
 
-export const createToolSlice: Slice<ToolSlice> = (set, get) => ({
+export const createToolSlice: Slice<ToolSlice> = (set) => ({
   toolCards: {},
   addToolCard: (toolId, name, input, timestampMs) => {
     const id = `tool-${toolId}`;
