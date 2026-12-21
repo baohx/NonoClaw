@@ -52,7 +52,23 @@ impl VmLifecycle {
             }
         }
         let mut active = self.active.lock().await;
-        vm::release_project_vms(&state.cwd(), force).await?;
+        if let Err(error) = vm::release_project_vms(&state.cwd(), force).await {
+            if !force {
+                return Err(error);
+            }
+            tracing::error!(%error, "forced shutdown with incomplete VM cleanup");
+            let dir = vm::backend::instance_dir(&state.cwd(), "default");
+            if dir.is_dir() {
+                if let Err(err) = std::fs::File::options()
+                    .create(true)
+                    .append(true)
+                    .open(dir.join("sync-pending"))
+                    .and_then(|file| file.sync_all())
+                {
+                    tracing::error!(%err, "could not preserve VM recovery marker");
+                }
+            }
+        }
         *active = None;
         stop.cancel();
         Ok(transition)

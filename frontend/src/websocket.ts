@@ -232,7 +232,15 @@ export function useWebSocket(url: string) {
         message: "项目已切换、连接不可用或操作进行中，请稍后同步检查。" });
     }
     return new Promise((finish) => {
-      runtime.gitPending = { cwd: request.cwd, finish };
+      // Allow the server's five-minute deadline plus transport time.
+      const deadline = window.setTimeout(() => {
+        if (runtime.socket === socket && runtime.gitPending === pending) forceReconnect();
+      }, 310_000);
+      const pending = { cwd: request.cwd, finish: (result: GitResult) => {
+        window.clearTimeout(deadline);
+        finish(result);
+      } };
+      runtime.gitPending = pending;
       try { socket.send(JSON.stringify(request)); } catch { interruptGit(runtime); }
     });
   }

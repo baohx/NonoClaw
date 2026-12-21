@@ -66,10 +66,31 @@ def inspect_repo():
     view = dict(files=files, branch=branch[11:], head=head, remote=remote,
                 name=git("config", "--get", "user.name", optional=True),
                 email=git("config", "--get", "user.email", optional=True))
-    index = git("ls-files", "--stage", "-z")
-    stamp = [os.stat(".git").st_ino, view, hashes, index]
+    index = git("ls-files", "-v", "--stage", "-z")
+    modes = {p: os.stat(p).st_mode & stat.S_IXUSR for p, h in hashes.items() if h is not None}
+    stamp = [os.stat(".git").st_ino, view, hashes, modes, index]
     view["version"] = hashlib.sha256(json.dumps(stamp).encode()).hexdigest()
     return view, hashes
+
+
+def verify_index(paths):
+    # Porcelain may hide differences under assume-unchanged or skip-worktree.
+    entries = {}
+    for row in git("ls-files", "-v", "--stage", "-z").split("\0"):
+        if row:
+            fields, path = row.split("\t", 1)
+            entries[path] = fields.split()
+    for path in paths:
+        if path not in entries:
+            require(not os.path.lexists(path), "已暂存删除的文件重新出现，请重新检查")
+            continue
+        flag, mode, oid, stage = entries[path]
+        require(flag == "H" and stage == "0" and mode in ("100644", "100755"),
+                "暂存文件含特殊索引标记或类型，请在 VM 中检查")
+        require(os.path.isfile(path) and not os.path.islink(path)
+                and bool(os.stat(path).st_mode & stat.S_IXUSR) == (mode == "100755")
+                and git("hash-object", "--no-filters", "--", path) == oid,
+                "暂存内容或执行权限与工作文件不同，请重新暂存或检查 Git 过滤器")
 
 
 def publish_commit(action, view):
@@ -138,6 +159,7 @@ def execute(action):
         require(sys.stdin.buffer.readline() == b"ok\n", "同步校验失败")
     require(inspect_repo()[0]["version"] == view["version"], "校验期间仓库发生变化，请刷新")
     if kind == "commit":
+        verify_index(paths)
         return publish_commit(action, view)
     if kind == "stage":
         git("add", "-A", "--", *paths)

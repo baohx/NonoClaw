@@ -54,6 +54,20 @@ class PanelTest(unittest.TestCase):
         self.assertEqual(self.git("rev-list", "--count", "HEAD"), "1")
         self.assertEqual(self.git("show", "HEAD:" + path.name), "two")
 
+    def test_stale_mode_and_hidden_worktree_change(self):
+        path = self.cwd / "run.sh"
+        path.write_text("one")
+        path.chmod(0o644)
+        view = self.action("init", branch="main", remote="")
+        path.chmod(0o755)
+        self.action("stage", ok=False, version=view["version"], paths=[path.name])
+        self.action("stage", version=self.action("inspect")["version"], paths=[path.name])
+        self.git("update-index", "--assume-unchanged", path.name)
+        path.write_text("two")
+        self.action("commit", ok=False, version=self.action("inspect")["version"], **self.author)
+        self.assertEqual(self.git("show", ":run.sh"), "one")
+        self.assertFalse(self.git("branch", "--list"))
+
     def test_history_preserved_without_checkout(self):
         self.git("init", "-q", "-b", "main")
         (self.cwd / "tracked").write_text("original")
