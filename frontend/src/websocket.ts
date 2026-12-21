@@ -28,10 +28,10 @@ export function encodeGitAction(request: Extract<ClientMsg, { type: "git_action"
   return JSON.stringify({ ...request, request_id: request.request_id ?? globalThis.crypto?.randomUUID?.() });
 }
 
-function websocketUrl(url: string): string {
+function websocketUrl(url: string, resume: boolean): string {
   const params = new URLSearchParams(window.location.search);
   const token = getBrowserAccessToken(window.location.search);
-  const session = params.get("session");
+  const session = (resume && useStore.getState().sessionId) || params.get("session");
   if (!token && !session) return url;
   const query = new URLSearchParams();
   if (token) query.set("token", token);
@@ -107,7 +107,8 @@ export function useWebSocket(url: string) {
           return;
         }
 
-        const socket = new WebSocket(websocketUrl(url));
+        let initialSnapshot = true;
+        const socket = new WebSocket(websocketUrl(url, current.firstConnect));
         current.socket = socket;
         current.opening = false;
         current.lastMessageAt = Date.now();
@@ -161,6 +162,14 @@ export function useWebSocket(url: string) {
               return;
             }
             if (message.type === "error" && message.operation === "switch_project") setBlockedSwitch(null);
+            if (initialSnapshot && message.type === "messages_loaded") {
+              initialSnapshot = false;
+              // A new transport replays from a fresh baseline, even when the
+              // session revision did not advance during the disconnect.
+              discardPendingDeltas();
+              useStore.setState({ sessionRevision: -1, snapshotRevision: -1,
+                runSequences: {}, terminalRuns: {}, runOrder: [] });
+            }
             dispatchServerMessage(message);
           } catch {
             // Never echo malformed frames: they may contain prompts, credentials,
@@ -606,6 +615,7 @@ export function dispatchServerMessage(message: ServerMsg): void {
       break;
     case "done": {
       if (!acceptRunMessage(message, true)) break;
+      useStore.setState({ pendingPermission: null, pendingQuestions: [] });
       flushDeltas();
       state.finishStreaming();
       state.setCompacting(false);
@@ -631,6 +641,21 @@ export function dispatchServerMessage(message: ServerMsg): void {
       });
       break;
     }
+    case "run_attached": {
+      if (message.session_id !== state.sessionId) break;
+      useStore.setState({ agentRunning: true, activeRunId: message.run_id, cancelling: false });
+      if (message.prompt) state.addMessage({
+        id: `prompt-${message.run_id}`, role: "user", content: sanitizeBrowserText(message.prompt),
+      });
+      if (message.truncated) state.addMessage({
+        id: `partial-${message.run_id}`, role: "system", content: "已恢复历史记录，运行中的任务仅回放最近的输出。",
+      });
+      break;
+    }
+    case "prompt_resolved":
+      state.resolvePermission(message.request_id);
+      state.resolveQuestion(message.request_id);
+      break;
     case "run_queued": {
       // Server-side bounded FIFO accepted this run. The position is a
       // snapshot, so surface it as a one-off note instead of tracking a
@@ -659,6 +684,7 @@ export function dispatchServerMessage(message: ServerMsg): void {
         !message.operation || ["run", "run_lease", "queue_full", "build_model_client", "build_subagent_client"].includes(message.operation)
       );
       if (message.run_id !== undefined || setupFailed) {
+        useStore.setState({ pendingPermission: null, pendingQuestions: [] });
         flushDeltas();
         state.finishStreaming();
         state.setAgentRunning(false);

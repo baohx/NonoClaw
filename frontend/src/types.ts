@@ -692,6 +692,8 @@ export type ProjectSwitchNotice =
   | { type: "project_sync"; path: string; status: "syncing" | "failed" | "completed" };
 
 export type ServerMsg =
+  | { type: "run_attached"; session_id: string; run_id: string; prompt: string | null; truncated: boolean }
+  | { type: "prompt_resolved"; request_id: string }
   | GitResult
   | EventMsg
   | PermissionRequired

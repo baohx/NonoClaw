@@ -287,6 +287,31 @@ function usageCountsEachRunOnce(): void {
 usageCountsEachRunOnce();
 terminalFramesReleaseTheComposer();
 
+
+{
+  resetStore();
+  establishSession();
+  const attached = { type: "run_attached", session_id: "session-1", run_id: "run-1",
+    prompt: "resume me", truncated: false } as const;
+  dispatchServerMessage({ ...attached, session_id: "another" });
+  assert(!useStore.getState().agentRunning, "ignore attachment for another session");
+  dispatchServerMessage(attached);
+  dispatchServerMessage(attached);
+  assert(useStore.getState().messages.filter(m => m.content === "resume me").length === 1,
+    "one prompt even on repeated attachment");
+  assert(useStore.getState().activeRunId === "run-1" && useStore.getState().agentRunning,
+    "attached run is cancellable before its next delta");
+  dispatchServerMessage({ type: "permission_required", request_id: "p", tool_name: "Write", message: "write", input: {} });
+  dispatchServerMessage({ type: "question_required", request_id: "q", prompt: "answer", options: [] });
+  dispatchServerMessage({ type: "prompt_resolved", request_id: "p" });
+  assert(!useStore.getState().pendingPermission && useStore.getState().pendingQuestions.length === 1,
+    "remote permission decision preserves unrelated questions");
+  dispatchServerMessage({ type: "prompt_resolved", request_id: "q" });
+  assert(!useStore.getState().pendingQuestions.length, "remote answer dismisses local question");
+  dispatchServerMessage(doneFrame("run-1", 1));
+  assert(!useStore.getState().agentRunning, "attached run releases composer on completion");
+}
+
 // PR-B regression: a run_queued frame (server-side bounded FIFO accepted a
 // busy-session submission) must surface as a system note without touching
 // the running/compacting/cancelling flags of the active run.

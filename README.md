@@ -47,6 +47,8 @@ The loopback Web server serves the local UI. For access from another device, con
 
 The Electron launcher is installed as `~/.local/bin/nonoclaw-desktop` when the desktop build and Chromium sandbox setup succeed. The desktop window has a light/dark toggle. More contains execution traces, API logs, VM Screen Viewer, video studio, and the app version. Settings and the knowledge base are available from the desktop menu.
 
+Web chat tasks and queued prompts continue while the backend is running, even with every tab closed. Reopen the same session to follow progress, answer a question, or cancel. On Linux, closing the desktop window during a task offers background execution. Launch NonoClaw again to restore the window. Fully quitting stops work and syncs VM files. Powering off the backend machine interrupts active tasks.
+
 ## Configure
 
 Create `~/.nonoclaw/settings.json` or use the desktop settings window. For example, replace the placeholder endpoint and key with values for your provider.
@@ -140,6 +142,8 @@ nonoclaw --serve-http 127.0.0.1:8765
 ```
 
 默认安装 CLI、Web 和 Linux 桌面版。只安装 CLI 与 Web 时使用 `bash install.sh --no-electron`。Windows 安装脚本位于 [`rust/install.ps1`](rust/install.ps1)，原生 Windows 不提供 Linux VM 后端。更多安装参数可运行 `bash install.sh --help`。
+
+**后台运行与重连**　网页版关闭所有标签页或临时断网后，已被后端接收的聊天任务和排队消息会继续执行。重新进入同一会话即可查看进度、处理审批或停止任务。Linux 桌面版有任务时点击关闭，可选「后台继续运行」，再次启动 NonoClaw 可恢复窗口。完全退出会停止任务、清空队列并检查 VM 文件同步。请保持运行后端的电脑开机，后端重启后无法自动续跑。
 
 ### 配置
 

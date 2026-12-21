@@ -26,12 +26,13 @@ function fixture(...choices) {
     },
   };
   const app = { quit() { events.push("quit"); } };
-  const handle = guardQuit(proc, { BrowserWindow, dialog, app }, () => ({ canCloseSettings: () => true }));
+  const handle = guardQuit(proc, { BrowserWindow, dialog, app }, () => ({ canCloseSettings: () => true, hide: () => events.push("background") }));
   return {
     events,
-    close() {
+    async busy() { proc.stdout.write("NONOCLAW_BACKGROUND\n"); await setImmediate(); },
+    close(allowBackground = false) {
       let blocked = false;
-      handle({ preventDefault() { blocked = true; } });
+      handle({ preventDefault() { blocked = true; } }, allowBackground);
       return blocked;
     },
     async fail() {
@@ -72,4 +73,15 @@ test("an abnormal backend exit during shutdown warns about unverified sync", () 
   f.close();
   f.exit(1);
   assert.deepEqual(f.events, ["quit\n", "hide", "error", "quit"]);
+});
+
+test("window close offers background, explicit stop, or cancel", async () => {
+  for (const choice of [0, 1, 2]) {
+    const f = fixture(choice);
+    assert(f.close(true));
+    await f.busy();
+    assert.equal(f.events[0], "close\n");
+    assert.equal(f.events.includes("background"), choice === 0);
+    assert.equal(f.events.includes("quit\n"), choice === 1);
+  }
 });
