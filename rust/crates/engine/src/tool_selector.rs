@@ -25,6 +25,12 @@ pub const DEFAULT_CORE_TOOLS: &[&str] = &[
     "Skill",
 ];
 
+pub fn lean_core_tools() -> Vec<String> {
+    ["ToolSearch", "Read", "Edit", "Bash", "Grep", "Glob"]
+        .map(String::from)
+        .into()
+}
+
 pub fn default_core_tools() -> Vec<String> {
     DEFAULT_CORE_TOOLS
         .iter()

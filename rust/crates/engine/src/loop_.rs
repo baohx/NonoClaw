@@ -903,6 +903,32 @@ fn sticky_selected_tools(
     texts: &[String],
     activated: &std::collections::HashSet<String>,
 ) -> (std::collections::HashSet<String>, Vec<String>) {
+    // Discovery-only runs need no replay. Preserve configured MCP fallback
+    // and explicit activations even when the conversation has no plain text.
+    if options.discovery_only() {
+        let mut visible = selected_tool_names(registry, options, "", activated);
+        // Embedded registries and restricted agents can lack ToolSearch.
+        // Keep built-ins reachable without opting in to additional MCP servers.
+        // build_tool_payload still applies the allowlist and VM filters.
+        let restricted = !options.allowed_tools.is_empty();
+        if registry.find("ToolSearch").is_none()
+            || (restricted
+                && !options
+                    .allowed_tools
+                    .iter()
+                    .any(|name| name == "ToolSearch"))
+        {
+            visible.extend(
+                registry
+                    .all()
+                    .iter()
+                    .map(|tool| tool.name())
+                    .filter(|name| restricted || !name.starts_with("mcp__"))
+                    .map(str::to_owned),
+            );
+        }
+        return (visible, Vec::new());
+    }
     let core: std::collections::HashSet<&str> = options
         .core_tools
         .iter()
@@ -1181,7 +1207,7 @@ pub struct EngineOptions {
     pub context_budget: crate::budget::ContextBudget,
     /// Safe diagnostics derived by canonical configuration/extension discovery.
     pub startup_events: Vec<RunEvent>,
-    /// System-prompt section profile (default `Full`).
+    /// System-prompt section profile (default `Lean`).
     pub prompt_profile: crate::prompt::PromptProfile,
     /// Progressive disclosure policy for static skills.
     pub skill_disclosure: crate::skills::SkillDisclosure,
@@ -1190,6 +1216,11 @@ pub struct EngineOptions {
 }
 
 impl EngineOptions {
+    fn discovery_only(&self) -> bool {
+        self.prompt_profile == crate::prompt::PromptProfile::Lean
+            && self.tool_auto_select_top_k == 0
+    }
+
     /// Apply per-model overrides from a [`ModelProfile`].  Called after the
     /// options are built but before the engine runs, so model-specific
     /// `maxTokens`, `charsPerToken`, and `contextWindow` take effect.
@@ -1234,8 +1265,8 @@ impl Default for EngineOptions {
             disallowed_tools: Vec::new(),
             auto_select_mcp: true,
             auto_select_mcp_top_k: crate::tool_selector::DEFAULT_TOP_K,
-            tool_auto_select_top_k: crate::tool_selector::DEFAULT_TOP_K,
-            core_tools: crate::tool_selector::default_core_tools(),
+            tool_auto_select_top_k: 0,
+            core_tools: crate::tool_selector::lean_core_tools(),
             mcp_no_match_policy: crate::tool_selector::McpNoMatchPolicy::default(),
             mcp_safe_tools: Vec::new(),
             add_dirs: Vec::new(),
@@ -1266,7 +1297,7 @@ impl Default for EngineOptions {
             context_budget: crate::budget::ContextBudget::default(),
             startup_events: Vec::new(),
             prompt_profile: crate::prompt::PromptProfile::default(),
-            skill_disclosure: crate::skills::SkillDisclosure::default(),
+            skill_disclosure: crate::skills::SkillDisclosure::Search,
             skill_index_max_tokens: 500,
         }
     }
@@ -1953,15 +1984,15 @@ impl QueryEngine {
             nonoclaw_tools::builtin::tool_search::activated_tools_ordered(&tool_scope);
         let activated_tools: std::collections::HashSet<String> =
             activated_order.iter().cloned().collect();
-        // Sticky selection: union over every plain user text so far. The
-        // current user message is already in self.messages, so a follow-up
-        // like "继续" cannot shrink tools that earlier prompts established.
-        let (mut visible_tools, extras_order) = sticky_selected_tools(
-            &self.registry,
-            &self.options,
-            &plain_user_texts(&self.messages),
-            &activated_tools,
-        );
+        // Only intent-based profiles need to replay prior user text.
+        let texts = if self.options.discovery_only() {
+            Vec::new()
+        } else {
+            plain_user_texts(&self.messages)
+        };
+        let (mut visible_tools, extras_order) =
+            sticky_selected_tools(&self.registry, &self.options, &texts, &activated_tools);
+        drop(texts);
         let mut run_prompt = self.options.append_system_prompt.clone();
         let mut core_tools = self.options.core_tools.clone();
         if nonoclaw_tools::vm::vm_mode() {
@@ -5236,6 +5267,8 @@ mod tests {
     #[test]
     fn default_options() {
         let o = EngineOptions::default();
+        assert!(o.discovery_only());
+        assert_eq!(o.core_tools, crate::tool_selector::lean_core_tools());
         assert_eq!(o.max_turns, crate::settings::DEFAULT_MAX_TURNS);
         assert!(!o.finalize_on_max_turns);
         assert!(o.is_non_interactive);
@@ -5317,6 +5350,77 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["ToolSearch"]
         );
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn lean_payload_defers_history_tools_and_respects_activation_and_allowlist() {
+        let (mut registry, _) = nonoclaw_tools::register_all();
+        registry.register(Arc::new(nonoclaw_tools::builtin::ToolSearchTool::new(
+            registry.search_entries(),
+        )));
+        let texts =
+            ["search web rust docs", "Agent memory", "grep files", "继续"].map(String::from);
+        let measure = |options: &EngineOptions, activated: &[String]| {
+            let (visible, extras) = sticky_selected_tools(
+                &registry,
+                options,
+                &texts,
+                &activated.iter().cloned().collect(),
+            );
+            let priority = tool_payload_priority(&options.core_tools, activated, &extras);
+            let allow =
+                (!options.allowed_tools.is_empty()).then_some(options.allowed_tools.as_slice());
+            let (schemas, prompts) =
+                build_tool_payload(&registry, &visible, allow, &priority, usize::MAX);
+            let (blocks, _) = crate::prompt::build_system_blocks_with_profile_measured_and_limits(
+                Path::new("/__lean_fixture__"),
+                &Default::default(),
+                &None,
+                &prompts,
+                &None,
+                &None,
+                &options.prompt_profile,
+                options.skill_disclosure,
+                usize::MAX,
+                Default::default(),
+            );
+            let count = |s: &str| crate::tokens::count_text_tokens(Some("gpt-4o"), s);
+            let system: usize = blocks.iter().map(|b| count(&b.text)).sum();
+            let tools = count(&serde_json::to_string(&schemas).unwrap());
+            let names: Vec<_> = schemas.into_iter().map(|s| s.name).collect();
+            eprintln!(
+                "{:?}: system={system} schemas={tools} total={} count={}",
+                options.prompt_profile,
+                system + tools,
+                names.len()
+            );
+            (names, system + tools)
+        };
+        let mut options = EngineOptions::default();
+        crate::settings::apply_settings(
+            &mut options,
+            &serde_json::from_value(serde_json::json!({"promptProfile":"full"})).unwrap(),
+        );
+        let (_, full) = measure(&options, &[]);
+        crate::settings::apply_settings(
+            &mut options,
+            &serde_json::from_value(serde_json::json!({"tokenMode":"ultra"})).unwrap(),
+        );
+        let (_, ultra) = measure(&options, &[]);
+        options = EngineOptions::default();
+        crate::settings::apply_settings(
+            &mut options,
+            &serde_json::from_value(serde_json::json!({"promptProfile":"lean"})).unwrap(),
+        );
+        let (core, lean) = measure(&options, &[]);
+        assert_eq!(core, ["ToolSearch", "Read", "Edit", "Bash", "Grep", "Glob"]);
+        assert!(lean < full && lean < ultra);
+        let (expanded, _) = measure(&options, &["Write".into()]);
+        assert!(expanded.starts_with(&core));
+        assert_eq!(expanded.last().unwrap(), "Write");
+        options.allowed_tools = vec!["Grep".into()];
+        assert_eq!(measure(&options, &["Write".into()]).0, ["Grep"]);
     }
 
     #[test]

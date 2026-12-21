@@ -21,12 +21,14 @@ pub enum PromptProfile {
     Full,
     Minimal,
     Ultra,
+    /// Compact instructions and on-demand tool discovery for coding tasks.
+    Lean,
     Custom(std::collections::HashSet<String>),
 }
 
 impl Default for PromptProfile {
     fn default() -> Self {
-        Self::Full
+        Self::Lean
     }
 }
 
@@ -37,6 +39,7 @@ impl PromptProfile {
         match s.to_ascii_lowercase().as_str() {
             "minimal" => Self::Minimal,
             "ultra" => Self::Ultra,
+            "lean" => Self::Lean,
             _ => Self::Full,
         }
     }
@@ -45,13 +48,13 @@ impl PromptProfile {
         match self {
             Self::Full => true,
             Self::Minimal => matches!(section, "identity" | "safety" | "task_completion"),
-            Self::Ultra => false,
+            Self::Ultra | Self::Lean => false,
             Self::Custom(set) => set.contains(section),
         }
     }
 
-    fn is_ultra(&self) -> bool {
-        matches!(self, Self::Ultra)
+    fn uses_compact_prompt(&self) -> bool {
+        matches!(self, Self::Ultra | Self::Lean)
     }
 }
 
@@ -95,7 +98,7 @@ impl SystemPromptSections {
 /// honouring the given profile. Sections are joined with a blank line in
 /// the canonical order from [`SystemPromptSections::NAMES`].
 pub fn build_system_prompt_sections(profile: &PromptProfile) -> String {
-    if profile.is_ultra() {
+    if profile.uses_compact_prompt() {
         return ULTRA_BASE.to_string();
     }
     let mut out = String::new();
@@ -361,7 +364,7 @@ pub fn build_system_blocks_with_profile_measured_and_limits(
         .unwrap_or_else(|| build_system_prompt_sections(profile));
     append_budgeted(&mut main, &mut budget, "base_prompt", &base, &mut remaining);
 
-    let environment = if profile.is_ultra() {
+    let environment = if profile.uses_compact_prompt() {
         format!(
             "\nEnvironment: cwd={}; platform={PLATFORM_HINT}.\n",
             cwd.display()
@@ -380,10 +383,10 @@ pub fn build_system_blocks_with_profile_measured_and_limits(
         &mut remaining,
     );
 
-    let tool_guidance = if profile.is_ultra() {
-        ULTRA_TOOL_GUIDANCE
-    } else {
-        TOOL_GUIDANCE
+    let tool_guidance = match profile {
+        PromptProfile::Lean => LEAN_TOOL_GUIDANCE,
+        PromptProfile::Ultra => ULTRA_TOOL_GUIDANCE,
+        _ => TOOL_GUIDANCE,
     };
     append_budgeted(
         &mut main,
@@ -395,7 +398,7 @@ pub fn build_system_blocks_with_profile_measured_and_limits(
 
     // Schemas already carry names, descriptions, and parameter contracts.
     // Ultra omits the duplicate markdown index and per-tool prose entirely.
-    if !profile.is_ultra() {
+    if !profile.uses_compact_prompt() {
         let tools_list: Vec<String> = tool_prompts
             .iter()
             .map(|tool| format!("- **{}**: {}", tool.name, tool.snippet))
@@ -609,6 +612,11 @@ pub fn refresh_context_block_with_limits(
 // ============================================================================
 
 const ULTRA_BASE: &str = r#"You are NonoClaw, an agentic software engineer. Follow user and project instructions, inspect real code before editing, make only necessary changes, and verify results with checks that exercise actual project behavior. Placeholder or no-op commands are not evidence. Never expose secrets or perform destructive/high-risk actions without explicit approval. Continue until the task is complete or genuinely blocked."#;
+
+const LEAN_TOOL_GUIDANCE: &str = r#"
+Use Glob for file names and Grep for content when available. Read before Edit. Batch related read-only checks in one permitted Bash call when useful. Filter large output at source. Keep writes and approval steps separate. Never use shell to bypass access controls.
+For missing tools (including Write, SkillSearch, Skill and MCP), call ToolSearch with select:<exact-name> or search by keyword first. Use the activated schema on the next turn.
+"#;
 
 const ULTRA_TOOL_GUIDANCE: &str =
     "\nUse advertised tool schemas directly. Use ToolSearch for deferred capabilities.\n";

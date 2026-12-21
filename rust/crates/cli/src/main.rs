@@ -530,9 +530,6 @@ async fn main() -> Result<()> {
     let (mut registry, todos) = register_all();
     let mcp_configs = resolved.mcp_configs();
     nonoclaw_tools::register_mcp(&mut registry, &mcp_configs).await;
-    // Register ToolSearch with a snapshot of all tools (including MCP).
-    let tool_search = nonoclaw_tools::builtin::ToolSearchTool::new(registry.search_entries());
-    registry.register(Arc::new(tool_search));
     // Register skill discovery/loading after MCP discovery. SkillSearch exposes
     // only bounded metadata; Skill loads one selected body on demand.
     let skill_source = Arc::new(EngineSkillSource::new(Arc::clone(&skills_manager)));
@@ -542,6 +539,9 @@ async fn main() -> Result<()> {
     registry.register(Arc::new(nonoclaw_tools::builtin::SkillTool::new(
         skill_source,
     )));
+    // Register ToolSearch last so deferred skill tools are discoverable too.
+    let tool_search = nonoclaw_tools::builtin::ToolSearchTool::new(registry.search_entries());
+    registry.register(Arc::new(tool_search));
     let registry = Arc::new(registry);
 
     // ACP server mode: speak Agent Client Protocol over stdio (Zed editor).
