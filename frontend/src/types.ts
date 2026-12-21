@@ -230,7 +230,11 @@ export interface ErrorMsg extends RunWireMeta {
 
 export interface ModelInfo { name: string; label: string; context_window?: number; /** Effort levels offered for this model; absent → no effort selector. */ reasoning_efforts?: string[]; }
 
+export type HarnessMode = "lean" | "ultra" | "full";
+
 export interface InfoMsg {
+  harness_mode?: HarnessMode | "minimal";
+  project_root?: string;
   type: "info";
   model: string;
   session_id: string;
@@ -688,6 +692,7 @@ export interface UploadResponse {
 
 export interface RunRequest {
   type: "run";
+  harness_mode?: HarnessMode;
   prompt: string;
   model?: string;
   /** Reasoning effort picked in the model picker (validated server-side). */

@@ -1117,8 +1117,28 @@ pub struct ResolvedConfig {
     client_factory: Arc<ClientFactory>,
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HarnessMode {
+    Lean,
+    Ultra,
+    Full,
+}
+
+impl HarnessMode {
+    fn resolve(self) -> (TokenMode, crate::prompt::PromptProfile) {
+        use crate::prompt::PromptProfile;
+        match self {
+            Self::Lean => (TokenMode::Standard, PromptProfile::Lean),
+            Self::Ultra => (TokenMode::Ultra, PromptProfile::Ultra),
+            Self::Full => (TokenMode::Standard, PromptProfile::Full),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RunConfigOverrides {
+    pub harness_mode: Option<HarnessMode>,
     pub source: ConfigSource,
     pub model: Option<String>,
     pub max_turns: Option<u32>,
@@ -1145,6 +1165,7 @@ impl Default for RunConfigOverrides {
     fn default() -> Self {
         Self {
             source: ConfigSource::BuiltIn,
+            harness_mode: None,
             model: None,
             max_turns: None,
             max_tokens: None,
@@ -1502,6 +1523,16 @@ impl ResolvedConfig {
         (context_window, threshold)
     }
 
+    pub fn configured_profile(&self) -> (TokenMode, crate::prompt::PromptProfile) {
+        let mode = self
+            .settings
+            .token_mode
+            .as_deref()
+            .map(TokenMode::parse)
+            .unwrap_or_default();
+        (mode, configured_prompt(&self.settings, mode))
+    }
+
     /// Derive all run modes from one resolved snapshot. Runtime-only handles
     /// (permission/question resolvers, skills, background registry) are attached
     /// by adapters after this call and do not re-parse configuration.
@@ -1636,19 +1667,17 @@ impl ResolvedConfig {
             }
             None => None,
         };
-        let token_mode = self
-            .settings
-            .token_mode
-            .as_deref()
-            .map(TokenMode::parse)
-            .unwrap_or_default();
+        let (token_mode, prompt_profile) = overrides
+            .harness_mode
+            .map(HarnessMode::resolve)
+            .unwrap_or_else(|| self.configured_profile());
         let context_budget = ContextBudget::resolve(
             token_mode,
             self.settings.context_budget.as_ref(),
             self.settings.skill_index_max_tokens,
         );
         let (prompt_profile, core_tools, selection_limit, skill_disclosure) =
-            profile_options(&self.settings, token_mode);
+            profile_options(&self.settings, token_mode, prompt_profile);
         let mut options = EngineOptions {
             model: model.clone(),
             max_tokens,
@@ -2364,12 +2393,16 @@ fn load_agent_profiles(resolved: &mut ResolvedConfig) {
 /// Validate an isolated draft without applying environment variables or launching tools.
 pub fn draft_diagnostics(settings: &SettingsFile) -> Vec<ConfigDiagnostic> {
     let mut diagnostics = Vec::new();
-    validate_settings(
-        settings,
-        &ConfigEnvironment::capture(),
-        &BTreeMap::new(),
-        &mut diagnostics,
-    );
+    let mut environment = ConfigEnvironment::capture();
+    if let Some(defaults) = &settings.env {
+        for (key, value) in defaults {
+            environment
+                .values
+                .entry(key.clone())
+                .or_insert_with(|| value.clone());
+        }
+    }
+    validate_settings(settings, &environment, &BTreeMap::new(), &mut diagnostics);
     diagnostics
 }
 
@@ -3687,18 +3720,9 @@ pub fn apply_env(settings: &SettingsFile) {
     }
 }
 
-// Keep the prompt, tool selection and skill disclosure defaults together.
-fn profile_options(
-    settings: &SettingsFile,
-    mode: TokenMode,
-) -> (
-    crate::prompt::PromptProfile,
-    Vec<String>,
-    usize,
-    crate::skills::SkillDisclosure,
-) {
-    use crate::{prompt::PromptProfile, skills::SkillDisclosure, tool_selector};
-    let profile = settings
+fn configured_prompt(settings: &SettingsFile, mode: TokenMode) -> crate::prompt::PromptProfile {
+    use crate::prompt::PromptProfile;
+    settings
         .prompt_profile
         .as_deref()
         .map(PromptProfile::parse)
@@ -3708,7 +3732,21 @@ fn profile_options(
             } else {
                 PromptProfile::default()
             }
-        });
+        })
+}
+
+// Keep the prompt, tool selection and skill disclosure defaults together.
+fn profile_options(
+    settings: &SettingsFile,
+    mode: TokenMode,
+    profile: crate::prompt::PromptProfile,
+) -> (
+    crate::prompt::PromptProfile,
+    Vec<String>,
+    usize,
+    crate::skills::SkillDisclosure,
+) {
+    use crate::{prompt::PromptProfile, skills::SkillDisclosure, tool_selector};
     let lean = profile == PromptProfile::Lean;
     let core = settings.core_tools.clone().unwrap_or_else(|| {
         if lean {
@@ -3776,7 +3814,11 @@ pub fn apply_settings(options: &mut EngineOptions, settings: &SettingsFile) {
         options.core_tools,
         options.tool_auto_select_top_k,
         options.skill_disclosure,
-    ) = profile_options(settings, options.token_mode);
+    ) = profile_options(
+        settings,
+        options.token_mode,
+        configured_prompt(settings, options.token_mode),
+    );
     if settings.token_mode.is_some()
         || settings.context_budget.is_some()
         || settings.skill_index_max_tokens.is_some()
@@ -4286,6 +4328,54 @@ mod tests {
     }
 
     #[test]
+    fn chat_presets_apply_to_one_run_without_mutating_project_settings() {
+        use crate::prompt::PromptProfile;
+        let config = resolve_layers(
+            &[layer(
+                "chat.json",
+                serde_json::json!({"promptProfile":"minimal","tokenMode":"ultra"}),
+            )],
+            &ConfigEnvironment::default(),
+            Path::new("/project"),
+        );
+        for (preset, mode, profile, limit) in [
+            (
+                Some(HarnessMode::Lean),
+                TokenMode::Standard,
+                PromptProfile::Lean,
+                0,
+            ),
+            (
+                Some(HarnessMode::Ultra),
+                TokenMode::Ultra,
+                PromptProfile::Ultra,
+                3,
+            ),
+            (
+                Some(HarnessMode::Full),
+                TokenMode::Standard,
+                PromptProfile::Full,
+                crate::tool_selector::DEFAULT_TOP_K,
+            ),
+            (None, TokenMode::Ultra, PromptProfile::Minimal, 3),
+        ] {
+            let options = config
+                .resolve_run(RunConfigOverrides {
+                    harness_mode: preset,
+                    ..Default::default()
+                })
+                .options;
+            assert_eq!(options.token_mode, mode);
+            assert_eq!(options.prompt_profile, profile);
+            assert_eq!(options.tool_auto_select_top_k, limit);
+            assert_eq!(
+                options.context_budget,
+                ContextBudget::resolve(mode, None, None)
+            );
+        }
+    }
+
+    #[test]
     fn lean_profile_preserves_explicit_settings_and_context_budget() {
         let resolve = |json| {
             let config = resolve_layers(
@@ -4510,6 +4600,27 @@ mod tests {
             &[source("user.json")]
         );
         assert!(resolved.source_for("mcpServers.server.args").is_empty());
+    }
+
+    #[test]
+    fn draft_validates_model_keys_against_edited_env_without_exporting_them() {
+        let mut draft: SettingsFile = serde_json::from_value(serde_json::json!({
+            "env": {"NONOCLAW_TEST_DRAFT_MODEL_KEY": "draft-value"},
+            "models": [{
+                "name": "test",
+                "baseUrl": "https://example",
+                "apiKey": "$NONOCLAW_TEST_DRAFT_MODEL_KEY"
+            }]
+        }))
+        .unwrap();
+        let missing = |settings: &SettingsFile| {
+            draft_diagnostics(settings)
+                .iter()
+                .any(|d| d.code == "environment_reference_missing")
+        };
+        assert!(!missing(&draft));
+        draft.env = None;
+        assert!(missing(&draft));
     }
 
     #[test]

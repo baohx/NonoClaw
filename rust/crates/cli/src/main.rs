@@ -501,6 +501,7 @@ async fn main() -> Result<()> {
             add_dirs: cli.add_dir.clone(),
             arguments: None,
             reasoning_effort: cli.effort.clone(),
+            harness_mode: None,
             is_non_interactive: true,
         })
         .options;

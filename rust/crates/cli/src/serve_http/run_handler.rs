@@ -321,6 +321,7 @@ pub(super) fn build_options(
     append: Option<String>,
     arguments: Option<String>,
     reasoning_effort: Option<String>,
+    harness_mode: Option<nonoclaw_engine::settings::HarnessMode>,
     tx: Tx,
     pending_permissions: Arc<PermissionMap>,
     permission_mode: nonoclaw_core::PermissionMode,
@@ -340,6 +341,7 @@ pub(super) fn build_options(
             append_system_prompt: append,
             arguments,
             reasoning_effort,
+            harness_mode,
             is_non_interactive: false,
             ..Default::default()
         })

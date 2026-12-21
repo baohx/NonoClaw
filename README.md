@@ -143,7 +143,9 @@ nonoclaw --serve-http 127.0.0.1:8765
 
 全局配置在 `~/.nonoclaw/settings.json`，项目配置在 `.nonoclaw/settings.json`，本地覆盖在 `.nonoclaw/settings.local.json`。桌面版也提供设置界面。上文的 [JSON 示例](#configure) 展示了模型和 VM 配置。不要把 API 密钥提交到项目仓库。`NONOCLAW_HOME` 可以更改运行数据目录，`NONOCLAW_DATA_DIR` 只控制安装位置。
 
-**默认使用六工具 Lean**（[查看实测与复测方法](scripts/profile_benchmark/README.md)）。桌面版打开「全局设置」，按下表修改并保存，完全退出后重新启动。项目配置可以覆盖全局选择。
+**默认使用六工具 Lean**（[查看实测与复测方法](scripts/profile_benchmark/README.md)）。在桌面版或网页版聊天输入框下方，点击模型旁的模式菜单即可切换 Lean、Ultra 或 Full。下一条消息生效，无需重启。已发送或排队的消息保留发送时的模式。选择按项目保存在当前客户端，不改写配置文件。选择「跟随设置」即可恢复项目或全局默认值。
+
+要修改默认值，可在桌面版「全局设置」按下表修改并保存，完全退出后重新启动。项目配置可以覆盖全局选择。
 
 | 方案 | 对话与模型 → 提示词方案 | 上下文与压缩 → 预算方案 |
 |---|---|---|

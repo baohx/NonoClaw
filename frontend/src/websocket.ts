@@ -188,6 +188,10 @@ export function useWebSocket(url: string) {
   }, [connect]);
 
   const send = useCallback((message: ClientMsg) => {
+    if (message.type === "run") {
+      const mode = useStore.getState().harnessMode;
+      if (mode) message = { ...message, harness_mode: mode };
+    }
     if (message.type === "switch_project") lastSwitchProjectPath = message.path;
     const runtime = runtimeRef.current;
     const socket = runtime.socket;
@@ -333,12 +337,7 @@ export function dispatchServerMessage(message: ServerMsg): void {
   switch (message.type) {
     case "info":
       setBrowserHistoryRedaction(message.redact_history !== false);
-      state.setInfo(
-        message.model,
-        message.session_id,
-        setMobileAccessToken(message.auth_token),
-        message.available_models,
-      );
+      state.setInfo(message, setMobileAccessToken(message.auth_token));
       break;
     case "session_list":
       state.setSessions(message.sessions);

@@ -34,6 +34,7 @@ pub(super) enum ClientMsg {
         /// selected model's `reasoningEfforts` (validated in `resolve_run`).
         #[serde(default)]
         reasoning_effort: Option<String>,
+        harness_mode: Option<nonoclaw_engine::settings::HarnessMode>,
         #[serde(default)]
         max_turns: Option<u32>,
         #[serde(default)]
@@ -234,6 +235,8 @@ pub(super) enum ServerMsg {
         #[serde(skip_serializing_if = "Option::is_none")]
         auth_token: Option<String>,
         available_models: Vec<ModelInfo>,
+        harness_mode: String,
+        project_root: String,
         /// Whether the browser-side sanitizer should redact sensitive keys in
         /// tool inputs/results. Mirrors the `localHistoryRedaction` setting so
         /// the frontend layer can be bypassed when the user opted out.

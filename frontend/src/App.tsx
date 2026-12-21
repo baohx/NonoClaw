@@ -497,8 +497,7 @@ export default function App() {
               }}
               onSetModel={(name) => {
                 send({ type: "set_model", name });
-                const state = useStore.getState();
-                state.setInfo(name, state.sessionId, state.hasMobileAccessToken, state.availableModels);
+                useStore.getState().setModel(name);
               }}
               onSetReasoningEffort={(effort) => useStore.getState().setReasoningEffort(effort)}
             />
