@@ -7,8 +7,11 @@ fn unavailable_guest_never_runs_shell_or_writes_on_host() {
     use std::process::{Command, Stdio};
 
     let root = tempfile::tempdir().unwrap();
-    let home = root.path().join(".nonoclaw");
-    let project = root.path().join("project");
+    // macOS temp paths can start with /var while current_dir() returns
+    // /private/var. Use the child process's physical path for file arguments.
+    let physical_root = root.path().canonicalize().unwrap();
+    let home = physical_root.join(".nonoclaw");
+    let project = physical_root.join("project");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&project).unwrap();
     for mode in ["vm", "host"] {
@@ -18,9 +21,9 @@ fn unavailable_guest_never_runs_shell_or_writes_on_host() {
         let mut child = Command::new(env!("CARGO_BIN_EXE_nonoclaw"))
             .arg("--mcp-serve")
             .current_dir(&project)
-            .env("HOME", root.path())
+            .env("HOME", &physical_root)
             .env("NONOCLAW_HOME", &home)
-            .env("NONOCLAW_VM_DIR", root.path().join("missing"))
+            .env("NONOCLAW_VM_DIR", physical_root.join("missing"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
