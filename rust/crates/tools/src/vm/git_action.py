@@ -11,12 +11,12 @@ def require(ok, reason):
         raise ValueError(reason)
 
 
-def git(*args, optional=False, timeout=25, error="Git 操作失败，请检查 VM 仓库状态"):
+def git(*args, optional=False, timeout=25, env=None, error="Git 操作失败，请检查 VM 仓库状态"):
     result = subprocess.run(
         ["git", "--no-pager", "--no-optional-locks", "--literal-pathspecs",
          "-c", "core.fsmonitor=false", "-c", "http.followRedirects=false", *args],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        timeout=timeout)
+        timeout=timeout, env=env)
     if optional and result.returncode == 1:
         return ""
     require(result.returncode == 0, error)
@@ -50,13 +50,14 @@ def fetch_origin(view):
     via = transport_url(remote)
     os.environ["GIT_ALLOW_PROTOCOL"] = "http" if via != remote else ("file" if remote.startswith("/") else "https:ssh")
     target = via if via != remote else "origin"
+    fetch_env = None
     if via == remote and remote.startswith("https://github.com/") and git("remote", "get-url", "origin") != remote:
         # A previous session's global bridge include can outlive host logout.
-        os.environ["GIT_CONFIG_GLOBAL"] = "/dev/null"
-        require(git("remote", "get-url", "origin") == remote, "VM Git 配置重写了远端地址")
+        fetch_env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null")
+        require(git("remote", "get-url", "origin", env=fetch_env) == remote, "VM Git 配置重写了远端地址")
     git("-c", "fetch.pruneTags=false", "fetch", "--atomic", "--no-tags", "--no-prune-tags",
         "--no-recurse-submodules", "--no-write-fetch-head", "--prune", "--refmap=",
-        target, "+refs/heads/*:refs/remotes/origin/*", timeout=100,
+        target, "+refs/heads/*:refs/remotes/origin/*", timeout=100, env=fetch_env,
         error="获取失败，请检查宿主机 gh 登录、网络和 origin 权限")
     return "已获取 origin 最新分支，工作文件未修改"
 
@@ -252,13 +253,18 @@ def prove_fast_forward(via, ref, head):
     reason = "无法验证快进，请先获取远端并合并最新提交"
     chain = git("rev-list", "--ancestry-path", "--parents", "--reverse", "--topo-order",
                 old + ".." + head, error=reason)
+    sizes = subprocess.run(["git", "cat-file", "--batch-check=%(objectname) %(objectsize)"],
+                           input="".join(row[:40] + "\n" for row in chain.splitlines()),
+                           text=True, capture_output=True, timeout=25)
+    require(sizes.returncode == 0, reason)
+    weights = {oid: int(size) + 44 for oid, size in (line.split() for line in sizes.stdout.splitlines())}
     distance = {old: 0}
     route = {}
     for row in chain.splitlines():
         commit, *parents = row.split()
         parent = min((p for p in parents if p in distance), key=distance.get, default=None)
         if parent:
-            distance[commit] = distance[parent] + 1
+            distance[commit] = distance[parent] + weights[commit]
             route[commit] = parent
     require(head in route, reason)
     proof = bytearray()
