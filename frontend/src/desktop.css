@@ -176,3 +176,7 @@
 .insight .execution-location__row { margin-top: 3px; min-width: 0; color: var(--faint); font: 9px/1.25 var(--font-mono); }
 .insight .execution-location__row > span:first-child { flex: none; color: var(--accent); font-weight: 700; }
 .insight .execution-location__row > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.project-switch-dialog { margin: auto; color: var(--text); }
+.project-switch-dialog::backdrop { background: rgb(0 0 0 / 40%); }
+.project-switch-dialog .dialog__actions { flex-wrap: wrap; }

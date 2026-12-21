@@ -2,7 +2,7 @@
 //
 // Responsibilities:
 //   1. Spawn `nonoclaw --serve-http 127.0.0.1:<port>` as a child process
-//      (reused across window reloads; killed on app quit).
+//      (reused across window reloads; drained on app quit).
 //   2. Wait for the HTTP server to accept connections, then open a
 //      BrowserWindow pointed at it.
 //
@@ -275,7 +275,8 @@ function resolveNonoclawBin() {
 // ---------------------------------------------------------------------------
 let serverProc = null;
 let lastBackendExit = null;
-let shuttingDown = false;
+let mainWindow;
+let guardQuit;
 
 function startServer(port) {
   lastBackendExit = null;
@@ -338,13 +339,10 @@ function startServer(port) {
     const seeded = fs.existsSync(path.join(home, "settings.json"));
     console.log(`[desktop] settings.json seeded=${seeded}`);
   }
-  if (process.platform === "win32") env = { ...env, NONOCLAW_DESKTOP_PIPE: "1" };
   serverProc = spawn(bin, ["--serve-http", `127.0.0.1:${port}`, "--no-open"], {
     cwd,
-    env,
-    // Windows child.kill terminates immediately. Pipe EOF allows Rust to
-    // release the project VM before exiting on that platform.
-    stdio: [process.platform === "win32" ? "pipe" : "ignore", "pipe", "pipe"],
+    env: { ...env, NONOCLAW_DESKTOP_PIPE: "1" },
+    stdio: ["pipe", "pipe", "pipe"],
   });
 
   const forward = (buf) => process.stderr.write(`[nonoclaw] ${buf}`);
@@ -357,38 +355,9 @@ function startServer(port) {
     console.log(`[desktop] nonoclaw exited code=${code} signal=${signal}`);
     lastBackendExit = { code, signal, stderr: backendErrChunks.join("").slice(-4000) };
     serverProc = null;
-    if (shuttingDown) {
-      app.quit();
-      return;
-    }
-    // If the backend dies unexpectedly, close windows so the user notices
-    // instead of staring at a dead page. Skip during intentional shutdown.
-    if (!app.isQuittingForServerExit) {
-      for (const win of BrowserWindow.getAllWindows()) win.close();
-    }
   });
-
+  guardQuit = require("./quit.cjs")(serverProc, require("electron"), () => mainWindow);
   return serverProc;
-}
-
-function killServer() {
-  if (shuttingDown || !serverProc) return;
-  shuttingDown = true;
-  try {
-    if (process.platform === "win32") serverProc.stdin.end();
-    else serverProc.kill("SIGTERM");
-  } catch {
-    // already gone
-  }
-  // Allow in-flight guest startup and cleanup to drain before forced exit.
-  const proc = serverProc;
-  setTimeout(() => {
-    try {
-      if (proc && proc.exitCode === null) proc.kill("SIGKILL");
-    } catch {
-      // already gone
-    }
-  }, 150_000).unref();
 }
 
 // Poll until the port accepts TCP connections.
@@ -505,7 +474,10 @@ function createWindow(url) {
   const appOrigin = new URL(url).origin;
   const env = PORTABLE_ROOT ? portableBackendEnv(resolvePortableHome()) : backendEnv();
   const configHome = env.NONOCLAW_HOME || path.join(env.HOME || app.getPath("home"), ".nonoclaw");
-  require("./preferences/window.cjs")(win, appOrigin, resolveNonoclawBin(), env, configHome);
+  mainWindow = win;
+  win.once("closed", () => { mainWindow = null; });
+  if (process.platform !== "darwin") win.on("close", guardQuit);
+  win.canCloseSettings = require("./preferences/window.cjs")(win, appOrigin, resolveNonoclawBin(), env, configHome);
   win.webContents.on("will-navigate", (event, target) => {
     try {
       if (new URL(target).origin === appOrigin) return;
@@ -632,7 +604,6 @@ if (!gotLock) {
       await waitForServer(port, STARTUP_TIMEOUT_MS);
     } catch (err) {
       const { dialog } = require("electron");
-      killServer();
       dialog.showErrorBox(
         "NonoClaw",
         `后端服务启动失败：\n${err}\n\n可用环境变量 NONOCLAW_BIN 指定 nonoclaw 二进制路径。`,
@@ -656,8 +627,6 @@ if (!gotLock) {
   });
 
   app.on("before-quit", (event) => {
-    if (!serverProc) return;
-    event.preventDefault();
-    killServer();
+    guardQuit?.(event);
   });
 }

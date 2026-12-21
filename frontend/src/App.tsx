@@ -29,7 +29,12 @@ const WS_URL = `${WS_PROTO}://${window.location.host}/ws`;
 import type { AttachmentRef } from "./types";
 
 export default function App() {
-  const { send } = useWebSocket(WS_URL);
+  const { send, blockedSwitch, resolveSwitch } = useWebSocket(WS_URL);
+  const syncing = blockedSwitch?.type === "project_sync" && blockedSwitch.status === "syncing";
+  const switchDialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    if (blockedSwitch && !switchDialog.current?.open) switchDialog.current?.showModal();
+  }, [blockedSwitch]);
   const connectionStatus = useStore((s) => s.connectionStatus);
   const sessionId = useStore((s) => s.sessionId);
   const sessions = useStore((s) => s.sessions);
@@ -192,14 +197,14 @@ export default function App() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !e.defaultPrevented && !projectsOpen && !showSessionPicker && useStore.getState().agentRunning) {
+      if (e.key === "Escape" && !e.defaultPrevented && !blockedSwitch && !projectsOpen && !showSessionPicker && useStore.getState().agentRunning) {
         e.preventDefault();
         handleCancel();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleCancel, projectsOpen, showSessionPicker]);
+  }, [handleCancel, blockedSwitch, projectsOpen, showSessionPicker]);
 
   // Multi-model sequencing is owned by the run slice. The timer is scoped to
   // this mounted app and is cancelled on unmount or any session boundary.
@@ -519,10 +524,52 @@ export default function App() {
         </div>
       </div>
 
+      {blockedSwitch && (
+        <dialog ref={switchDialog} className="dialog project-switch-dialog"
+          aria-labelledby="switch-title" onCancel={event => {
+            if (syncing) event.preventDefault();
+            else resolveSwitch("cancel");
+          }}>
+          {blockedSwitch.type === "project_switch_blocked" ? (
+            <>
+              <div className="dialog__title" id="switch-title">停止任务并切换项目？</div>
+              <div className="dialog__body">
+                当前项目有 {blockedSwitch.active_runs} 个任务正在运行。切换会停止当前项目的所有任务，包括其他会话和后台任务。
+              </div>
+            </>
+          ) : syncing ? (
+            <div className="dialog__title" id="switch-title" role="status">正在同步 VM 文件，请稍候…</div>
+          ) : (
+            <>
+              <div className="dialog__title" id="switch-title" role="alert">VM 文件同步失败，项目未切换</div>
+              <div className="dialog__body">
+                强制切换可能导致 VM 中尚未同步的修改丢失。建议重新同步，或取消切换并检查当前项目。
+              </div>
+            </>
+          )}
+          <pre className="dialog__pre">目标项目　{blockedSwitch.path}</pre>
+          {!syncing && (
+            <div className="dialog__actions">
+              {blockedSwitch.type === "project_switch_blocked" ? (
+                <>
+                  <button className="btn btn--ghost" onClick={() => resolveSwitch("cancel")}>留在当前项目</button>
+                  <button className="btn btn--danger" onClick={() => resolveSwitch("stop")}>停止任务并切换</button>
+                </>
+              ) : (
+                <>
+                  <button className="btn btn--ghost" onClick={() => resolveSwitch("cancel")}>取消切换</button>
+                  <button className="btn btn--danger" onClick={() => resolveSwitch("force-sync")}>强制切换</button>
+                  <button className="btn btn--primary" onClick={() => resolveSwitch("retry")}>重新同步</button>
+                </>
+              )}
+            </div>
+          )}
+        </dialog>
+      )}
       {projectsOpen && (
         <div className="dialog-overlay top" onClick={() => setProjectsOpen(false)}>
           <div className="dialog" role="dialog" aria-label="切换项目" onClick={e => e.stopPropagation()}>
-            <ProjectTree projects={projects} activePath={projectPath} busy={agentRunning || compacting}
+            <ProjectTree projects={projects} activePath={projectPath}
               send={message => {
                 send(message);
                 if (message.type === "switch_project") setProjectsOpen(false);

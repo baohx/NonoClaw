@@ -648,6 +648,10 @@ export interface ProjectsListMsg {
   projects: RegisteredProject[];
 }
 
+export type ProjectSwitchNotice =
+  | { type: "project_switch_blocked"; path: string; active_runs: number }
+  | { type: "project_sync"; path: string; status: "syncing" | "failed" | "completed" };
+
 export type ServerMsg =
   | EventMsg
   | PermissionRequired
@@ -665,7 +669,8 @@ export type ServerMsg =
   | SystemProbeMsg
   | GitShowMsg
   | ModelsHealthMsg
-  | ProjectsListMsg;
+  | ProjectsListMsg
+  | ProjectSwitchNotice;
 
 // ── Browser → Server messages ─────────────────────────────────────────────
 
@@ -746,6 +751,8 @@ export interface SwitchProjectRequest {
   path: string;
   /** Cancel every active run before switching. */
   force?: boolean;
+  /** Leave unsynced VM edits for recovery. Does not cancel active runs. */
+  force_sync?: boolean;
 }
 
 export interface ListProjectsRequest {

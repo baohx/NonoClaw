@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { breathController } from "./breath";
 import { clearMobileAccessToken, getBrowserAccessToken, sanitizeBrowserText, setBrowserHistoryRedaction, setMobileAccessToken } from "./security";
 import { useStore } from "./store";
 import { acceptScopedEnvelope } from "./store/transitions";
 import { traceEntryFromEvent, traceTerminalEntry } from "./trace";
-import type { ClientMsg, ScopedSubagentEvent, ServerMsg } from "./types";
+import type { ClientMsg, ProjectSwitchNotice, ScopedSubagentEvent, ServerMsg, SwitchProjectRequest } from "./types";
 
 const RECONNECT_DELAY_MS = 500;
 const MAX_RECONNECT_DELAY_MS = 10_000;
@@ -33,16 +33,20 @@ function websocketUrl(url: string): string {
   return `${url}?${query.toString()}`;
 }
 
-/** Module-level mirror of the hook's runtime so non-hook code (server-error
- * retries) can reach the live socket. Single mounted hook owns this at a
- * time, matching the single-connection design. */
-const socketRuntimeRef: { current: SocketRuntime | null } = { current: null };
+type SwitchAction = "cancel" | "stop" | "retry" | "force-sync";
 
-/** Path of the most recent switch_project send, used to retry with force
- * after a run-gate rejection. */
-let lastSwitchProjectPath: string | null = null;
+export function switchResponse(notice: ProjectSwitchNotice, action: SwitchAction): SwitchProjectRequest | null {
+  const request = { type: "switch_project", path: notice.path } as const;
+  if (notice.type === "project_switch_blocked") {
+    return action === "stop" ? { ...request, force: true } : null;
+  }
+  if (notice.status !== "failed") return null;
+  if (action === "retry") return request;
+  return action === "force-sync" ? { ...request, force_sync: true } : null;
+}
 
 export function useWebSocket(url: string) {
+  const [blockedSwitch, setBlockedSwitch] = useState<(ProjectSwitchNotice & { socket: WebSocket }) | null>(null);
   const runtimeRef = useRef<SocketRuntime>({
     socket: null,
     reconnectTimer: null,
@@ -63,6 +67,7 @@ export function useWebSocket(url: string) {
       runtime.reconnectTimer = null;
     }
 
+    setBlockedSwitch(null);
     runtime.opening = true;
     const generation = useStore.getState().beginConnection();
     breathController.consumeConnection("connecting");
@@ -125,7 +130,14 @@ export function useWebSocket(url: string) {
             || generation !== useStore.getState().connectionGeneration) return;
           latest.lastMessageAt = Date.now();
           try {
-            dispatchServerMessage(JSON.parse(event.data as string) as ServerMsg);
+            const message = JSON.parse(event.data as string) as ServerMsg;
+            if (message.type === "project_switch_blocked" || message.type === "project_sync") {
+              setBlockedSwitch(message.type === "project_sync" && message.status === "completed"
+                ? null : { ...message, socket });
+              return;
+            }
+            if (message.type === "error" && message.operation === "switch_project") setBlockedSwitch(null);
+            dispatchServerMessage(message);
           } catch {
             // Never echo malformed frames: they may contain prompts, credentials,
             // attachment data, or unsafe upstream errors.
@@ -138,6 +150,7 @@ export function useWebSocket(url: string) {
           if (!latest.mounted || latest.socket !== socket
             || !useStore.getState().markDisconnected(generation)) return;
           latest.socket = null;
+          setBlockedSwitch(null);
           breathController.consumeConnection("disconnected");
           if (latest.reconnectTimer) return;
           const delay = latest.reconnectDelay;
@@ -192,7 +205,6 @@ export function useWebSocket(url: string) {
       const mode = useStore.getState().harnessMode;
       if (mode) message = { ...message, harness_mode: mode };
     }
-    if (message.type === "switch_project") lastSwitchProjectPath = message.path;
     const runtime = runtimeRef.current;
     const socket = runtime.socket;
     const healthy = !!socket
@@ -211,7 +223,6 @@ export function useWebSocket(url: string) {
   useEffect(() => {
     const runtime = runtimeRef.current;
     runtime.mounted = true;
-    socketRuntimeRef.current = runtime;
     connect();
 
     const onVisibility = () => {
@@ -228,7 +239,6 @@ export function useWebSocket(url: string) {
       const current = runtimeRef.current;
       current.mounted = false;
       current.opening = false;
-      if (socketRuntimeRef.current === current) socketRuntimeRef.current = null;
       document.removeEventListener("visibilitychange", onVisibility);
       if (current.reconnectTimer) clearTimeout(current.reconnectTimer);
       current.reconnectTimer = null;
@@ -245,7 +255,18 @@ export function useWebSocket(url: string) {
     };
   }, [connect, forceReconnect]);
 
-  return { send, forceReconnect };
+  function resolveSwitch(action: SwitchAction) {
+    setBlockedSwitch(null);
+    if (!blockedSwitch) return;
+    const request = switchResponse(blockedSwitch, action);
+    if (!request) return;
+    // Never queue destructive confirmation for replay after reconnecting.
+    const { socket } = blockedSwitch;
+    if (runtimeRef.current.socket !== socket || socket.readyState !== WebSocket.OPEN) return;
+    socket.send(JSON.stringify(request));
+  }
+
+  return { send, forceReconnect, blockedSwitch, resolveSwitch };
 }
 
 export function supportsProtocol(version: number | undefined): boolean {
@@ -559,6 +580,9 @@ export function dispatchServerMessage(message: ServerMsg): void {
       break;
     }
     case "error": {
+      // Another client switched projects. The server closes this stale
+      // connection and onclose reconnects to the new project.
+      if (message.operation === "project_context_changed" && !message.run_id) break;
       if (!acceptRunMessage(message, message.run_id !== undefined)) break;
       const safeMessage = sanitizeBrowserText(message.message || "operation failed");
       const setupFailed = !state.activeRunId && (
@@ -588,41 +612,6 @@ export function dispatchServerMessage(message: ServerMsg): void {
         role: "system",
         content: `Error: ${safeMessage}`,
       });
-      // A background run (AutoDream, REST, another tab) can gate a project
-      // switch even when this session looks idle. The server offers a force
-      // path that cancels those runs; confirm once and retry with force.
-      if (
-        message.operation === "switch_project"
-        && message.message === "cannot switch project while a run is active"
-      ) {
-        if (window.confirm("A background run is active. Cancel it and switch projects?")) {
-          if (lastSwitchProjectPath) {
-            useStore.getState().enqueueOutbound({
-              type: "switch_project",
-              path: lastSwitchProjectPath,
-              force: true,
-            });
-            flushOutboundQueue();
-          }
-        }
-      }
-      break;
-    }
-  }
-}
-
-/** Send every queued outbound message on the live socket. Called after
- * enqueueing mid-connection (the queue otherwise only drains on open). */
-function flushOutboundQueue(): void {
-  const runtime = socketRuntimeRef.current;
-  const socket = runtime?.socket;
-  if (!socket || socket.readyState !== WebSocket.OPEN) return;
-  for (const entry of [...useStore.getState().outboundQueue]) {
-    try {
-      socket.send(JSON.stringify(entry.message));
-      useStore.getState().acknowledgeOutbound(entry.id);
-    } catch {
-      try { socket.close(); } catch {}
       break;
     }
   }

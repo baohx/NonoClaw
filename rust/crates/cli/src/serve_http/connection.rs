@@ -2748,45 +2748,9 @@ async fn handle_ws(
                 // Run startup and project replacement share this gate. Once it
                 // is held, a global active-run check cannot race with a new
                 // WS, REST, or AutoDream run acquiring its session lease.
-                let Some((project_transition, _)) = socket.lock_project().await else {
+                let Some((project_transition, current_project)) = socket.lock_project().await else {
                     continue;
                 };
-                if state.session_hub.has_active_runs().await {
-                    if !force {
-                        drop(project_transition);
-                        socket
-                            .send_current(safe_error(
-                                ErrorCode::InvalidRequest,
-                                "cannot switch project while a run is active",
-                                false,
-                                "switch_project",
-                            ))
-                            .await;
-                        continue;
-                    }
-                    // The user confirmed the switch: cancel every active run
-                    // and wait for the leases to drain (bounded), then fall
-                    // through to the regular replacement below. The transition
-                    // lock stays held, so no new run can start meanwhile.
-                    if let Err(active) = state
-                        .session_hub
-                        .cancel_all_runs_and_wait("switching projects")
-                        .await
-                    {
-                        drop(project_transition);
-                        socket
-                            .send_current(safe_error(
-                                ErrorCode::InvalidRequest,
-                                format!("cannot switch project: {active} run(s) still cancelling"),
-                                true,
-                                "switch_project",
-                            ))
-                            .await;
-                        continue;
-                    }
-                }
-
-                let current_project = state.project();
                 // Accept both slash styles without byte-slicing arbitrary
                 // UTF-8 input. Relative paths resolve against one cwd snapshot.
                 let has_drive_prefix = path.as_bytes().get(1) == Some(&b':');
@@ -2812,6 +2776,20 @@ async fn handle_ws(
                         .await;
                     continue;
                 };
+
+                if resolved == current_project.cwd() {
+                    continue;
+                }
+                if !force {
+                    let active_runs = state.session_hub.active_run_count().await;
+                    if active_runs > 0 {
+                        drop(project_transition);
+                        socket
+                            .send_current(ServerMsg::ProjectSwitchBlocked { path, active_runs })
+                            .await;
+                        continue;
+                    }
+                }
 
                 // Fully prepare config, skills, and upload storage before
                 // changing any globally visible project pointer.
@@ -2882,6 +2860,27 @@ async fn handle_ws(
                     }
                 };
                 let sid = handle.session.id().to_string();
+
+                // Only stop work once the destination is ready. Keep the
+                // transition gate until publication so no run can start.
+                if force {
+                    if let Err(active) = state
+                        .session_hub
+                        .cancel_all_runs_and_wait("switching projects")
+                        .await
+                    {
+                        drop(project_transition);
+                        socket
+                            .send_current(safe_error(
+                                ErrorCode::InvalidRequest,
+                                format!("仍有 {active} 个任务正在停止，项目未切换，请稍后重试"),
+                                true,
+                                "switch_project",
+                            ))
+                            .await;
+                        continue;
+                    }
+                }
 
                 // Persist old-project metadata, then swap every project-scoped
                 // input atomically and load metadata from the new project.
@@ -3800,6 +3799,10 @@ mod characterization_tests {
                 sha: "abc".into(),
                 output: "patch".into(),
             },
+            ServerMsg::ProjectSwitchBlocked {
+                path: "/other".into(),
+                active_runs: 2,
+            },
         ];
         let tags: Vec<_> = messages
             .into_iter()
@@ -3825,7 +3828,8 @@ mod characterization_tests {
                 "file_tree",
                 "system_probe",
                 "project_info",
-                "git_show"
+                "git_show",
+                "project_switch_blocked"
             ]
         );
     }

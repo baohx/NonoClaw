@@ -309,6 +309,11 @@ pub(super) enum ServerMsg {
     ModelsHealth {
         results: Vec<ModelHealthEntry>,
     },
+    /// Only the requesting socket may confirm cancellation and retry.
+    ProjectSwitchBlocked {
+        path: String,
+        active_runs: usize,
+    },
     /// The full project registry, returned for `list_projects` and after any
     /// add/remove so every client stays in sync.
     ProjectsList {
