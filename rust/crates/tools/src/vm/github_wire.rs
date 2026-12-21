@@ -33,7 +33,11 @@ pub(super) fn authorize(
                 return None;
             };
             let old = check_update(body, branch, sha)?;
-            if !old.bytes().all(|b| b == b'0') && ancestor.as_deref() != Some(old) {
+            if old
+                != ancestor
+                    .as_deref()
+                    .unwrap_or("0000000000000000000000000000000000000000")
+            {
                 return None;
             }
             Some("git-receive-pack")
@@ -222,6 +226,7 @@ mod tests {
             ancestor: Some("b".repeat(40)),
         };
         assert!(post(&approved, update.as_bytes()).is_some());
+        assert!(post(&approved, body.as_bytes()).is_none());
         assert!(post(
             &approved,
             update.replace(&"b".repeat(40), &"c".repeat(40)).as_bytes()

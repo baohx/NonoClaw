@@ -114,11 +114,18 @@ class Transport(unittest.TestCase):
             old = head
             git("commit", "-qm", "second", "--allow-empty")
             git("commit", "-qm", "third", "--allow-empty")
+            long_side = git("rev-parse", "HEAD")
+            tree = git("rev-parse", "HEAD^{tree}")
+            short_side = git("commit-tree", tree, "-p", old, "-m", "short")
+            merge = git("commit-tree", tree, "-p", long_side, "-p", short_side, "-m", "merge")
+            git("reset", "--soft", merge)
             view = action("inspect")
             head = view["head"]
             action("push", version=view["version"], remote=REMOTE, branch="main", sha=head)
             self.assertEqual(git("--git-dir", str(remote), "rev-parse", "main"), head)
             self.assertTrue(server.proof.endswith(old.encode()))
+            self.assertIn(git("cat-file", "commit", short_side).encode(), server.proof)
+            self.assertNotIn(git("cat-file", "commit", long_side).encode(), server.proof)
             self.assertIn(git("cat-file", "commit", head).encode(), server.proof)
             git("reset", "--soft", old)
             git("commit", "-qm", "diverged", "--allow-empty")

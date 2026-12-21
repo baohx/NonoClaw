@@ -50,6 +50,10 @@ def fetch_origin(view):
     via = transport_url(remote)
     os.environ["GIT_ALLOW_PROTOCOL"] = "http" if via != remote else ("file" if remote.startswith("/") else "https:ssh")
     target = via if via != remote else "origin"
+    if via == remote and remote.startswith("https://github.com/") and git("remote", "get-url", "origin") != remote:
+        # A previous session's global bridge include can outlive host logout.
+        os.environ["GIT_CONFIG_GLOBAL"] = "/dev/null"
+        require(git("remote", "get-url", "origin") == remote, "VM Git 配置重写了远端地址")
     git("-c", "fetch.pruneTags=false", "fetch", "--atomic", "--no-tags", "--no-prune-tags",
         "--no-recurse-submodules", "--no-write-fetch-head", "--prune", "--refmap=",
         target, "+refs/heads/*:refs/remotes/origin/*", timeout=100,
@@ -246,17 +250,23 @@ def prove_fast_forward(via, ref, head):
     if old == head:
         return
     reason = "无法验证快进，请先获取远端并合并最新提交"
-    chain = git("rev-list", "--ancestry-path", "--topo-order", old + ".." + head, error=reason)
-    valid = set(chain.splitlines())
-    require(head in valid, reason)
-    valid.add(old)
+    chain = git("rev-list", "--ancestry-path", "--parents", "--reverse", "--topo-order",
+                old + ".." + head, error=reason)
+    distance = {old: 0}
+    route = {}
+    for row in chain.splitlines():
+        commit, *parents = row.split()
+        parent = min((p for p in parents if p in distance), key=distance.get, default=None)
+        if parent:
+            distance[commit] = distance[parent] + 1
+            route[commit] = parent
+    require(head in route, reason)
     proof = bytearray()
     current = head
     with subprocess.Popen(["git", "cat-file", "--batch"], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as batch:
         try:
             while current != old:
-                valid.remove(current)
                 batch.stdin.write(current.encode() + b"\n")
                 batch.stdin.flush()
                 info = batch.stdout.readline().split()
@@ -265,9 +275,7 @@ def prove_fast_forward(via, ref, head):
                 require(len(proof) + size + 44 <= 16 * 1024 * 1024, "提交历史过大，请分批推送")
                 raw = batch.stdout.read(size)
                 require(batch.stdout.read(1) == b"\n", reason)
-                parents = re.findall(rb"^parent ([0-9a-f]{40})$", raw.partition(b"\n\n")[0], re.M)
-                current = next((x.decode() for x in parents if x.decode() in valid), None)
-                require(current, reason)
+                current = route[current]
                 proof.extend(size.to_bytes(4, "big") + raw + current.encode())
         finally:
             batch.stdin.close()

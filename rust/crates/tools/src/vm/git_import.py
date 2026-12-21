@@ -123,7 +123,10 @@ def import_repo(action):
                     source = transport_url(source)
                     env["GIT_ALLOW_PROTOCOL"] = "http"
                 elif run("ls-remote", "--get-url", source).strip() != source.encode():
-                    raise ValueError("VM Git 配置重写了远端地址，已取消迁移")
+                    if source.startswith("https://github.com/"):
+                        env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+                    if run("ls-remote", "--get-url", source).strip() != source.encode():
+                        raise ValueError("VM Git 配置重写了远端地址，已取消迁移")
                 run("clone", "--no-local", "--template=", "--mirror" if bundle else "--bare", "--",
                     source, metadata, error="无法导入，请检查完整 bundle 或宿主机 gh 登录及仓库权限")
                 run("config", "--remove-section", "remote.origin")
