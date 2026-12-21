@@ -4,7 +4,7 @@ import { clearMobileAccessToken, getBrowserAccessToken, sanitizeBrowserText, set
 import { useStore } from "./store";
 import { acceptScopedEnvelope } from "./store/transitions";
 import { traceEntryFromEvent, traceTerminalEntry } from "./trace";
-import type { ClientMsg, ProjectSwitchNotice, ScopedSubagentEvent, ServerMsg, SwitchProjectRequest } from "./types";
+import type { ClientMsg, GitResult, ProjectSwitchNotice, ScopedSubagentEvent, ServerMsg, SwitchProjectRequest } from "./types";
 
 const RECONNECT_DELAY_MS = 500;
 const MAX_RECONNECT_DELAY_MS = 10_000;
@@ -14,6 +14,7 @@ const SUPPORTED_PROTOCOL_VERSION = 1;
 
 interface SocketRuntime {
   socket: WebSocket | null;
+  gitPending?: { cwd: string; finish: (result: GitResult) => void };
   reconnectTimer: ReturnType<typeof setTimeout> | null;
   reconnectDelay: number;
   mounted: boolean;
@@ -43,6 +44,13 @@ export function switchResponse(notice: ProjectSwitchNotice, action: SwitchAction
   if (notice.status !== "failed") return null;
   if (action === "retry") return request;
   return action === "force-sync" ? { ...request, force_sync: true } : null;
+}
+
+function interruptGit(runtime: SocketRuntime) {
+  const pending = runtime.gitPending;
+  runtime.gitPending = undefined;
+  if (pending) pending.finish({ type: "git_result", cwd: pending.cwd, ok: false, view: null,
+    message: "连接中断，操作结果未知。请先同步检查，确认状态后再操作。" });
 }
 
 export function useWebSocket(url: string) {
@@ -131,6 +139,16 @@ export function useWebSocket(url: string) {
           latest.lastMessageAt = Date.now();
           try {
             const message = JSON.parse(event.data as string) as ServerMsg;
+            const pending = latest.gitPending;
+            if (message.type === "git_result" || (message.type === "error" && message.operation === "git_action")) {
+              if (!pending || (message.type === "git_result" && pending.cwd !== message.cwd)) return;
+              latest.gitPending = undefined;
+              pending.finish(message.type === "git_result" ? message : {
+                type: "git_result", cwd: pending.cwd, ok: false, view: null, message: message.message,
+              });
+              socket.send(JSON.stringify({ type: "git_refresh" }));
+              return;
+            }
             if (message.type === "project_switch_blocked" || message.type === "project_sync") {
               setBlockedSwitch(message.type === "project_sync" && message.status === "completed"
                 ? null : { ...message, socket });
@@ -149,6 +167,7 @@ export function useWebSocket(url: string) {
           const latest = runtimeRef.current;
           if (!latest.mounted || latest.socket !== socket
             || !useStore.getState().markDisconnected(generation)) return;
+          interruptGit(latest);
           latest.socket = null;
           setBlockedSwitch(null);
           breathController.consumeConnection("disconnected");
@@ -194,13 +213,32 @@ export function useWebSocket(url: string) {
       runtime.reconnectTimer = null;
     }
     if (runtime.socket?.readyState === WebSocket.CONNECTING) return;
+    interruptGit(runtime);
     const previous = runtime.socket;
     runtime.socket = null;
     try { previous?.close(); } catch {}
     connect();
   }, [connect]);
 
+  // A write belongs to exactly one live connection. Losing its response
+  // requires inspecting the repository again, never replaying the command.
+  function gitAction(request: Extract<ClientMsg, { type: "git_action" }>): Promise<GitResult> {
+    const runtime = runtimeRef.current;
+    const socket = runtime.socket;
+    const state = useStore.getState();
+    if (runtime.gitPending || socket?.readyState !== WebSocket.OPEN || state.fileTreeRoot !== request.cwd
+      || state.projectInfo?.git?.source !== "vm") {
+      return Promise.resolve({ type: "git_result", cwd: request.cwd, ok: false, view: null,
+        message: "项目已切换、连接不可用或操作进行中，请稍后同步检查。" });
+    }
+    return new Promise((finish) => {
+      runtime.gitPending = { cwd: request.cwd, finish };
+      try { socket.send(JSON.stringify(request)); } catch { interruptGit(runtime); }
+    });
+  }
+
   const send = useCallback((message: ClientMsg) => {
+    if (message.type === "git_action") return;
     if (message.type === "run") {
       const mode = useStore.getState().harnessMode;
       if (mode) message = { ...message, harness_mode: mode };
@@ -209,7 +247,7 @@ export function useWebSocket(url: string) {
     const socket = runtime.socket;
     const healthy = !!socket
       && socket.readyState === WebSocket.OPEN
-      && (message.type === "git_show" || message.type === "git_refresh" || Date.now() - runtime.lastMessageAt < STALE_AFTER_MS);
+      && (runtime.gitPending || message.type === "git_show" || message.type === "git_refresh" || Date.now() - runtime.lastMessageAt < STALE_AFTER_MS);
     if (healthy) {
       try {
         socket.send(JSON.stringify(message));
@@ -235,12 +273,13 @@ export function useWebSocket(url: string) {
       const stale = !current.socket
         || current.socket.readyState !== WebSocket.OPEN
         || Date.now() - current.lastMessageAt > FOREGROUND_STALE_AFTER_MS;
-      if (stale) forceReconnect();
+      if (stale && !current.gitPending) forceReconnect();
     };
     document.addEventListener("visibilitychange", onVisibility);
 
     return () => {
       const current = runtimeRef.current;
+      interruptGit(current);
       current.mounted = false;
       current.opening = false;
       document.removeEventListener("visibilitychange", onVisibility);
@@ -270,7 +309,7 @@ export function useWebSocket(url: string) {
     socket.send(JSON.stringify(request));
   }
 
-  return { send, forceReconnect, blockedSwitch, resolveSwitch };
+  return { send, gitAction, forceReconnect, blockedSwitch, resolveSwitch };
 }
 
 export function supportsProtocol(version: number | undefined): boolean {

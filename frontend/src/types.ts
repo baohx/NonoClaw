@@ -452,6 +452,33 @@ export interface CommitInfo {
   date: string;
   subject: string;
 }
+export type GitAction =
+  | { kind: "inspect" }
+  | { kind: "connect"; version: string; remote: string }
+  | { kind: "stage" | "unstage"; version: string; paths: string[] }
+  | { kind: "commit"; version: string; message: string; name: string; email: string }
+  | { kind: "push"; version: string }
+  | { kind: "import"; source: string; branch: string; remote: string }
+  | { kind: "init"; branch: string; remote: string };
+
+export interface GitView {
+  version: string;
+  branch: string;
+  head: string;
+  remote: string;
+  files: { path: string; x: string; y: string }[];
+  name: string;
+  email: string;
+}
+
+export interface GitResult {
+  type: "git_result";
+  cwd: string;
+  ok: boolean;
+  message: string;
+  view: GitView | null;
+}
+
 export interface GitInfo {
   source: "vm" | "host";
   state: "ready" | "unavailable" | "no_repo";
@@ -657,6 +684,7 @@ export type ProjectSwitchNotice =
   | { type: "project_sync"; path: string; status: "syncing" | "failed" | "completed" };
 
 export type ServerMsg =
+  | GitResult
   | EventMsg
   | PermissionRequired
   | QuestionRequired
@@ -801,6 +829,7 @@ export interface ModelsHealthMsg {
 }
 
 export type ClientMsg =
+  | { type: "git_action"; cwd: string; action: GitAction }
   | RunRequest
   | CancelRequest
   | ClearRequest

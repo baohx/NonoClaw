@@ -29,7 +29,7 @@ const WS_URL = `${WS_PROTO}://${window.location.host}/ws`;
 import type { AttachmentRef } from "./types";
 
 export default function App() {
-  const { send, blockedSwitch, resolveSwitch } = useWebSocket(WS_URL);
+  const { send, gitAction, blockedSwitch, resolveSwitch } = useWebSocket(WS_URL);
   const syncing = blockedSwitch?.type === "project_sync" && blockedSwitch.status === "syncing";
   const switchDialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
@@ -482,6 +482,7 @@ export default function App() {
                 <GitPane
                   key={projectPath}
                   git={projectInfo?.git ?? null}
+                  onAction={(action) => gitAction({ type: "git_action", cwd: projectPath, action })}
                   onRefresh={() => send({ type: "git_refresh" })}
                   onShow={(sha) => send({ type: "git_show", sha })}
                   collapsed={!railSections.git}

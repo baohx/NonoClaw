@@ -1724,6 +1724,25 @@ async fn handle_ws(
                 );
                 socket.send(ServerMsg::ModelsHealth { results }).await;
             }
+            ClientMsg::GitAction { cwd, action } => {
+                use nonoclaw_tools::vm::git_action::{self, Outcome};
+                let Some((transition, project)) = socket.lock_project().await else {
+                    continue;
+                };
+                let result = if !expose_remote_token {
+                    Outcome::failed("请在本机桌面或本机浏览器操作 VM Git")
+                } else if cwd != nonoclaw_core::display_path(project.cwd()) {
+                    Outcome::failed("项目已切换，请刷新")
+                } else if state.session_hub.active_run_count().await != 0 {
+                    Outcome::failed("请等待当前任务结束后再进行 Git 操作")
+                } else {
+                    git_action::apply(project.cwd(), action).await
+                };
+                drop(transition);
+                socket
+                    .send_current(ServerMsg::GitResult { cwd, result })
+                    .await;
+            }
             ClientMsg::GitRefresh => {
                 let Some((project_transition, project)) = socket.lock_project().await else {
                     continue;
@@ -3602,6 +3621,7 @@ mod characterization_tests {
             ClientMsg::QuestionAnswer { .. } => "question_answer",
             ClientMsg::FileTree => "file_tree",
             ClientMsg::OpenFile { .. } => "open_file",
+            ClientMsg::GitAction { .. } => "git_action",
             ClientMsg::GitRefresh => "git_refresh",
             ClientMsg::ProjectInfoRefresh => "project_info_refresh",
             ClientMsg::ModelsHealthCheck => "models_health_check",
@@ -3646,6 +3666,10 @@ mod characterization_tests {
             (
                 r#"{"type":"open_file","path":"src/main.rs","force_code":true}"#,
                 "open_file",
+            ),
+            (
+                r#"{"type":"git_action","cwd":"/one","action":{"kind":"inspect"}}"#,
+                "git_action",
             ),
             (r#"{"type":"git_refresh"}"#, "git_refresh"),
             (r#"{"type":"project_info_refresh"}"#, "project_info_refresh"),

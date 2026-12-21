@@ -66,6 +66,10 @@ pub(super) enum ClientMsg {
         #[serde(default)]
         force_code: bool,
     },
+    GitAction {
+        cwd: String,
+        action: nonoclaw_tools::vm::git_action::Action,
+    },
     GitRefresh,
     ProjectInfoRefresh,
     /// Probe every conversation model with a minimal liveness request
@@ -310,6 +314,11 @@ pub(super) enum ServerMsg {
     },
     SystemProbe {
         system: nonoclaw_engine::RuntimeProbeReport,
+    },
+    GitResult {
+        cwd: String,
+        #[serde(flatten)]
+        result: nonoclaw_tools::vm::git_action::Outcome,
     },
     GitStatus {
         cwd: String,
@@ -1089,6 +1098,7 @@ mod tests {
             ClientMsg::QuestionAnswer { .. } => "question_answer",
             ClientMsg::FileTree => "file_tree",
             ClientMsg::OpenFile { .. } => "open_file",
+            ClientMsg::GitAction { .. } => "git_action",
             ClientMsg::GitRefresh => "git_refresh",
             ClientMsg::ProjectInfoRefresh => "project_info_refresh",
             ClientMsg::ModelsHealthCheck => "models_health_check",
@@ -1153,6 +1163,10 @@ mod tests {
             (
                 r#"{"type":"open_file","path":"src/main.rs","force_code":true}"#,
                 "open_file",
+            ),
+            (
+                r#"{"type":"git_action","cwd":"/one","action":{"kind":"inspect"}}"#,
+                "git_action",
             ),
             (r#"{"type":"git_refresh"}"#, "git_refresh"),
             (r#"{"type":"project_info_refresh"}"#, "project_info_refresh"),
