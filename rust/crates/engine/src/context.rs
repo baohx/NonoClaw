@@ -44,42 +44,49 @@ pub async fn get_system_context_with_limit(cwd: &Path, max_chars: usize) -> Syst
     if max_chars == 0 {
         return SystemContext::default();
     }
-    let (branch, status, log, user) = tokio::join!(
-        git_out(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]),
-        git_out(cwd, &["status"]),
-        git_out(cwd, &["log", "--oneline", "-5"]),
-        git_out(cwd, &["config", "user.name"]),
-    );
-
-    let mut summary = String::new();
-    if !branch.is_empty() {
-        summary.push_str(&format!("Current branch: {branch}\n"));
-    }
-    if !user.is_empty() {
-        summary.push_str(&format!("Git user: {user}\n"));
-    }
-    if !status.is_empty() {
-        let status = truncate_chars(status.trim(), GIT_STATUS_MAX.min(max_chars));
-        summary.push_str(&format!("Git status:\n{status}\n"));
-    }
-    if !log.is_empty() {
-        summary.push_str("Recent commits:\n");
-        summary.push_str(log.trim());
-        summary.push('\n');
+    use nonoclaw_tools::vm::git::{self, State};
+    let git = git::snapshot(cwd).await;
+    let mut summary = format!("Git source: {}\n", git.source);
+    match git.state {
+        State::Unavailable => summary.push_str(
+            "Git status unavailable. Do not infer a clean tree or use another repository.",
+        ),
+        State::NoRepo => summary.push_str("No Git repository in this workspace."),
+        State::Ready => {
+            if let Some(branch) = git.branch {
+                summary.push_str(&format!("Current branch: {branch}\n"));
+            }
+            summary.push_str(&format!(
+                "HEAD: {}\n",
+                git.head.as_deref().unwrap_or("(no commits)")
+            ));
+            if let Some(upstream) = git.upstream {
+                summary.push_str(&format!(
+                    "Upstream: {upstream} (+{} -{})\n",
+                    git.ahead, git.behind
+                ));
+            }
+            if let Some(user) = git.user {
+                summary.push_str(&format!("Git user: {user}\n"));
+            }
+            if git.changes.is_empty() {
+                summary.push_str("Git status: clean\n");
+            } else {
+                summary.push_str(&format!(
+                    "Git status (index/worktree):\n{}\n",
+                    truncate_chars(git.changes.trim_end(), GIT_STATUS_MAX.min(max_chars))
+                ));
+            }
+            if !git.recent_commits.is_empty() {
+                summary.push_str("Recent commits:\n");
+            }
+            for c in git.recent_commits.iter().take(5) {
+                summary.push_str(&format!("{} {}\n", &c.sha[..8], c.subject));
+            }
+        }
     }
     SystemContext {
         git_summary: hard_limit_chars(&summary, max_chars),
-    }
-}
-
-async fn git_out(cwd: &Path, args: &[&str]) -> String {
-    let mut cmd = tokio::process::Command::new("git");
-    cmd.arg("-C").arg(cwd).args(args);
-    cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::null());
-    match cmd.output().await {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
-        _ => String::new(),
     }
 }
 

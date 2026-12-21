@@ -99,9 +99,11 @@ across sessions. QEMU is the default (Linux KVM, macOS HVF). Firecracker is opti
         if !instance_name_ok(&name) {
             return Err(Error::Other("invalid VM name".into()));
         }
-        if action == "stop" && name == "default" {
-            super::desktop_sync(cwd, true).await;
-        }
+        let _transfer = if action == "stop" {
+            Some(super::workspace::TRANSFER.lock().await)
+        } else {
+            None
+        };
         let _guard = VM_LIFECYCLE_LOCK.lock().await;
         let _lock = if matches!(action.as_str(), "create" | "start" | "stop" | "destroy") {
             Some(migration::lock(cwd, &name)?)
@@ -201,6 +203,11 @@ across sessions. QEMU is the default (Linux KVM, macOS HVF). Firecracker is opti
                     .ok_or_else(|| Error::Other(format!("no VM instance named '{name}'")))?;
                 if foreign_guest_live(cwd, &inst) {
                     return Err(Error::Other("VM belongs to another project".into()));
+                }
+                if supervisor_owned_by(cwd, &name) {
+                    super::sync::flush(cwd, &inst, false)
+                        .await
+                        .map_err(|e| Error::Other(e.to_string()))?;
                 }
                 if super::backend::supervisor_process_up(cwd, &inst) {
                     retire_guest(cwd, &inst).await?;
@@ -371,34 +378,44 @@ async fn start_instance(cwd: &Path, mut inst: VmInstance) -> Result<ToolResult> 
     }
 }
 
-pub async fn release_project_vms(cwd: &Path) {
-    super::desktop_sync(cwd, true).await;
+pub async fn release_project_vms(cwd: &Path, force: bool) -> anyhow::Result<()> {
+    let _transfer = super::workspace::TRANSFER.lock().await;
     let _guard = VM_LIFECYCLE_LOCK.lock().await;
-    for record in instances_on_disk(cwd) {
-        let Ok(_lock) = migration::lock(cwd, &record.name) else {
-            continue;
-        };
-        let Some(mut inst) = load_instance(cwd, &record.name) else {
-            continue;
-        };
-        let running = matches!(record.state, VmState::Running | VmState::Starting);
-        let owns = super::backend::supervisor_owned_by(cwd, &inst.name);
-        if !owns {
-            continue;
-        }
-        if let Err(e) = retire_guest(cwd, &inst).await {
-            tracing::warn!(%e,"VM stop failed");
-            continue;
-        }
-        if running {
-            inst.state = VmState::Stopped;
-            inst.started_project = None;
-            inst.updated_at = chrono::Utc::now().timestamp();
-            if let Err(error) = save_instance(cwd, &inst) {
-                tracing::warn!(name = %inst.name, %error, "persisting stopped VM failed");
-            }
-        }
+    let mut guests = Vec::new();
+    let records = instances_on_disk(cwd);
+    if !force
+        && super::vm_mode()
+        && instance_dir(cwd, "default")
+            .join("sync-pending")
+            .try_exists()?
+        && !supervisor_owned_by(cwd, "default")
+    {
+        anyhow::bail!("VM recovery is still pending");
     }
+    if supervisor_owned_by(cwd, "default") && !records.iter().any(|i| i.name == "default") {
+        anyhow::bail!("cannot read active VM state");
+    }
+    for record in records {
+        if !supervisor_owned_by(cwd, &record.name) {
+            continue;
+        }
+        let lock = migration::lock(cwd, &record.name)?;
+        let inst =
+            load_instance(cwd, &record.name).ok_or_else(|| anyhow::anyhow!("VM state missing"))?;
+        if !supervisor_owned_by(cwd, &inst.name) {
+            continue;
+        }
+        super::sync::flush(cwd, &inst, force).await?;
+        guests.push((lock, inst));
+    }
+    for (_lock, mut inst) in guests {
+        retire_guest(cwd, &inst).await?;
+        inst.state = VmState::Stopped;
+        inst.started_project = None;
+        inst.updated_at = chrono::Utc::now().timestamp();
+        save_instance(cwd, &inst)?;
+    }
+    Ok(())
 }
 
 async fn retire_guest(cwd: &Path, inst: &VmInstance) -> Result<()> {
@@ -982,7 +999,15 @@ mod tests {
         write_supervisor_owner(&project, &name).unwrap();
         assert!(crate::vm::backend::supervisor_owned_by(&project, &name));
 
-        release_project_vms(&project).await;
+        // A dead supervisor cannot certify the isolated worktree. Keep
+        // ownership and recovery state until an explicit override.
+        let dir = instance_dir(&project, &name);
+        std::fs::write(dir.join("sync-v2.json"), b"{}").unwrap();
+        assert!(release_project_vms(&project, false).await.is_err());
+        assert!(supervisor_owned_by(&project, &name));
+        assert!(dir.join("sync-pending").exists());
+        release_project_vms(&project, true).await.unwrap();
+        assert!(dir.join("sync-pending").exists());
 
         let raw =
             std::fs::read_to_string(instance_dir(&project, &name).join("state.json")).unwrap();

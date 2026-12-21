@@ -983,22 +983,19 @@ pub async fn serve(
         Arc::clone(&state),
         stop.clone(),
     ));
-    let result = tokio::select! {
+    let _transition = tokio::select! {
         result = async { axum::serve(
             listener,
             app.into_make_service_with_connect_info::<SocketAddr>(),
-        ).await } => result,
-        signal = super::vm_lifecycle::shutdown_signal() => signal,
+        ).await } => {
+            let guard = state.vm_lifecycle.shutdown(&state, &stop, false).await?;
+            result?;
+            guard
+        },
+        result = super::vm_lifecycle::wait_for_shutdown(&state, &stop) => result?,
     };
-    let _transition = state.projects.lock_transition().await;
-    let _ = state
-        .session_hub
-        .cancel_all_runs_and_wait("server shutdown")
-        .await;
-    stop.cancel();
     watcher.await?;
     skills.await?;
-    result?;
     Ok(())
 }
 
@@ -1143,6 +1140,7 @@ async fn handle_ws(
     // exactly-once terminal is sent before Clear or a replacement run.
     let mut run_handle: Option<tokio::task::JoinHandle<()>> = None;
     let (initial_project, mut project_updates) = state.projects.snapshot_and_subscribe();
+    let mut failed_sync_target = None;
     let mut socket = ProjectSocket {
         state: &state,
         tx: &tx,
@@ -1725,6 +1723,19 @@ async fn handle_ws(
                     "models health check finished"
                 );
                 socket.send(ServerMsg::ModelsHealth { results }).await;
+            }
+            ClientMsg::GitRefresh => {
+                let Some((project_transition, project)) = socket.lock_project().await else {
+                    continue;
+                };
+                drop(project_transition);
+                let git = nonoclaw_tools::vm::git::snapshot(project.cwd()).await;
+                socket
+                    .send_current(ServerMsg::GitStatus {
+                        cwd: nonoclaw_core::display_path(project.cwd()),
+                        git,
+                    })
+                    .await;
             }
             ClientMsg::GitShow { sha } => {
                 let Some((project_transition, project)) = socket.lock_project().await else {
@@ -2744,11 +2755,18 @@ async fn handle_ws(
             }
 
             // ── Switch project working directory ──────────────────────
-            ClientMsg::SwitchProject { path, force } => {
+            ClientMsg::SwitchProject {
+                path,
+                force,
+                force_sync,
+            } => {
+                use super::protocol::SyncStatus;
+                let previous_failure = failed_sync_target.take();
                 // Run startup and project replacement share this gate. Once it
                 // is held, a global active-run check cannot race with a new
                 // WS, REST, or AutoDream run acquiring its session lease.
-                let Some((project_transition, current_project)) = socket.lock_project().await else {
+                let Some((project_transition, current_project)) = socket.lock_project().await
+                else {
                     continue;
                 };
                 // Accept both slash styles without byte-slicing arbitrary
@@ -2884,7 +2902,27 @@ async fn handle_ws(
 
                 // Persist old-project metadata, then swap every project-scoped
                 // input atomically and load metadata from the new project.
+                let notify = |status| ServerMsg::ProjectSync {
+                    path: path.clone(),
+                    status,
+                };
+                let force_sync =
+                    force_sync && !force && previous_failure.as_ref() == Some(&resolved);
+                if !socket.send_current(notify(SyncStatus::Syncing)).await {
+                    continue;
+                }
                 state.persist_pending_permissions().await;
+                if let Err(error) = state
+                    .vm_lifecycle
+                    .switch(&state, Arc::clone(&next), force_sync)
+                    .await
+                {
+                    tracing::warn!(%error, "VM sync blocked project switch");
+                    failed_sync_target = Some(resolved);
+                    drop(project_transition);
+                    socket.send_current(notify(SyncStatus::Failed)).await;
+                    continue;
+                }
                 state.pending_permissions.lock().await.clear();
                 state.pending_questions.lock().await.clear();
                 state.permission_meta.lock().await.clear();
@@ -2892,7 +2930,7 @@ async fn handle_ws(
                 *state.active_model.lock().await = selected_model.clone();
                 *state.permission_mode.lock().await = initial_permission_mode(next.config());
                 socket.generation = next.generation();
-                state.vm_lifecycle.switch(&state, Arc::clone(&next)).await;
+                socket.send_current(notify(SyncStatus::Completed)).await;
                 state.load_pending_permissions().await;
 
                 state
@@ -3564,6 +3602,7 @@ mod characterization_tests {
             ClientMsg::QuestionAnswer { .. } => "question_answer",
             ClientMsg::FileTree => "file_tree",
             ClientMsg::OpenFile { .. } => "open_file",
+            ClientMsg::GitRefresh => "git_refresh",
             ClientMsg::ProjectInfoRefresh => "project_info_refresh",
             ClientMsg::ModelsHealthCheck => "models_health_check",
             ClientMsg::GitShow { .. } => "git_show",
@@ -3608,6 +3647,7 @@ mod characterization_tests {
                 r#"{"type":"open_file","path":"src/main.rs","force_code":true}"#,
                 "open_file",
             ),
+            (r#"{"type":"git_refresh"}"#, "git_refresh"),
             (r#"{"type":"project_info_refresh"}"#, "project_info_refresh"),
             (r#"{"type":"models_health_check"}"#, "models_health_check"),
             (r#"{"type":"git_show","sha":"abc123"}"#, "git_show"),
@@ -3799,6 +3839,10 @@ mod characterization_tests {
                 sha: "abc".into(),
                 output: "patch".into(),
             },
+            ServerMsg::ProjectSync {
+                path: "/other".into(),
+                status: super::super::protocol::SyncStatus::Failed,
+            },
             ServerMsg::ProjectSwitchBlocked {
                 path: "/other".into(),
                 active_runs: 2,
@@ -3829,6 +3873,7 @@ mod characterization_tests {
                 "system_probe",
                 "project_info",
                 "git_show",
+                "project_sync",
                 "project_switch_blocked"
             ]
         );

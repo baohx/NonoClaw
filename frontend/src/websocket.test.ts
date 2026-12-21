@@ -1,6 +1,6 @@
 import { useStore } from "./store.ts";
 import { discardPendingDeltas, dispatchServerMessage, switchResponse } from "./websocket.ts";
-import type { ServerMsg } from "./types.ts";
+import type { ProjectInfo, ServerMsg } from "./types.ts";
 
 function assert(condition: boolean, message: string): asserts condition {
   if (!condition) throw new Error(`websocket invariant failed: ${message}`);
@@ -23,6 +23,29 @@ function assert(condition: boolean, message: string): asserts condition {
 
 function resetStore(): void {
   useStore.setState(useStore.getInitialState(), true);
+}
+
+{
+  resetStore();
+  const store = useStore.getState;
+  const sha = "a".repeat(40);
+  const info = { cwd: "/one", git: { source: "vm", state: "ready", head: sha } } as ProjectInfo;
+  store().setFileTree("/one", []);
+  store().setProjectInfo(info);
+  dispatchServerMessage({ type: "git_status", cwd: "/two", git: { ...info.git!, head: "stale" } });
+  assert(store().projectInfo?.git?.head === sha, "ignore Git updates for other projects");
+  dispatchServerMessage({ type: "git_status", cwd: "/one", git: { ...info.git!, branch: "guest-only" } });
+  assert(store().projectInfo?.git?.branch === "guest-only", "refresh current VM branch");
+  store().setPendingCommit({ sha, output: "" });
+  dispatchServerMessage({ type: "git_show", sha, output: "vm patch" });
+  assert(store().pendingCommit?.output === "vm patch", "selected VM patch loads");
+  dispatchServerMessage({ type: "error", operation: "git_show", message: "not found" });
+  assert(!store().messages.length && store().pendingCommit?.output !== "vm patch", "Git failure replaces stale patch outside chat");
+  store().setFileTree("/two", []);
+  store().setProjectInfo(info);
+  dispatchServerMessage({ type: "git_show", sha, output: "old patch" });
+  assert(!store().pendingCommit && !store().projectInfo, "switch discards old patches and snapshots");
+  resetStore();
 }
 
 {

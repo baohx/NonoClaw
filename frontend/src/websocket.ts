@@ -209,14 +209,18 @@ export function useWebSocket(url: string) {
     const socket = runtime.socket;
     const healthy = !!socket
       && socket.readyState === WebSocket.OPEN
-      && Date.now() - runtime.lastMessageAt < STALE_AFTER_MS;
+      && (message.type === "git_show" || message.type === "git_refresh" || Date.now() - runtime.lastMessageAt < STALE_AFTER_MS);
     if (healthy) {
       try {
         socket.send(JSON.stringify(message));
+        if (message.type === "git_show") {
+          useStore.getState().setPendingCommit({ sha: message.sha, output: "正在读取提交…" });
+        }
         return;
       } catch {}
     }
-    useStore.getState().enqueueOutbound(message);
+    // Never replay a request for a different repository after reconnect.
+    if (message.type !== "git_show") useStore.getState().enqueueOutbound(message);
     forceReconnect();
   }, [forceReconnect]);
 
@@ -423,8 +427,15 @@ export function dispatchServerMessage(message: ServerMsg): void {
         state.setProjectInfo({ ...state.projectInfo, system: message.system });
       }
       break;
+    case "git_status":
+      if (state.projectInfo?.cwd === message.cwd) {
+        state.setProjectInfo({ ...state.projectInfo, git: message.git });
+      }
+      break;
     case "git_show":
-      state.setPendingCommit({ sha: message.sha, output: message.output });
+      if (state.pendingCommit?.sha === message.sha) {
+        state.setPendingCommit({ sha: message.sha, output: message.output });
+      }
       break;
     case "event": {
       const event = message.event;
@@ -580,6 +591,12 @@ export function dispatchServerMessage(message: ServerMsg): void {
       break;
     }
     case "error": {
+      if (message.operation === "git_show" && !message.run_id) {
+        if (state.pendingCommit) {
+          state.setPendingCommit({ sha: state.pendingCommit.sha, output: "无法读取该提交，请刷新 Git 面板后重试。" });
+        }
+        break;
+      }
       // Another client switched projects. The server closes this stale
       // connection and onclose reconnects to the new project.
       if (message.operation === "project_context_changed" && !message.run_id) break;

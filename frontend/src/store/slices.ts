@@ -347,7 +347,7 @@ export const createConnectionSlice: Slice<ConnectionSlice> = (set) => ({
     set((state) => {
       const next = transitionConnection(connectionState(state), { type: "begin" });
       generation = next.connectionGeneration;
-      return next;
+      return { ...next, pendingCommit: null, projectInfo: null };
     });
     return generation;
   },
@@ -422,6 +422,9 @@ export const createSessionSlice: Slice<SessionSlice> = (set, get) => ({
   finishStreaming: () => set((state) => finishStreamingTransition(state)),
   setInfo: (info, hasMobileAccessToken = false) => set((state) => ({
     ...harnessSelection(info),
+    ...(info.project_root && info.project_root !== state.fileTreeRoot
+      ? { fileTreeRoot: info.project_root, fileTree: [], projectInfo: null, pendingCommit: null }
+      : {}),
     ...(state.sessionId && state.sessionId !== info.session_id ? boundaryCleanup(state, info.session_id) : {}),
     model: info.model,
     sessionId: info.session_id,
@@ -744,9 +747,20 @@ export const createProjectSlice: Slice<ProjectSlice> = (set) => ({
   modelsHealth: {},
   modelsHealthChecking: false,
   projects: [],
-  setFileTree: (fileTreeRoot, fileTree) => set({ fileTreeRoot, fileTree }),
+  setFileTree: (fileTreeRoot, fileTree) => set((state) => ({
+    fileTreeRoot, fileTree,
+    ...(fileTreeRoot !== state.fileTreeRoot ? { projectInfo: null, pendingCommit: null } : {}),
+  })),
   beginInsightRefresh: () => set({ insightRefreshing: true }),
-  setProjectInfo: (projectInfo) => set({ projectInfo: sanitizeProjectInfo(projectInfo), insightRefreshing: false }),
+  setProjectInfo: (projectInfo) => set((state) => {
+    if (state.fileTreeRoot && state.fileTreeRoot !== projectInfo.cwd) return state;
+    return {
+      projectInfo: sanitizeProjectInfo(projectInfo),
+      insightRefreshing: false,
+      ...(projectInfo.git?.state !== "ready" || projectInfo.git.source !== state.projectInfo?.git?.source
+        ? { pendingCommit: null } : {}),
+    };
+  }),
   beginModelsHealthCheck: () => set({ modelsHealthChecking: true, modelsHealth: {} }),
   setModelsHealth: (results) => set(() => {
     const modelsHealth: Record<string, ModelHealthEntry> = {};

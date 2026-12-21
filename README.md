@@ -91,6 +91,8 @@ In VM mode, selecting a project starts its default VM. Switching projects or exi
 
 In isolated mode, the project is copied to `/workspace/<project-name>` in the guest. File and command tools synchronize before use, and desktop changes are synchronized back. When both sides changed the same file, the host copy wins after available versions are saved in the instance's `conflicts/` directory. `.git`, `.nonoclaw`, `node_modules`, `target`, `release`, `.cache`, `coverage`, and `.next` are excluded. Guest-only files can sync back. Check the viewer or conflicts list when a transfer fails.
 
+In VM mode, the Git pane, commit patches and agent summaries query the active project's guest workspace. They never fall back to host Git. An unavailable guest, a missing repository and a branch with no commits have distinct states. Open Files & Git or refresh after a terminal commit. This read-only view does not initialize a repository, import history or fetch from the remote. Only explicit host mode runs Git on the host for these queries.
+
 The VM image builder is [`scripts/vm/build-image.sh`](scripts/vm/build-image.sh). It expects a Debian 12 nocloud image and a Firecracker ELF kernel in `release/vm/`, then writes kernels, the base ext4 disk, initrd, and SSH keys to `~/.nonoclaw/vm/`. The source file header lists asset names and overrides such as `MIRROR` and `SIZE_GB`. Building the image is separate from installing the app.
 
 Existing Firecracker instances switch to QEMU on their next stopped start. The migration copies the cold disk and metadata into `.backend-backups/` before booting. If the destination cannot boot, NonoClaw restores the source disk and state. Switching back uses the current disk and keeps changes made after migration. Keep enough free disk space for backups. The VM disk is persistent and is not automatically pruned.
@@ -185,6 +187,10 @@ Lean 默认只带 ToolSearch、Read、Edit、Bash、Grep、Glob，额外工具�
 ![项目和 VM 的数据流](docs/assets/vm-workspace.svg)
 
 默认执行方式为 VM，Linux 默认后端为 QEMU + KVM。每个项目有独立磁盘，切换项目时启动新项目的 VM 并停止前一个，磁盘保留。隔离模式下，项目文件位于 VM 的 `/workspace/<项目名>`。运行文件或命令工具前会同步，图形桌面上的改动也会回传宿主机。双端冲突时先在实例的 `conflicts/` 目录备份，再以宿主机版本为准。`.git`、依赖和构建产物等目录不参与同步。
+
+桌面退出和切换项目会等待文件同步校验。同步失败时可重试、取消或强制操作。强制操作后，重新打开原项目时会尝试恢复，磁盘或清单损坏仍需先修复。文件同步不会提交或推送代码。
+
+VM 模式下，Git 面板、提交补丁和 Agent 的 Git 摘要均从当前项目绑定的 VM 工作目录读取。VM 不可用、目录没有仓库、仓库尚无提交会分别显示，读取失败不会回退到宿主机。终端提交后，可重新打开“文件与 Git”或点击刷新。上游差距基于 VM 已有的跟踪分支，刷新不会执行 fetch。此功能不自动初始化仓库或迁移历史。只有显式选择 host 模式才在宿主机执行这些 Git 查询。参见 [VM Git 工作流设计](VM-GIT.md)。
 
 从 Firecracker 切换到 QEMU 时，停机后会先备份磁盘；新后端启动失败会恢复原磁盘与状态。备份保留在实例旁的 `.backend-backups/`，不会自动删除。VM 基础镜像由 [`scripts/vm/build-image.sh`](scripts/vm/build-image.sh) 构建，所需原始文件见脚本开头说明。
 

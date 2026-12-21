@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useStore } from "../store";
 import type { ClientMsg, ProjectInfo, ToolInfo } from "../types";
+import { gitSource, gitStatus } from "./GitPane";
 import TechnicalTrace from "./TechnicalTrace";
 import ContextXray from "./ContextXray";
 import TrajectoryReplay from "./TrajectoryReplay";
@@ -1012,7 +1013,7 @@ function ProjectKv({ info }: { info: ProjectInfo | null }) {
       <div className="kv__row">
         <span className="kv__k">git</span>
         <span className="kv__v">
-          {info?.git ? (info.git.is_empty ? `${info.git.branch} · empty` : info.git.branch) : "—"}
+          {info?.git ? `${gitSource(info.git)} · ${gitStatus(info.git)}` : "—"}
         </span>
       </div>
       <div className="kv__row">

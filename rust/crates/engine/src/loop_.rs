@@ -553,6 +553,25 @@ fn limit_attachment_images(messages: &[Message], max_chars: usize) -> Vec<Messag
         .collect()
 }
 
+fn foreign_git_snapshot(message: &Message) -> bool {
+    let MessageContent::Blocks(blocks) = &message.content else {
+        return false;
+    };
+    let [ContentBlock::Text { text, .. }] = blocks.as_slice() else {
+        return false;
+    };
+    let Some((turn, summary)) = text
+        .strip_prefix("<git_status turn=\"")
+        .and_then(|s| s.split_once("\">\n"))
+    else {
+        return false;
+    };
+    message.role == Role::User
+        && turn.parse::<usize>().is_ok()
+        && summary.ends_with("\n</git_status>")
+        && !summary.starts_with("Git source: vm\n")
+}
+
 fn prepare_messages_for_request(
     messages: &[Message],
     supports_images: bool,
@@ -569,7 +588,18 @@ fn prepare_messages_for_request(
     // shape between turns ("content":"..." vs "content":[{"text":...}]) and
     // invalidate the very prefix the breakpoint wrote. Normalizing here makes
     // every message serialize the same bytes in every turn, marked or not.
-    let canonical = normalize_text_blocks(attachment_bounded);
+    let mut canonical = normalize_text_blocks(attachment_bounded);
+    // A resumed session can contain host snapshots from older builds. Keep
+    // the transcript intact, but never present those as VM observations.
+    let original_len = canonical.len();
+    if nonoclaw_tools::vm::vm_mode() {
+        canonical.retain(|message| !foreign_git_snapshot(message));
+    }
+    let frozen_idx = if original_len == canonical.len() {
+        frozen_idx
+    } else {
+        0
+    };
     let fits = payload_history_chars(&canonical) <= history_max_chars;
     let windowed = history_window(&canonical, history_max_chars);
     // The frozen breakpoint only stays valid when the window kept the
@@ -4656,6 +4686,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn vm_projection_recognizes_only_foreign_git_envelopes() {
+        let check = |s: &str| {
+            let msgs =
+                normalize_text_blocks(vec![Message::user(MessageContent::from_text(s.to_owned()))]);
+            foreign_git_snapshot(&msgs[0])
+        };
+        assert!(check(
+            "<git_status turn=\"0\">\nCurrent branch: old\n</git_status>"
+        ));
+        assert!(check(
+            "<git_status turn=\"2\">\nGit source: host\nHEAD: abc\n</git_status>"
+        ));
+        assert!(!check(
+            "<git_status turn=\"2\">\nGit source: vm\nHEAD: abc\n</git_status>"
+        ));
+        assert!(!check(
+            "Explain <git_status turn=\"2\">\nCurrent branch: old\n</git_status>"
+        ));
+    }
+
+    #[test]
     fn desktop_frame_obeys_vision_support_and_remaining_attachment_budget() {
         let frame = nonoclaw_core::ImageSource {
             kind: "base64".into(),
@@ -6947,6 +6998,12 @@ mod tests {
             )))
             .await
             .unwrap();
+        session
+            .append(Message::user(MessageContent::from_text(
+                "<git_status turn=\"0\">\nCurrent branch: host-only-legacy\n</git_status>",
+            )))
+            .await
+            .unwrap();
         let snapshot = session.snapshot().await.unwrap();
         let (registry, todos) = nonoclaw_tools::register_all();
         let options = EngineOptions {
@@ -6975,7 +7032,11 @@ mod tests {
         assert!(request.contains("first answer"));
         assert!(request.contains("second question"));
         let persisted = session.snapshot().await.unwrap();
-        assert_eq!(persisted.messages.len(), 4);
+        assert!(!request.contains("host-only-legacy"));
+        assert!(request.contains("Git source: vm"));
+        assert!(request.contains("Git status unavailable"));
+        // The four conversational messages, untouched legacy snapshot and fresh VM status.
+        assert_eq!(persisted.messages.len(), 6);
     }
 
     /// Micro-compact results are persisted to the session JSONL so the next

@@ -17,6 +17,7 @@ pub mod bash_route;
 pub mod cdp;
 pub mod desktop;
 pub mod firecracker;
+pub mod git;
 mod migration;
 pub mod qemu;
 pub mod ssh;

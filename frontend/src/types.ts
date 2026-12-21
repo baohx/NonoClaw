@@ -453,6 +453,10 @@ export interface CommitInfo {
   subject: string;
 }
 export interface GitInfo {
+  source: "vm" | "host";
+  state: "ready" | "unavailable" | "no_repo";
+  upstream: string | null;
+  head: string | null;
   branch: string | null;
   ahead: number;
   behind: number;
@@ -667,6 +671,7 @@ export type ServerMsg =
   | SessionPromptsMsg
   | ProjectInfoMsg
   | SystemProbeMsg
+  | { type: "git_status"; cwd: string; git: GitInfo }
   | GitShowMsg
   | ModelsHealthMsg
   | ProjectsListMsg
@@ -812,6 +817,7 @@ export type ClientMsg =
   | RemoveProjectRequest
   | ProjectInfoRefreshRequest
   | ModelsHealthCheckRequest
+  | { type: "git_refresh" }
   | GitShowRequest
   | SessionPromptsRequest
   | LoadOlderRequest

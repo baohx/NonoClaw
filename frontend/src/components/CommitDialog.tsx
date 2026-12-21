@@ -14,7 +14,7 @@ export default function CommitDialog({ sha, output, onClose }: Props) {
         onClick={(e) => e.stopPropagation()}
       >
         <div className="dialog__eyebrow mint">git show</div>
-        <div className="dialog__title">{sha}</div>
+        <div className="dialog__title" title={sha}>{sha.slice(0, 12)}</div>
         <pre className="dialog__pre commit-pre">{output}</pre>
         <div className="dialog__actions">
           <button className="btn btn--ghost" onClick={onClose}>
