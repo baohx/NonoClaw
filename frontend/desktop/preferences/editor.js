@@ -59,7 +59,7 @@ const titles = {
 };
 const choices = {
   tokenMode: ["standard", "ultra"],
-  promptProfile: ["full", "minimal", "ultra", "lean"],
+  promptProfile: ["lean", "full", "minimal", "ultra"],
   skillDisclosure: ["all", "index", "search"],
   mcpNoMatchPolicy: ["none", "safe", "all"],
   proxyMode: ["auto", "on", "off"],
@@ -258,7 +258,10 @@ function field(parent, obj, key, spec, path, required = false) {
   if (options) {
     const select = el(row, "select");
     select.ariaLabel = path;
-    select.add(new Option("未设置", ""));
+    const unset = path === "promptProfile"
+      ? "未设置（标准预算用 Lean，Ultra 预算用 Ultra）"
+      : "未设置";
+    select.add(new Option(unset, ""));
     for (const item of new Set([
       ...options,
       ...(value == null ? [] : [String(value)]),

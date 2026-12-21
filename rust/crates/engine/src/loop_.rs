@@ -907,19 +907,24 @@ fn sticky_selected_tools(
     // and explicit activations even when the conversation has no plain text.
     if options.discovery_only() {
         let mut visible = selected_tool_names(registry, options, "", activated);
-        // Restricted agents may lack ToolSearch. Keep their allowed tools
-        // discoverable through the same registry filter used by the payload.
-        if !options.allowed_tools.is_empty()
-            && !options
-                .allowed_tools
-                .iter()
-                .any(|name| name == "ToolSearch")
+        // Embedded registries and restricted agents can lack ToolSearch.
+        // Keep built-ins reachable without opting in to additional MCP servers.
+        // build_tool_payload still applies the allowlist and VM filters.
+        let restricted = !options.allowed_tools.is_empty();
+        if registry.find("ToolSearch").is_none()
+            || (restricted
+                && !options
+                    .allowed_tools
+                    .iter()
+                    .any(|name| name == "ToolSearch"))
         {
             visible.extend(
                 registry
-                    .definitions(Some(&options.allowed_tools))
-                    .into_iter()
-                    .map(|d| d.name),
+                    .all()
+                    .iter()
+                    .map(|tool| tool.name())
+                    .filter(|name| restricted || !name.starts_with("mcp__"))
+                    .map(str::to_owned),
             );
         }
         return (visible, Vec::new());
@@ -1202,7 +1207,7 @@ pub struct EngineOptions {
     pub context_budget: crate::budget::ContextBudget,
     /// Safe diagnostics derived by canonical configuration/extension discovery.
     pub startup_events: Vec<RunEvent>,
-    /// System-prompt section profile (default `Full`).
+    /// System-prompt section profile (default `Lean`).
     pub prompt_profile: crate::prompt::PromptProfile,
     /// Progressive disclosure policy for static skills.
     pub skill_disclosure: crate::skills::SkillDisclosure,
@@ -1260,8 +1265,8 @@ impl Default for EngineOptions {
             disallowed_tools: Vec::new(),
             auto_select_mcp: true,
             auto_select_mcp_top_k: crate::tool_selector::DEFAULT_TOP_K,
-            tool_auto_select_top_k: crate::tool_selector::DEFAULT_TOP_K,
-            core_tools: crate::tool_selector::default_core_tools(),
+            tool_auto_select_top_k: 0,
+            core_tools: crate::tool_selector::lean_core_tools(),
             mcp_no_match_policy: crate::tool_selector::McpNoMatchPolicy::default(),
             mcp_safe_tools: Vec::new(),
             add_dirs: Vec::new(),
@@ -1292,7 +1297,7 @@ impl Default for EngineOptions {
             context_budget: crate::budget::ContextBudget::default(),
             startup_events: Vec::new(),
             prompt_profile: crate::prompt::PromptProfile::default(),
-            skill_disclosure: crate::skills::SkillDisclosure::default(),
+            skill_disclosure: crate::skills::SkillDisclosure::Search,
             skill_index_max_tokens: 500,
         }
     }
@@ -5262,6 +5267,8 @@ mod tests {
     #[test]
     fn default_options() {
         let o = EngineOptions::default();
+        assert!(o.discovery_only());
+        assert_eq!(o.core_tools, crate::tool_selector::lean_core_tools());
         assert_eq!(o.max_turns, crate::settings::DEFAULT_MAX_TURNS);
         assert!(!o.finalize_on_max_turns);
         assert!(o.is_non_interactive);
@@ -5391,6 +5398,10 @@ mod tests {
             (names, system + tools)
         };
         let mut options = EngineOptions::default();
+        crate::settings::apply_settings(
+            &mut options,
+            &serde_json::from_value(serde_json::json!({"promptProfile":"full"})).unwrap(),
+        );
         let (_, full) = measure(&options, &[]);
         crate::settings::apply_settings(
             &mut options,

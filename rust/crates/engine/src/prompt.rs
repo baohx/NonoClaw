@@ -28,7 +28,7 @@ pub enum PromptProfile {
 
 impl Default for PromptProfile {
     fn default() -> Self {
-        Self::Full
+        Self::Lean
     }
 }
 

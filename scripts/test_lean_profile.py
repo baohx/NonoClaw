@@ -49,7 +49,7 @@ class LeanProfileTest(unittest.TestCase):
             home = Path(project) / "home"
             home.mkdir()
             config = {
-                "promptProfile": "lean", "autoSelectMcpTopK": 15, "dreamEnabled": False,
+                "autoSelectMcpTopK": 15, "dreamEnabled": False,
                 "vm": {"defaultExecution": "host"},
                 "models": [{
                     "name": "gpt-4o", "apiKey": "local", "apiFormat": "openai",

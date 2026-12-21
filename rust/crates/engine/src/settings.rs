@@ -161,7 +161,7 @@ pub const CONFIG_REFERENCE: &[ConfigFieldReference] = &[
     },
     ConfigFieldReference {
         name: "promptProfile",
-        description: "System-prompt section profile: \"full\", \"minimal\", \"ultra\", or \"lean\".",
+        description: "Prompt profile. Defaults to lean with standard budgets, ultra with ultra budgets. Explicit values take priority.",
     },
     ConfigFieldReference {
         name: "skillDisclosure",
@@ -1647,6 +1647,8 @@ impl ResolvedConfig {
             self.settings.context_budget.as_ref(),
             self.settings.skill_index_max_tokens,
         );
+        let (prompt_profile, core_tools, selection_limit, skill_disclosure) =
+            profile_options(&self.settings, token_mode);
         let mut options = EngineOptions {
             model: model.clone(),
             max_tokens,
@@ -1661,22 +1663,8 @@ impl ResolvedConfig {
                 .settings
                 .auto_select_mcp_top_k
                 .unwrap_or(crate::tool_selector::DEFAULT_TOP_K),
-            tool_auto_select_top_k: self
-                .settings
-                .tool_auto_select_top_k
-                .or(self.settings.auto_select_mcp_top_k)
-                .unwrap_or(if token_mode.is_ultra() {
-                    3
-                } else {
-                    crate::tool_selector::DEFAULT_TOP_K
-                }),
-            core_tools: self.settings.core_tools.clone().unwrap_or_else(|| {
-                if token_mode.is_ultra() {
-                    crate::tool_selector::ultra_core_tools()
-                } else {
-                    crate::tool_selector::default_core_tools()
-                }
-            }),
+            tool_auto_select_top_k: selection_limit,
+            core_tools,
             mcp_no_match_policy: self
                 .settings
                 .mcp_no_match_policy
@@ -1728,26 +1716,8 @@ impl ResolvedConfig {
             environment: None,
             token_mode,
             context_budget,
-            prompt_profile: self
-                .settings
-                .prompt_profile
-                .as_deref()
-                .map(crate::prompt::PromptProfile::parse)
-                .unwrap_or(if token_mode.is_ultra() {
-                    crate::prompt::PromptProfile::Ultra
-                } else {
-                    crate::prompt::PromptProfile::Full
-                }),
-            skill_disclosure: self
-                .settings
-                .skill_disclosure
-                .as_deref()
-                .map(crate::skills::SkillDisclosure::parse)
-                .unwrap_or(if token_mode.is_ultra() {
-                    crate::skills::SkillDisclosure::Search
-                } else {
-                    crate::skills::SkillDisclosure::default()
-                }),
+            prompt_profile,
+            skill_disclosure,
             skill_index_max_tokens: context_budget.skill_index_tokens,
             startup_events: self
                 .diagnostics
@@ -1768,7 +1738,6 @@ impl ResolvedConfig {
                 }))
                 .collect(),
         };
-        apply_lean_defaults(&mut options, &self.settings);
         if overrides.max_turns.is_some() {
             set_scalar_source(&mut sources, "maxTurns", overrides.source.clone());
         }
@@ -3718,24 +3687,64 @@ pub fn apply_env(settings: &SettingsFile) {
     }
 }
 
-// Both layered configuration and the legacy settings path must honor overrides.
-// Zero here means discovery only, not an explicitly configured top-K value.
-fn apply_lean_defaults(options: &mut EngineOptions, settings: &SettingsFile) {
-    if options.prompt_profile != crate::prompt::PromptProfile::Lean {
-        return;
-    }
-    if settings.core_tools.is_none() {
-        options.core_tools = ["ToolSearch", "Read", "Edit", "Bash", "Grep", "Glob"]
-            .map(String::from)
-            .into();
-    }
-    // A legacy MCP limit must not opt Lean into replaying every prior prompt.
-    if settings.tool_auto_select_top_k.is_none() {
-        options.tool_auto_select_top_k = 0;
-    }
-    if settings.skill_disclosure.is_none() {
-        options.skill_disclosure = crate::skills::SkillDisclosure::Search;
-    }
+// Keep the prompt, tool selection and skill disclosure defaults together.
+fn profile_options(
+    settings: &SettingsFile,
+    mode: TokenMode,
+) -> (
+    crate::prompt::PromptProfile,
+    Vec<String>,
+    usize,
+    crate::skills::SkillDisclosure,
+) {
+    use crate::{prompt::PromptProfile, skills::SkillDisclosure, tool_selector};
+    let profile = settings
+        .prompt_profile
+        .as_deref()
+        .map(PromptProfile::parse)
+        .unwrap_or_else(|| {
+            if mode.is_ultra() {
+                PromptProfile::Ultra
+            } else {
+                PromptProfile::default()
+            }
+        });
+    let lean = profile == PromptProfile::Lean;
+    let core = settings.core_tools.clone().unwrap_or_else(|| {
+        if lean {
+            tool_selector::lean_core_tools()
+        } else if mode.is_ultra() {
+            tool_selector::ultra_core_tools()
+        } else {
+            tool_selector::default_core_tools()
+        }
+    });
+    // A legacy MCP limit must not opt Lean into replaying prior prompts.
+    let limit = settings.tool_auto_select_top_k.unwrap_or_else(|| {
+        if lean {
+            0
+        } else {
+            settings
+                .auto_select_mcp_top_k
+                .unwrap_or(if mode.is_ultra() {
+                    3
+                } else {
+                    tool_selector::DEFAULT_TOP_K
+                })
+        }
+    });
+    let disclosure = settings
+        .skill_disclosure
+        .as_deref()
+        .map(SkillDisclosure::parse)
+        .unwrap_or_else(|| {
+            if lean || mode.is_ultra() {
+                SkillDisclosure::Search
+            } else {
+                SkillDisclosure::default()
+            }
+        });
+    (profile, core, limit, disclosure)
 }
 
 /// Legacy compatibility only. Canonical callers use `ResolvedConfig::resolve_run`.
@@ -3761,22 +3770,13 @@ pub fn apply_settings(options: &mut EngineOptions, settings: &SettingsFile) {
     options.thinking = settings.thinking.as_ref().and_then(parse_thinking);
     if let Some(mode) = settings.token_mode.as_deref() {
         options.token_mode = TokenMode::parse(mode);
-        if options.token_mode.is_ultra() {
-            if settings.tool_auto_select_top_k.is_none() && settings.auto_select_mcp_top_k.is_none()
-            {
-                options.tool_auto_select_top_k = 3;
-            }
-            if settings.core_tools.is_none() {
-                options.core_tools = crate::tool_selector::ultra_core_tools();
-            }
-            if settings.prompt_profile.is_none() {
-                options.prompt_profile = crate::prompt::PromptProfile::Ultra;
-            }
-            if settings.skill_disclosure.is_none() {
-                options.skill_disclosure = crate::skills::SkillDisclosure::Search;
-            }
-        }
     }
+    (
+        options.prompt_profile,
+        options.core_tools,
+        options.tool_auto_select_top_k,
+        options.skill_disclosure,
+    ) = profile_options(settings, options.token_mode);
     if settings.token_mode.is_some()
         || settings.context_budget.is_some()
         || settings.skill_index_max_tokens.is_some()
@@ -3794,27 +3794,11 @@ pub fn apply_settings(options: &mut EngineOptions, settings: &SettingsFile) {
     if let Some(value) = settings.auto_select_mcp_top_k {
         options.auto_select_mcp_top_k = value;
     }
-    if let Some(value) = settings
-        .tool_auto_select_top_k
-        .or(settings.auto_select_mcp_top_k)
-    {
-        options.tool_auto_select_top_k = value;
-    }
-    if let Some(core) = &settings.core_tools {
-        options.core_tools.clone_from(core);
-    }
     if let Some(policy) = settings.mcp_no_match_policy.as_deref() {
         options.mcp_no_match_policy = crate::tool_selector::McpNoMatchPolicy::parse(policy);
     }
     if let Some(safe) = &settings.mcp_safe_tools {
         options.mcp_safe_tools.clone_from(safe);
-    }
-    if let Some(profile) = settings.prompt_profile.as_deref() {
-        options.prompt_profile = crate::prompt::PromptProfile::parse(profile);
-        apply_lean_defaults(options, settings);
-    }
-    if let Some(disclosure) = settings.skill_disclosure.as_deref() {
-        options.skill_disclosure = crate::skills::SkillDisclosure::parse(disclosure);
     }
     if let Some(limit) = settings.skill_index_max_tokens {
         if settings
@@ -4315,7 +4299,14 @@ mod tests {
                 .any(|d| d.code == "invalid_prompt_profile"));
             config.resolve_run(RunConfigOverrides::default()).options
         };
-        let lean = resolve(serde_json::json!({"promptProfile":"lean","autoSelectMcpTopK":15}));
+        let lean = resolve(serde_json::json!({"autoSelectMcpTopK":15}));
+        assert_eq!(lean.prompt_profile, crate::prompt::PromptProfile::Lean);
+        let full = resolve(serde_json::json!({"promptProfile":"full"}));
+        assert_eq!(full.core_tools, crate::tool_selector::default_core_tools());
+        assert_eq!(
+            full.tool_auto_select_top_k,
+            crate::tool_selector::DEFAULT_TOP_K
+        );
         for profile in ["full", "ultra"] {
             let options =
                 resolve(serde_json::json!({"promptProfile":profile,"autoSelectMcpTopK":15}));
