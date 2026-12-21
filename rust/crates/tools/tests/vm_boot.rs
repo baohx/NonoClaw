@@ -56,6 +56,7 @@ async fn boots_qemu_vm_and_execs_over_ssh() {
     std::fs::create_dir_all(&cwd).unwrap();
     let cancel = CancellationToken::new();
     let options = ToolOptions {
+        video_models: Default::default(),
         model: "test".into(),
         permission_mode: PermissionMode::default(),
         is_non_interactive: true,

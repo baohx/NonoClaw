@@ -486,6 +486,7 @@ mod tests {
         use crate::tool::{Tool, ToolCtx, ToolOptions};
         let tool = WebFetchTool;
         let opts = ToolOptions {
+            video_models: Default::default(),
             model: "x".into(),
             permission_mode: nonoclaw_core::PermissionMode::Default,
             is_non_interactive: true,

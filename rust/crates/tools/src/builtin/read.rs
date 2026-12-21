@@ -180,6 +180,7 @@ mod tests {
         std::fs::write(&file, "alpha\nbeta\ngamma\n").unwrap();
         let tool = ReadTool;
         let opts = crate::tool::ToolOptions {
+            video_models: Default::default(),
             model: "x".into(),
             permission_mode: nonoclaw_core::PermissionMode::Default,
             is_non_interactive: true,
@@ -219,6 +220,7 @@ mod tests {
         std::fs::write(&secret, "PASSWORD=supersecret\n").unwrap();
         let tool = ReadTool;
         let opts = crate::tool::ToolOptions {
+            video_models: Default::default(),
             model: "x".into(),
             // Bypass must NOT bypass the credential denylist.
             permission_mode: nonoclaw_core::PermissionMode::BypassPermissions,
@@ -256,6 +258,7 @@ mod tests {
         std::fs::write(&file, format!("{long_line}\n")).unwrap();
         let tool = ReadTool;
         let opts = crate::tool::ToolOptions {
+            video_models: Default::default(),
             model: "x".into(),
             permission_mode: nonoclaw_core::PermissionMode::Default,
             is_non_interactive: true,

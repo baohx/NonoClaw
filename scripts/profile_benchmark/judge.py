@@ -68,10 +68,9 @@ f=runpy.run_path('scripts/prepare-portable-settings.py')['portable_settings']
 s={'tRaCeLogPath':'a','other':[{'DEBUGLOGPATH':'b','x':[{'traceLogPath':'c','value':4}]}],
    'models':[{'apiKey':'$K'}],'env':{'K':'demo'}}
 b=copy.deepcopy(s)
-for keep in [True,False]:
-    o=f(s,keep)
-    assert s==b and 'tRaCeLogPath' not in o and o['other']==[{'x':[{'value':4}]}]
-    assert o['models'][0]['apiKey']==('demo' if keep else '')
+o=f(s)
+assert s==b and 'tRaCeLogPath' not in o and o['other']==[{'x':[{'value':4}]}]
+assert o['models'][0]['apiKey']=='$K' and o['env']=={}
 """,
 }
 

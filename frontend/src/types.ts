@@ -228,7 +228,7 @@ export interface ErrorMsg extends RunWireMeta {
   safe_details?: Record<string, unknown>;
 }
 
-export interface ModelInfo { name: string; label: string; context_window?: number; /** Effort levels offered for this model; absent → no effort selector. */ reasoning_efforts?: string[]; }
+export interface ModelInfo { default?: boolean; name: string; label: string; context_window?: number; /** Effort levels offered for this model; absent → no effort selector. */ reasoning_efforts?: string[]; }
 
 export type HarnessMode = "lean" | "ultra" | "full";
 

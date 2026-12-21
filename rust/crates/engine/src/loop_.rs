@@ -1117,6 +1117,7 @@ impl ToolHookRunner for EngineToolHooks {
 // NOTE: no `Debug` — `permission_resolver` holds a `dyn Fn` which has no `Debug`.
 #[derive(Clone)]
 pub struct EngineOptions {
+    pub video_models: Arc<[crate::settings::VideoModelProfile]>,
     pub model: String,
     pub max_tokens: u32,
     pub permission_mode: PermissionMode,
@@ -1125,8 +1126,6 @@ pub struct EngineOptions {
     /// Whether MCP schemas may be selected from request intent. Disabling this
     /// preserves the legacy all-MCP exposure behavior.
     pub auto_select_mcp: bool,
-    /// Legacy MCP top-k retained as a configuration fallback.
-    pub auto_select_mcp_top_k: usize,
     /// Cap on intent-selected non-core schemas.
     pub tool_auto_select_top_k: usize,
     /// Schemas that remain visible on every request.
@@ -1264,7 +1263,7 @@ impl Default for EngineOptions {
             allowed_tools: Vec::new(),
             disallowed_tools: Vec::new(),
             auto_select_mcp: true,
-            auto_select_mcp_top_k: crate::tool_selector::DEFAULT_TOP_K,
+            video_models: Arc::default(),
             tool_auto_select_top_k: 0,
             core_tools: crate::tool_selector::lean_core_tools(),
             mcp_no_match_policy: crate::tool_selector::McpNoMatchPolicy::default(),
@@ -3764,6 +3763,7 @@ impl QueryEngine {
 
     fn tool_options(&self) -> ToolOptions {
         ToolOptions {
+            video_models: self.options.video_models.clone(),
             model: self.options.model.clone(),
             permission_mode: self.options.permission_mode,
             is_non_interactive: self.options.is_non_interactive,
@@ -5353,7 +5353,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)]
     fn lean_payload_defers_history_tools_and_respects_activation_and_allowlist() {
         let (mut registry, _) = nonoclaw_tools::register_all();
         registry.register(Arc::new(nonoclaw_tools::builtin::ToolSearchTool::new(
@@ -5397,22 +5396,23 @@ mod tests {
             );
             (names, system + tools)
         };
-        let mut options = EngineOptions::default();
-        crate::settings::apply_settings(
-            &mut options,
-            &serde_json::from_value(serde_json::json!({"promptProfile":"full"})).unwrap(),
+        use crate::settings::{resolve_layers, ConfigEnvironment, HarnessMode, RunConfigOverrides};
+        let config = resolve_layers(
+            &[],
+            &ConfigEnvironment::default(),
+            std::path::Path::new("/project"),
         );
-        let (_, full) = measure(&options, &[]);
-        crate::settings::apply_settings(
-            &mut options,
-            &serde_json::from_value(serde_json::json!({"tokenMode":"ultra"})).unwrap(),
-        );
-        let (_, ultra) = measure(&options, &[]);
-        options = EngineOptions::default();
-        crate::settings::apply_settings(
-            &mut options,
-            &serde_json::from_value(serde_json::json!({"promptProfile":"lean"})).unwrap(),
-        );
+        let options_for = |mode| {
+            config
+                .resolve_run(RunConfigOverrides {
+                    harness_mode: Some(mode),
+                    ..Default::default()
+                })
+                .options
+        };
+        let (_, full) = measure(&options_for(HarnessMode::Full), &[]);
+        let (_, ultra) = measure(&options_for(HarnessMode::Ultra), &[]);
+        let mut options = options_for(HarnessMode::Lean);
         let (core, lean) = measure(&options, &[]);
         assert_eq!(core, ["ToolSearch", "Read", "Edit", "Bash", "Grep", "Glob"]);
         assert!(lean < full && lean < ultra);

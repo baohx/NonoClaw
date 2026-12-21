@@ -155,6 +155,21 @@ nonoclaw --serve-http 127.0.0.1:8765
 
 提示词方案优先于预算方案的默认值。只改提示词不会切换上下文预算。若要复现实测的 Ultra，请在「工具与技能」将旧版 MCP 上限、工具筛选上限和常驻工具恢复为未设置。
 
+聊天框选择会同时指定提示词和预算，优先于上表中的文件设置。跟随设置时，显式 `promptProfile` 只改变提示词，缺省时由预算决定。Lean 默认不自动增加工具，Ultra 默认使用搜索发现技能。显式 `toolAutoSelectTopK`、`coreTools` 和 `skillDisclosure` 仍生效。
+
+| 设置 | 选择顺序 |
+|---|---|
+| 默认对话模型 | `model` → 首个标记 `default` 的对话模型 → 首个对话模型 → 内置默认值 |
+| 摘要模型 | 有效的 `compactModel` → 首个 `compact` 角色 → 当前对话模型 |
+| 文档识别 | `docModel` 名称或内联配置 → 未设置时使用首个 `doc` 角色 |
+| 技能索引预算 | `contextBudget.skillIndexTokens` → `skillIndexMaxTokens` → 预算方案默认值 |
+| 工具筛选上限 | `toolAutoSelectTopK` → 非 Lean 模式下的旧版 `autoSelectMcpTopK` → 方案默认值 |
+
+虚拟机策略由启动时的用户全局配置和显式 `--settings` 决定，后者按字段覆盖前者。项目文件和项目本地文件中的 `vm` 配置会被忽略并提示，避免项目自行切回宿主机。切换项目沿用同一执行策略。QEMU 使用隔离工作区。
+
+Windows 便携包只保留密钥变量引用。打包后应在目标机器配置对应环境变量。构建脚本已移除 `--include-current-secrets`。
+
+
 Lean 默认只带 ToolSearch、Read、Edit、Bash、Grep、Glob，额外工具通过 ToolSearch 激活，下一轮可用。它适合以代码阅读、修改和测试为主的任务。频繁使用多个 MCP 服务可能增加轮次。VM 图形工具、权限检查和压缩阈值保留。Lean 忽略旧版 `autoSelectMcpTopK`。要启用额外的意图筛选，请设置 `toolAutoSelectTopK`。显式设置的 `coreTools`、工具筛选上限、MCP 策略和技能披露优先。
 
 ### 项目 VM 与同步

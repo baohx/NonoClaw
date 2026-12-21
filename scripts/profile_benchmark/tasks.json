@@ -31,8 +31,8 @@
   },
   {
     "name": "portable",
-    "prompt": "改进便携版配置。portable_settings 必须递归移除任意嵌套字典或列表中名为 debugLogPath 或 traceLogPath 的字段（大小写不敏感），无论 include_secrets 是否开启，其余字段行为不变，不能修改原始入参。 找到对应实现并修改，仅修改相关源码，不改测试。外部会自动验证，完成后简短说明。",
+    "prompt": "改进便携版配置。portable_settings 必须递归移除任意嵌套字典或列表中名为 debugLogPath 或 traceLogPath 的字段（大小写不敏感），保留已有的密钥变量引用，其余字段行为不变，不能修改原始入参。 找到对应实现并修改，仅修改相关源码，不改测试。外部会自动验证，完成后简短说明。",
     "target": "scripts/prepare-portable-settings.py",
-    "companion": "scripts/verify-portable-electron.py"
+    "companion": "scripts/portable_credentials.py"
   }
 ]

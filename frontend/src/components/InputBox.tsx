@@ -334,7 +334,7 @@ export default function InputBox({ onSubmit, onCancel, onSetPermissionMode, onSe
                   title={disabled ? "Model can be changed after this run finishes" : "Model for the next run"}
                 >
                   {!availableModels.length && <option value={model}>{model || "加载模型…"}</option>}
-                  {availableModels.map((item) => <option key={item.name} value={item.name}>{item.label || item.name}</option>)}
+                  {availableModels.map((item) => <option key={item.name} value={item.name}>{item.label || item.name}{item.default ? " · 默认" : ""}</option>)}
                 </select>
               </label>
               {harnessDefault && (

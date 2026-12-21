@@ -193,6 +193,9 @@ pub fn legacy_instance_dir(cwd: &Path, name: &str) -> PathBuf {
 
 /// Global VM assets (kernel, base rootfs image) shared across instances.
 pub fn vm_assets_dir() -> PathBuf {
+    if let Some(dir) = load_vm_settings().assets_dir {
+        return dir.into();
+    }
     if let Ok(dir) = std::env::var("NONOCLAW_VM_DIR") {
         return PathBuf::from(dir);
     }
@@ -296,32 +299,23 @@ pub fn vm_mode() -> bool {
     load_vm_settings().vm_mode()
 }
 
-pub fn load_vm_settings() -> VmSettings {
-    let mut settings = read_vm_settings();
-    // QEMU user networking has no NFS export.
+// All projects in one server share the operator's execution policy.
+static VM_SETTINGS: std::sync::OnceLock<VmSettings> = std::sync::OnceLock::new();
+
+pub fn configure_vm(mut settings: VmSettings) {
     if settings.backend.as_deref() != Some("firecracker") {
         settings.workspace_mode = Some("isolated".into());
     }
-    settings
+    VM_SETTINGS
+        .set(settings)
+        .expect("VM policy already initialized");
 }
 
-fn read_vm_settings() -> VmSettings {
-    let Some(home) = nonoclaw_core::nonoclaw_data_dir() else {
-        return VmSettings::default();
-    };
-    let path = home.join("settings.json");
-    let Ok(raw) = fs::read_to_string(path) else {
-        return VmSettings::default();
-    };
-    #[derive(serde::Deserialize, Default)]
-    struct Mirror {
-        #[serde(default, rename = "vm")]
-        vm: Option<VmSettings>,
-    }
-    serde_json::from_str::<Mirror>(&raw)
-        .ok()
-        .and_then(|m| m.vm)
-        .unwrap_or_default()
+pub fn load_vm_settings() -> VmSettings {
+    VM_SETTINGS.get().cloned().unwrap_or_else(|| VmSettings {
+        workspace_mode: Some("isolated".into()),
+        ..Default::default()
+    })
 }
 
 /// All currently known instances (dirs under either VM root with a state.json).

@@ -7,6 +7,7 @@ import struct
 import sys
 import zipfile
 from pathlib import PurePosixPath
+from portable_credentials import sanitize
 
 REQUIRED = (
     "NonoClaw.exe",
@@ -100,12 +101,8 @@ def verify(zip_path):
                 reject_host_paths(settings)
             except ValueError as error:
                 errors.append(str(error))
-            credentials = bool(settings.get("env")) or any(
-                isinstance(model, dict) and model.get("apiKey")
-                for group in ("models", "videoModels")
-                for model in settings.get(group, [])
-            )
-            print(f"Authorized credential-bearing configuration: {'yes' if credentials else 'no'}")
+            if settings != sanitize(settings, {}):
+                errors.append("portable settings contain credentials or private environment data")
         for relative in REQUIRED[:2]:
             name = f"NonoClawPortable-electron/{relative}"
             if name in names:

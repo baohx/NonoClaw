@@ -15,6 +15,7 @@ use nonoclaw_core::{PermissionMode, Result};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
+use crate::builtin::video_generate::VideoModelProfile;
 use crate::tool::{ToolCtx, ToolOptions};
 
 /// JSON-RPC error object.
@@ -23,8 +24,19 @@ fn rpc_error(code: i64, message: &str) -> Value {
 }
 
 /// Run the MCP server loop on stdin/stdout until EOF.
-pub async fn serve_stdin(registry: &crate::ToolRegistry, cwd: &Path) -> Result<()> {
-    serve_io(registry, cwd, tokio::io::stdin(), tokio::io::stdout()).await
+pub async fn serve_stdin(
+    registry: &crate::ToolRegistry,
+    cwd: &Path,
+    video_models: Vec<VideoModelProfile>,
+) -> Result<()> {
+    serve_io(
+        registry,
+        cwd,
+        video_models.into(),
+        tokio::io::stdin(),
+        tokio::io::stdout(),
+    )
+    .await
 }
 
 /// Transport-generic MCP loop. Keeping framing here makes stdio behavior
@@ -32,6 +44,7 @@ pub async fn serve_stdin(registry: &crate::ToolRegistry, cwd: &Path) -> Result<(
 async fn serve_io<R, W>(
     registry: &crate::ToolRegistry,
     cwd: &Path,
+    video_models: std::sync::Arc<[VideoModelProfile]>,
     reader: R,
     mut writer: W,
 ) -> Result<()>
@@ -82,7 +95,7 @@ where
                     .collect();
                 Ok(json!({"tools": tools}))
             }
-            "tools/call" => call_tool(&served, cwd, &params).await,
+            "tools/call" => call_tool(&served, cwd, &params, video_models.clone()).await,
             // Notifications (no id) — acknowledge nothing.
             "notifications/initialized" => {
                 continue;
@@ -108,6 +121,7 @@ async fn call_tool(
     registry: &crate::ToolRegistry,
     cwd: &Path,
     params: &Value,
+    video_models: std::sync::Arc<[VideoModelProfile]>,
 ) -> std::result::Result<Value, Value> {
     let name = params
         .get("name")
@@ -123,6 +137,7 @@ async fn call_tool(
     };
 
     let opts = ToolOptions {
+        video_models,
         model: String::new(),
         permission_mode: PermissionMode::BypassPermissions,
         is_non_interactive: true,
@@ -175,7 +190,14 @@ mod tests {
         let (server_read, server_write) = tokio::io::split(server);
         let server_cwd = cwd.clone();
         let task = tokio::spawn(async move {
-            serve_io(&registry, &server_cwd, server_read, server_write).await
+            serve_io(
+                &registry,
+                &server_cwd,
+                Default::default(),
+                server_read,
+                server_write,
+            )
+            .await
         });
 
         let (client_read, mut client_write) = tokio::io::split(client);

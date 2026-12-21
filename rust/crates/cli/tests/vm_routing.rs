@@ -14,11 +14,25 @@ fn unavailable_guest_never_runs_shell_or_writes_on_host() {
     let project = physical_root.join("project");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&project).unwrap();
-    for mode in ["vm", "host"] {
+    let project_settings = project.join(".nonoclaw/settings.json");
+    std::fs::create_dir_all(project_settings.parent().unwrap()).unwrap();
+    std::fs::write(&project_settings, r#"{"vm":{"defaultExecution":"host"}}"#).unwrap();
+    for (global, explicit, mode) in [
+        ("vm", None, "vm"),
+        ("host", Some("vm"), "vm"),
+        ("vm", Some("host"), "host"),
+        ("host", None, "host"),
+    ] {
         let settings =
-            json!({"vm":{"defaultExecution":mode, "backend":"qemu","workspaceMode":"isolated"}});
+            json!({"vm":{"defaultExecution":global, "backend":"qemu","workspaceMode":"isolated"}});
         std::fs::write(home.join("settings.json"), settings.to_string()).unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_nonoclaw"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_nonoclaw"));
+        if let Some(policy) = explicit {
+            let file = physical_root.join("override.json");
+            std::fs::write(&file, json!({"vm":{"defaultExecution":policy}}).to_string()).unwrap();
+            command.arg("--settings").arg(file);
+        }
+        let mut child = command
             .arg("--mcp-serve")
             .current_dir(&project)
             .env("HOME", &physical_root)
@@ -56,6 +70,9 @@ fn unavailable_guest_never_runs_shell_or_writes_on_host() {
         }
         for marker in ["shell-marker", "write-marker"] {
             assert_eq!(project.join(marker).exists(), mode == "host");
+            if mode == "host" {
+                std::fs::remove_file(project.join(marker)).unwrap();
+            }
         }
     }
 }

@@ -1170,6 +1170,7 @@ async fn handle_ws(
                 .iter()
                 .filter(|p| p.is_conversation_model())
                 .map(|p| ModelInfo {
+                    default: p.name == config.active_model.value,
                     name: p.name.clone(),
                     label: p.label.clone().unwrap_or_else(|| p.name.clone()),
                     context_window: p.context_window,

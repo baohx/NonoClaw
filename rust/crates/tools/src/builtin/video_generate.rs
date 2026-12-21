@@ -9,7 +9,7 @@
 use crate::tool::{Tool, ToolCtx, ToolResult};
 use async_trait::async_trait;
 use nonoclaw_core::{Error, PermissionDecision, PermissionResult, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -37,56 +37,43 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
 static LOCAL_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Minimal mirror of the engine's `VideoModelProfile` (the tools crate
-/// cannot depend on nonoclaw-engine). Reads the project layer first, then
-/// the user layer — same precedence direction as the engine.
-#[derive(Deserialize)]
-struct ProfileEntry {
-    name: String,
-    #[serde(rename = "baseUrl")]
-    base_url: String,
-    #[serde(rename = "apiKey")]
-    api_key: String,
+/// Configuration for task-based video generation models (e.g. Doubao
+/// Seedance). These are asynchronous content-generation APIs, not chat
+/// models, so they live outside `models[]` and are consumed by the video
+/// service rather than the chat registry.
+#[derive(schemars::JsonSchema, Clone, Serialize, Deserialize)]
+pub struct VideoModelProfile {
+    /// Generation model ID sent to the provider (must be the versioned full
+    /// name, e.g. `doubao-seedance-2-0-mini-260615`).
+    pub name: String,
     #[serde(default)]
-    default: bool,
+    pub label: Option<String>,
+    #[serde(rename = "baseUrl")]
+    pub base_url: String,
+    /// API key (or `$ENV_VAR` reference).
+    #[serde(rename = "apiKey")]
+    pub api_key: String,
+    /// Mark this profile as the default for the video module.
+    #[serde(default)]
+    pub default: bool,
+    /// Human-facing capability hints for the wizard UI (JSON kept loose on
+    /// purpose: capabilities evolve faster than this struct).
+    #[serde(default)]
+    pub capabilities: Option<Value>,
 }
 
-#[derive(Deserialize)]
-struct SettingsMirror {
-    #[serde(rename = "videoModels", default)]
-    video_models: Option<Vec<ProfileEntry>>,
-}
-
-fn load_profiles(cwd: &Path) -> Result<Vec<ProfileEntry>> {
-    let mut paths = vec![cwd.join(".nonoclaw/settings.json")];
-    if let Some(home) = nonoclaw_home_config_dir() {
-        paths.push(home.join("settings.json"));
+impl std::fmt::Debug for VideoModelProfile {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("VideoModelProfile")
+            .field("name", &self.name)
+            .field("label", &self.label)
+            .field("base_url", &self.base_url)
+            .field("api_key", &"[REDACTED]")
+            .field("default", &self.default)
+            .field("capabilities", &self.capabilities)
+            .finish()
     }
-    for path in paths {
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(parsed) = serde_json::from_str::<SettingsMirror>(&text) else {
-            continue;
-        };
-        if let Some(mut models) = parsed.video_models {
-            if !models.is_empty() {
-                // `$ENV` reference expansion (engine convention).
-                for profile in &mut models {
-                    if let Some(name) = profile.api_key.strip_prefix('$') {
-                        if let Ok(value) = std::env::var(name) {
-                            profile.api_key = value;
-                        }
-                    }
-                }
-                return Ok(models);
-            }
-        }
-    }
-    Err(Error::Tool {
-        tool: "VideoGenerate".into(),
-        message: "no videoModels configured (settings videoModels[] is empty or missing)".into(),
-    })
 }
 
 /// Translate a raw Ark error body into actionable guidance for the operator.
@@ -113,21 +100,6 @@ pub fn describe_ark_error(raw: &str) -> String {
         }
     }
     raw.to_string()
-}
-
-/// Mirror of the engine's `nonoclaw_config_dir` (XDG-aware home config dir).
-fn nonoclaw_home_config_dir() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        std::env::var_os("APPDATA").map(|base| PathBuf::from(base).join("nonoclaw"))
-    }
-    #[cfg(not(windows))]
-    {
-        std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-            .map(|base| base.join("nonoclaw"))
-    }
 }
 
 fn video_dir(cwd: &Path) -> PathBuf {
@@ -379,7 +351,14 @@ impl Tool for VideoGenerateTool {
                 message: "at most 30 images".into(),
             });
         }
-        let profiles = load_profiles(ctx.cwd)?;
+        let profiles = &ctx.options.video_models;
+        if profiles.is_empty() {
+            return Err(Error::Tool {
+                tool: "VideoGenerate".into(),
+                message: "no videoModels configured (settings videoModels[] is empty or missing)"
+                    .into(),
+            });
+        }
         let profile = match input.get("model").and_then(Value::as_str) {
             Some(wanted) => profiles
                 .iter()
@@ -453,7 +432,7 @@ impl VideoGenerateTool {
         cancel: &CancellationToken,
         ctx: &ToolCtx<'_>,
         task_id: &str,
-        profile: &ProfileEntry,
+        profile: &VideoModelProfile,
         prompt: &str,
         images: &[String],
     ) -> std::result::Result<PathBuf, String> {
@@ -670,22 +649,5 @@ mod tests {
             content[2].pointer("/image_url/url").and_then(Value::as_str),
             Some("https://example.com/a.png")
         );
-    }
-
-    #[test]
-    fn profiles_load_from_project_layer_with_env_expansion() {
-        let dir = tempfile::tempdir().unwrap();
-        let cwd = dir.path();
-        std::fs::create_dir_all(cwd.join(".nonoclaw")).unwrap();
-        std::env::set_var("NONOCLAW_TEST_VID_KEY", "k-123");
-        std::fs::write(
-            cwd.join(".nonoclaw/settings.json"),
-            r#"{"videoModels":[{"name":"m1","baseUrl":"http://x","apiKey":"$NONOCLAW_TEST_VID_KEY"}]}"#,
-        )
-        .unwrap();
-        let profiles = load_profiles(cwd).unwrap();
-        assert_eq!(profiles.len(), 1);
-        assert_eq!(profiles[0].api_key, "k-123");
-        std::env::remove_var("NONOCLAW_TEST_VID_KEY");
     }
 }

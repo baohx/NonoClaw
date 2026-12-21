@@ -404,31 +404,7 @@ async fn main() -> Result<()> {
         return remote::connect(addr, &req).await;
     }
 
-    // MCP server mode: speak JSON-RPC over stdio, expose built-in tools.
-    if cli.mcp_serve {
-        let (registry, _todos) = register_all();
-        let cwd = std::env::current_dir().context("no current directory")?;
-        return Ok(nonoclaw_tools::mcp_server::serve_stdin(&registry, &cwd).await?);
-    }
-
-    // Memory-only MCP server: expose just the Mneme memory system + Read (for
-    // spill retrieval) so an external harness can mount cross-session memory.
-    if cli.mcp_serve_memory {
-        let mut registry = nonoclaw_tools::ToolRegistry::new();
-        registry.register(std::sync::Arc::new(nonoclaw_tools::builtin::MemoryTool));
-        registry.register(std::sync::Arc::new(nonoclaw_tools::builtin::ReadTool));
-        let cwd = std::env::current_dir().context("no current directory")?;
-        return Ok(nonoclaw_tools::mcp_server::serve_stdin(&registry, &cwd).await?);
-    }
-
     let cwd = std::env::current_dir().context("no current directory")?;
-    let session_service = SessionService::new();
-
-    // --list-sessions prints and exits before any model call.
-    if cli.list_sessions {
-        list_and_exit(&session_service, &cwd);
-    }
-
     // Resolve every file/environment/MCP layer once. The immutable snapshot is
     // shared by headless, Web, remote server, compact, subagent, and doc-model
     // paths; resolution itself does not mutate process environment.
@@ -437,6 +413,40 @@ async fn main() -> Result<()> {
         cli.settings.as_deref(),
         cli.mcp_config.as_deref(),
     ));
+    nonoclaw_tools::vm::backend::configure_vm(resolved.settings().vm.clone().unwrap_or_default());
+
+    // MCP server mode: speak JSON-RPC over stdio, expose built-in tools.
+    if cli.mcp_serve {
+        let (registry, _todos) = register_all();
+        return Ok(nonoclaw_tools::mcp_server::serve_stdin(
+            &registry,
+            &cwd,
+            resolved.video_models(),
+        )
+        .await?);
+    }
+
+    // Memory-only MCP server: expose just the Mneme memory system + Read (for
+    // spill retrieval) so an external harness can mount cross-session memory.
+    if cli.mcp_serve_memory {
+        let mut registry = nonoclaw_tools::ToolRegistry::new();
+        registry.register(std::sync::Arc::new(nonoclaw_tools::builtin::MemoryTool));
+        registry.register(std::sync::Arc::new(nonoclaw_tools::builtin::ReadTool));
+        return Ok(nonoclaw_tools::mcp_server::serve_stdin(
+            &registry,
+            &cwd,
+            resolved.video_models(),
+        )
+        .await?);
+    }
+
+    let session_service = SessionService::new();
+
+    // --list-sessions prints and exits before any model call.
+    if cli.list_sessions {
+        list_and_exit(&session_service, &cwd);
+    }
+
     resolved.log_diagnostics();
 
     // Decide proxyMode and export env before any reqwest client is built.
@@ -970,11 +980,9 @@ fn usage_json(u: &Usage) -> serde_json::Value {
 /// Never start project hooks, resolve credentials or contact a model here.
 fn desktop_config(action: &str) -> Result<()> {
     use nonoclaw_engine::SettingsFile;
-    use nonoclaw_tools::vm::backend::VmSettings;
     let output = match action {
         "schema" => {
-            let mut schema = serde_json::to_value(schemars::schema_for!(SettingsFile))?;
-            schema["properties"]["vm"] = serde_json::to_value(schemars::schema_for!(VmSettings))?;
+            let schema = serde_json::to_value(schemars::schema_for!(SettingsFile))?;
             json!({"schema": schema, "reference": nonoclaw_engine::config_reference()})
         }
         "validate" => {
@@ -983,13 +991,6 @@ fn desktop_config(action: &str) -> Result<()> {
                 serde_path_to_error::deserialize(&value);
             match result {
                 Err(e) => json!({"error": format!("字段类型不正确或缺少必填项 · {}", e.path())}),
-                Ok(_)
-                    if value.get("vm").is_some_and(|vm| {
-                        !vm.is_null() && serde_json::from_value::<VmSettings>(vm.clone()).is_err()
-                    }) =>
-                {
-                    json!({"error": "vm 参数类型不正确"})
-                }
                 Ok(settings) => {
                     json!({"diagnostics": nonoclaw_engine::settings::draft_diagnostics(&settings)})
                 }

@@ -256,11 +256,7 @@ fn create_instance(cwd: &Path, name: &str, image: Option<String>) -> Result<(Pat
     }
     std::fs::create_dir_all(&dir).map_err(|e| Error::Other(format!("mkdir: {e}")))?;
     let inst_image = image.unwrap_or_else(|| "rootfs-bare.ext4".into());
-    let assets = settings
-        .assets_dir
-        .clone()
-        .map(PathBuf::from)
-        .unwrap_or_else(vm_assets_dir);
+    let assets = vm_assets_dir();
     let base = assets.join(&inst_image);
     let rootfs = dir.join("rootfs.img");
     let staging = dir.join(format!(".rootfs-{}", uuid::Uuid::new_v4()));

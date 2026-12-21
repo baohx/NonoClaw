@@ -146,6 +146,7 @@ pub(super) struct UploadResponse {
 
 #[derive(Debug, Serialize, Clone)]
 pub(super) struct ModelInfo {
+    pub default: bool,
     pub name: String,
     pub label: String,
     #[serde(skip_serializing_if = "Option::is_none")]
