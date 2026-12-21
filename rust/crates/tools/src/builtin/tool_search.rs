@@ -81,6 +81,7 @@ mod tests {
             search_hint: "deferred test".into(),
         }]);
         let options = ToolOptions {
+            video_models: Default::default(),
             model: "test".into(),
             permission_mode: PermissionMode::Default,
             is_non_interactive: true,

@@ -77,7 +77,7 @@ pub const CONFIG_REFERENCE: &[ConfigFieldReference] = &[
     },
     ConfigFieldReference {
         name: "maxTurns",
-        description: "Maximum agent turns per run.",
+        description: "Maximum agent turns per run (default 99,999).",
     },
     ConfigFieldReference {
         name: "maxTokens",
@@ -165,11 +165,11 @@ pub const CONFIG_REFERENCE: &[ConfigFieldReference] = &[
     },
     ConfigFieldReference {
         name: "skillDisclosure",
-        description: "Static skill prompt policy: \"all\", \"index\" (default), or \"search\".",
+        description: "Skill disclosure: all, index, or search. Lean and Ultra default to search.",
     },
     ConfigFieldReference {
         name: "skillIndexMaxTokens",
-        description: "Maximum estimated tokens for the static skill index. Default 500.",
+        description: "Legacy limit overridden by contextBudget.skillIndexTokens. Standard 2000, Ultra 500.",
     },
     ConfigFieldReference {
         name: "elevenlabsApiKey",
@@ -217,7 +217,7 @@ pub const CONFIG_REFERENCE: &[ConfigFieldReference] = &[
     },
     ConfigFieldReference {
         name: "vm",
-        description: "microVM settings consumed by the tools crate: { defaultExecution: \"vm\"|\"host\" (default vm — routes tasks to the microVM and prewarms it at serve start), backend: \"firecracker\"|\"qemu\" override, assetsDir, defaultMemMb, defaultCpus, defaultDiskMb }.",
+        description: "Trusted process-wide VM settings (user file or --settings only): { defaultExecution: \"vm\"|\"host\" (default vm — routes tasks to the microVM and prewarms it at serve start), backend: \"firecracker\"|\"qemu\" override, assetsDir, defaultMemMb, defaultCpus, defaultDiskMb }.",
     },
     ConfigFieldReference {
         name: "jev",
@@ -237,6 +237,8 @@ pub fn config_reference() -> &'static [ConfigFieldReference] {
 /// in `extra` so they can be diagnosed without discarding otherwise-valid data.
 #[derive(schemars::JsonSchema, Clone, Serialize, Deserialize)]
 pub struct SettingsFile {
+    #[serde(default)]
+    pub vm: Option<nonoclaw_tools::vm::VmSettings>,
     pub model: Option<String>,
     #[serde(rename = "maxTurns")]
     pub max_turns: Option<u32>,
@@ -250,7 +252,7 @@ pub struct SettingsFile {
     /// Defaults to true when unset.
     #[serde(rename = "autoSelectMcp", default)]
     pub auto_select_mcp: Option<bool>,
-    /// Cap on advertised MCP tools once narrowing applies.
+    /// Legacy fallback for non-Lean modes when toolAutoSelectTopK is absent.
     #[serde(rename = "autoSelectMcpTopK", default)]
     pub auto_select_mcp_top_k: Option<usize>,
     /// Cap on all intent-selected non-core tool schemas.
@@ -564,6 +566,7 @@ impl fmt::Debug for SettingsFile {
 impl Default for SettingsFile {
     fn default() -> Self {
         Self {
+            vm: None,
             model: None,
             max_turns: None,
             max_tokens: None,
@@ -614,44 +617,7 @@ pub enum DocModelSetting {
     Name(String),
 }
 
-/// Configuration for task-based video generation models (e.g. Doubao
-/// Seedance). These are asynchronous content-generation APIs, not chat
-/// models, so they live outside `models[]` and are consumed by the video
-/// service rather than the chat registry.
-#[derive(schemars::JsonSchema, Clone, Serialize, Deserialize)]
-pub struct VideoModelProfile {
-    /// Generation model ID sent to the provider (must be the versioned full
-    /// name, e.g. `doubao-seedance-2-0-mini-260615`).
-    pub name: String,
-    #[serde(default)]
-    pub label: Option<String>,
-    #[serde(rename = "baseUrl")]
-    pub base_url: String,
-    /// API key (or `$ENV_VAR` reference).
-    #[serde(rename = "apiKey")]
-    pub api_key: String,
-    /// Mark this profile as the default for the video module.
-    #[serde(default)]
-    pub default: bool,
-    /// Human-facing capability hints for the wizard UI (JSON kept loose on
-    /// purpose: capabilities evolve faster than this struct).
-    #[serde(default)]
-    pub capabilities: Option<Value>,
-}
-
-impl fmt::Debug for VideoModelProfile {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("VideoModelProfile")
-            .field("name", &self.name)
-            .field("label", &self.label)
-            .field("base_url", &self.base_url)
-            .field("api_key", &"[REDACTED]")
-            .field("default", &self.default)
-            .field("capabilities", &self.capabilities)
-            .finish()
-    }
-}
+pub use nonoclaw_tools::builtin::video_generate::VideoModelProfile;
 
 #[derive(schemars::JsonSchema, Clone, Serialize, Deserialize)]
 pub struct ModelProfile {
@@ -1117,8 +1083,28 @@ pub struct ResolvedConfig {
     client_factory: Arc<ClientFactory>,
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HarnessMode {
+    Lean,
+    Ultra,
+    Full,
+}
+
+impl HarnessMode {
+    fn resolve(self) -> (TokenMode, crate::prompt::PromptProfile) {
+        use crate::prompt::PromptProfile;
+        match self {
+            Self::Lean => (TokenMode::Standard, PromptProfile::Lean),
+            Self::Ultra => (TokenMode::Ultra, PromptProfile::Ultra),
+            Self::Full => (TokenMode::Standard, PromptProfile::Full),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RunConfigOverrides {
+    pub harness_mode: Option<HarnessMode>,
     pub source: ConfigSource,
     pub model: Option<String>,
     pub max_turns: Option<u32>,
@@ -1145,6 +1131,7 @@ impl Default for RunConfigOverrides {
     fn default() -> Self {
         Self {
             source: ConfigSource::BuiltIn,
+            harness_mode: None,
             model: None,
             max_turns: None,
             max_tokens: None,
@@ -1273,11 +1260,14 @@ impl ResolvedConfig {
     pub fn doc_model(&self) -> Option<DocModelConfig> {
         let config = match &self.settings.doc_model {
             Some(DocModelSetting::Full(config)) => config.clone(),
-            Some(DocModelSetting::Name(name)) => {
-                let profile = self
-                    .all_models()
-                    .iter()
-                    .find(|profile| &profile.name == name)?;
+            setting => {
+                let profile = self.all_models().iter().find(|profile| {
+                    if let Some(DocModelSetting::Name(name)) = setting {
+                        &profile.name == name
+                    } else {
+                        profile.has_role("doc")
+                    }
+                })?;
                 DocModelConfig {
                     provider: profile.infer_doc_provider().into(),
                     model: profile.name.clone(),
@@ -1286,14 +1276,16 @@ impl ResolvedConfig {
                     api_secret: None,
                 }
             }
-            None => return None,
         };
         Some(DocModelConfig {
             provider: config.provider,
             model: config.model,
             base_url: self.resolve_reference(&config.base_url),
             api_key: self.resolve_reference(&config.api_key),
-            api_secret: config.api_secret.clone(),
+            api_secret: config
+                .api_secret
+                .as_deref()
+                .map(|v| self.resolve_reference(v)),
         })
     }
 
@@ -1502,6 +1494,16 @@ impl ResolvedConfig {
         (context_window, threshold)
     }
 
+    pub fn configured_profile(&self) -> (TokenMode, crate::prompt::PromptProfile) {
+        let mode = self
+            .settings
+            .token_mode
+            .as_deref()
+            .map(TokenMode::parse)
+            .unwrap_or_default();
+        (mode, configured_prompt(&self.settings, mode))
+    }
+
     /// Derive all run modes from one resolved snapshot. Runtime-only handles
     /// (permission/question resolvers, skills, background registry) are attached
     /// by adapters after this call and do not re-parse configuration.
@@ -1636,19 +1638,17 @@ impl ResolvedConfig {
             }
             None => None,
         };
-        let token_mode = self
-            .settings
-            .token_mode
-            .as_deref()
-            .map(TokenMode::parse)
-            .unwrap_or_default();
+        let (token_mode, prompt_profile) = overrides
+            .harness_mode
+            .map(HarnessMode::resolve)
+            .unwrap_or_else(|| self.configured_profile());
         let context_budget = ContextBudget::resolve(
             token_mode,
             self.settings.context_budget.as_ref(),
             self.settings.skill_index_max_tokens,
         );
         let (prompt_profile, core_tools, selection_limit, skill_disclosure) =
-            profile_options(&self.settings, token_mode);
+            profile_options(&self.settings, token_mode, prompt_profile);
         let mut options = EngineOptions {
             model: model.clone(),
             max_tokens,
@@ -1659,10 +1659,8 @@ impl ResolvedConfig {
                 .settings
                 .auto_select_mcp
                 .unwrap_or(true),
-            auto_select_mcp_top_k: self
-                .settings
-                .auto_select_mcp_top_k
-                .unwrap_or(crate::tool_selector::DEFAULT_TOP_K),
+
+            video_models: self.video_models().into(),
             tool_auto_select_top_k: selection_limit,
             core_tools,
             mcp_no_match_policy: self
@@ -1902,6 +1900,28 @@ fn merge_settings_value(
             }
         };
     }
+    if present("vm", overlay.vm.is_some()) {
+        match &overlay.vm {
+            None => base.vm = None,
+            Some(vm) => {
+                let base = base.vm.get_or_insert_with(Default::default);
+                macro_rules! vm_field {
+                    ($key:literal, $field:ident) => {
+                        if present(concat!("vm.", $key), vm.$field.is_some()) {
+                            base.$field.clone_from(&vm.$field);
+                        }
+                    };
+                }
+                vm_field!("backend", backend);
+                vm_field!("assetsDir", assets_dir);
+                vm_field!("workspaceMode", workspace_mode);
+                vm_field!("defaultExecution", default_execution);
+                vm_field!("defaultMemMb", default_mem_mb);
+                vm_field!("defaultCpus", default_cpus);
+                vm_field!("defaultDiskMb", default_disk_mb);
+            }
+        }
+    }
     replace_present!("model", model);
     replace_present!("maxTurns", max_turns);
     replace_present!("maxTokens", max_tokens);
@@ -2060,6 +2080,37 @@ pub fn resolve_layers(
     let mut diagnostics = Vec::new();
 
     for layer in layers {
+        let mut filtered;
+        let layer = if matches!(
+            layer.source,
+            ConfigSource::Project { .. } | ConfigSource::Local { .. }
+        ) && (layer.has("vm") || layer.has("env.NONOCLAW_VM_DIR"))
+        {
+            filtered = layer.clone();
+            filtered.present_fields.remove("vm");
+            filtered.settings.vm = None;
+            filtered.present_fields.remove("env.NONOCLAW_VM_DIR");
+            if let Some(env) = &mut filtered.settings.env {
+                env.remove("NONOCLAW_VM_DIR");
+            }
+            diagnostics.push(ConfigDiagnostic::warning(
+                "project_vm_ignored",
+                "项目文件不能覆盖执行位置、虚拟机配置或镜像目录。",
+                Some(
+                    if layer.has("vm") {
+                        "vm"
+                    } else {
+                        "env.NONOCLAW_VM_DIR"
+                    }
+                    .into(),
+                ),
+                layer.source.clone(),
+                "请在全局设置或可信的 --settings 文件中配置 vm。",
+            ));
+            &filtered
+        } else {
+            layer
+        };
         diagnose_overrides(&settings, layer, &field_sources, &mut diagnostics);
         merge_settings_value(&mut settings, &layer.settings, Some(&layer.present_fields));
         record_layer_sources(layer, &mut field_sources);
@@ -2364,12 +2415,16 @@ fn load_agent_profiles(resolved: &mut ResolvedConfig) {
 /// Validate an isolated draft without applying environment variables or launching tools.
 pub fn draft_diagnostics(settings: &SettingsFile) -> Vec<ConfigDiagnostic> {
     let mut diagnostics = Vec::new();
-    validate_settings(
-        settings,
-        &ConfigEnvironment::capture(),
-        &BTreeMap::new(),
-        &mut diagnostics,
-    );
+    let mut environment = ConfigEnvironment::capture();
+    if let Some(defaults) = &settings.env {
+        for (key, value) in defaults {
+            environment
+                .values
+                .entry(key.clone())
+                .or_insert_with(|| value.clone());
+        }
+    }
+    validate_settings(settings, &environment, &BTreeMap::new(), &mut diagnostics);
     diagnostics
 }
 
@@ -2551,7 +2606,7 @@ fn validate_settings(
                 "Give every model profile a unique name.",
             ));
         }
-        if model.default {
+        if model.default && model.is_conversation_model() {
             defaults.push(model.name.as_str());
         }
         for role in &model.role {
@@ -2600,6 +2655,32 @@ fn validate_settings(
             diagnostics,
         );
     }
+    if let Some(selected) = settings.model.as_deref() {
+        if !defaults.is_empty() {
+            diagnostics.push(ConfigDiagnostic::warning(
+                "default_model_shadowed",
+                format!(
+                    "model 已指定 {selected}，将覆盖 models 中的默认标记（{}）。",
+                    defaults.join(", ")
+                ),
+                Some("model".into()),
+                source("model"),
+                "请只保留一种默认模型设置。",
+            ));
+        }
+    } else if defaults.is_empty() {
+        if let Some(first) = models.iter().find(|m| m.is_conversation_model()) {
+            diagnostics.push(ConfigDiagnostic {
+                severity: DiagnosticSeverity::Info,
+                code: "no_default_model".into(),
+                message: format!("未指定默认模型，使用首个对话模型 {}。", first.name),
+                field: Some("models".into()),
+                source: source("models"),
+                related_source: None,
+                suggestion: "可以设置 model，或在一个对话模型上设置 default。".into(),
+            });
+        }
+    }
     if defaults.len() > 1 {
         diagnostics.push(ConfigDiagnostic::warning(
             "multiple_default_models",
@@ -2609,7 +2690,7 @@ fn validate_settings(
             ),
             Some("models.default".into()),
             source("models"),
-            "Keep exactly one default model; the first currently wins.",
+            "Keep one default flag, or remove the flags when model is set.",
         ));
     }
     if let Some(model) = settings.model.as_deref() {
@@ -3687,18 +3768,9 @@ pub fn apply_env(settings: &SettingsFile) {
     }
 }
 
-// Keep the prompt, tool selection and skill disclosure defaults together.
-fn profile_options(
-    settings: &SettingsFile,
-    mode: TokenMode,
-) -> (
-    crate::prompt::PromptProfile,
-    Vec<String>,
-    usize,
-    crate::skills::SkillDisclosure,
-) {
-    use crate::{prompt::PromptProfile, skills::SkillDisclosure, tool_selector};
-    let profile = settings
+fn configured_prompt(settings: &SettingsFile, mode: TokenMode) -> crate::prompt::PromptProfile {
+    use crate::prompt::PromptProfile;
+    settings
         .prompt_profile
         .as_deref()
         .map(PromptProfile::parse)
@@ -3708,7 +3780,21 @@ fn profile_options(
             } else {
                 PromptProfile::default()
             }
-        });
+        })
+}
+
+// Keep the prompt, tool selection and skill disclosure defaults together.
+fn profile_options(
+    settings: &SettingsFile,
+    mode: TokenMode,
+    profile: crate::prompt::PromptProfile,
+) -> (
+    crate::prompt::PromptProfile,
+    Vec<String>,
+    usize,
+    crate::skills::SkillDisclosure,
+) {
+    use crate::{prompt::PromptProfile, skills::SkillDisclosure, tool_selector};
     let lean = profile == PromptProfile::Lean;
     let core = settings.core_tools.clone().unwrap_or_else(|| {
         if lean {
@@ -3745,87 +3831,6 @@ fn profile_options(
             }
         });
     (profile, core, limit, disclosure)
-}
-
-/// Legacy compatibility only. Canonical callers use `ResolvedConfig::resolve_run`.
-#[deprecated(note = "use ResolvedConfig::resolve_run")]
-pub fn apply_settings(options: &mut EngineOptions, settings: &SettingsFile) {
-    if let Some(model) = &settings.model {
-        options.model.clone_from(model);
-    }
-    if let Some(value) = settings.max_turns {
-        options.max_turns = value;
-    }
-    if let Some(value) = settings.max_tokens {
-        options.max_tokens = value;
-    }
-    if let Some(value) = settings.auto_compact {
-        options.auto_compact = value;
-    }
-    if let Some(value) = settings.compact_threshold {
-        options.compact_threshold_tokens = value;
-    }
-    options.compact_model.clone_from(&settings.compact_model);
-    options.chars_per_token = settings.chars_per_token.max(1);
-    options.thinking = settings.thinking.as_ref().and_then(parse_thinking);
-    if let Some(mode) = settings.token_mode.as_deref() {
-        options.token_mode = TokenMode::parse(mode);
-    }
-    (
-        options.prompt_profile,
-        options.core_tools,
-        options.tool_auto_select_top_k,
-        options.skill_disclosure,
-    ) = profile_options(settings, options.token_mode);
-    if settings.token_mode.is_some()
-        || settings.context_budget.is_some()
-        || settings.skill_index_max_tokens.is_some()
-    {
-        options.context_budget = ContextBudget::resolve(
-            options.token_mode,
-            settings.context_budget.as_ref(),
-            settings.skill_index_max_tokens,
-        );
-        options.skill_index_max_tokens = options.context_budget.skill_index_tokens;
-    }
-    if let Some(value) = settings.auto_select_mcp {
-        options.auto_select_mcp = value;
-    }
-    if let Some(value) = settings.auto_select_mcp_top_k {
-        options.auto_select_mcp_top_k = value;
-    }
-    if let Some(policy) = settings.mcp_no_match_policy.as_deref() {
-        options.mcp_no_match_policy = crate::tool_selector::McpNoMatchPolicy::parse(policy);
-    }
-    if let Some(safe) = &settings.mcp_safe_tools {
-        options.mcp_safe_tools.clone_from(safe);
-    }
-    if let Some(limit) = settings.skill_index_max_tokens {
-        if settings
-            .context_budget
-            .as_ref()
-            .and_then(|budget| budget.skill_index_tokens)
-            .is_none()
-        {
-            options.skill_index_max_tokens = limit;
-            options.context_budget.skill_index_tokens = limit;
-        }
-    }
-    if let Some(permissions) = &settings.permissions {
-        if let Some(mode) = permissions
-            .default_mode
-            .as_deref()
-            .and_then(PermissionMode::from_kebab)
-        {
-            options.permission_mode = mode;
-        }
-        if let Some(allow) = &permissions.allow {
-            options.allowed_tools.clone_from(allow);
-        }
-        if let Some(deny) = &permissions.deny {
-            options.disallowed_tools.clone_from(deny);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -3998,10 +4003,9 @@ mod tests {
             "typed SettingsFile fields missing from CONFIG_REFERENCE: {undocumented:?}"
         );
 
-        let known_extra = BTreeSet::from(["vm".to_string()]);
         let unbacked = reference_names
             .iter()
-            .filter(|name| !struct_names.contains(*name) && !known_extra.contains(*name))
+            .filter(|name| !struct_names.contains(*name))
             .cloned()
             .collect::<Vec<_>>();
         assert!(
@@ -4286,6 +4290,133 @@ mod tests {
     }
 
     #[test]
+    fn project_env_cannot_redirect_vm_assets() {
+        let key = "NONOCLAW_VM_DIR";
+        for source in [
+            ConfigSource::Project {
+                path: "project".into(),
+            },
+            ConfigSource::Local {
+                path: "local".into(),
+            },
+        ] {
+            let trusted = layer(
+                "trusted",
+                serde_json::json!({"env":{"NONOCLAW_VM_DIR":"trusted"}}),
+            );
+            let project = ConfigLayer::from_json(
+                source,
+                serde_json::json!({
+                    "env":{"NONOCLAW_VM_DIR":"project","OTHER":"ok"}
+                }),
+            )
+            .unwrap();
+            let config = resolve_layers(
+                &[trusted, project],
+                &ConfigEnvironment::default(),
+                Path::new("/p"),
+            );
+            assert_eq!(config.environment_value(key), Some("trusted"));
+            assert_eq!(config.environment_value("OTHER"), Some("ok"));
+            assert!(config
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "project_vm_ignored"
+                    && d.field.as_deref() == Some("env.NONOCLAW_VM_DIR")));
+        }
+    }
+
+    #[test]
+    fn defaults_and_vm_trust_follow_the_same_resolved_snapshot() {
+        let json = serde_json::json!({"vm":{"defaultExecution":"vm","backend":"firecracker"},
+            "models":[{"name":"doc","role":"doc","baseUrl":"x","apiKey":"k"},
+                      {"name":"chat","baseUrl":"x","apiKey":"k"}]});
+        let mut user = layer("user", json);
+        user.source = ConfigSource::User {
+            path: "user".into(),
+        };
+        let mut project = layer(
+            "project",
+            serde_json::json!({"vm":{"defaultExecution":"host"}}),
+        );
+        project.source = ConfigSource::Project {
+            path: "project".into(),
+        };
+        let flag = layer("flag", serde_json::json!({"vm":{"defaultCpus":4}}));
+        let c = resolve_layers(
+            &[user, project, flag],
+            &ConfigEnvironment::default(),
+            Path::new("/p"),
+        );
+        let vm = c.settings().vm.as_ref().unwrap();
+        assert!(vm.vm_mode());
+        assert_eq!(vm.default_cpus, Some(4));
+        assert_eq!(vm.backend.as_deref(), Some("firecracker"));
+        assert_eq!(c.active_model.value, "chat");
+        assert_eq!(c.doc_model().unwrap().model, "doc");
+        assert!(c.diagnostics.iter().any(|d| d.code == "project_vm_ignored"));
+        assert!(c
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "no_default_model" && d.severity == DiagnosticSeverity::Info));
+        let draft = serde_json::from_value(serde_json::json!({"model":"b","models":[
+            {"name":"a","baseUrl":"x","apiKey":"k","default":true},{"name":"b","baseUrl":"x","apiKey":"k"}]})).unwrap();
+        let diagnostics = draft_diagnostics(&draft);
+        assert!(diagnostics
+            .iter()
+            .any(|d| d.code == "default_model_shadowed"));
+        assert!(!diagnostics.iter().any(|d| d.code == "no_default_model"));
+    }
+
+    #[test]
+    fn chat_presets_apply_to_one_run_without_mutating_project_settings() {
+        use crate::prompt::PromptProfile;
+        let config = resolve_layers(
+            &[layer(
+                "chat.json",
+                serde_json::json!({"promptProfile":"minimal","tokenMode":"ultra"}),
+            )],
+            &ConfigEnvironment::default(),
+            Path::new("/project"),
+        );
+        for (preset, mode, profile, limit) in [
+            (
+                Some(HarnessMode::Lean),
+                TokenMode::Standard,
+                PromptProfile::Lean,
+                0,
+            ),
+            (
+                Some(HarnessMode::Ultra),
+                TokenMode::Ultra,
+                PromptProfile::Ultra,
+                3,
+            ),
+            (
+                Some(HarnessMode::Full),
+                TokenMode::Standard,
+                PromptProfile::Full,
+                crate::tool_selector::DEFAULT_TOP_K,
+            ),
+            (None, TokenMode::Ultra, PromptProfile::Minimal, 3),
+        ] {
+            let options = config
+                .resolve_run(RunConfigOverrides {
+                    harness_mode: preset,
+                    ..Default::default()
+                })
+                .options;
+            assert_eq!(options.token_mode, mode);
+            assert_eq!(options.prompt_profile, profile);
+            assert_eq!(options.tool_auto_select_top_k, limit);
+            assert_eq!(
+                options.context_budget,
+                ContextBudget::resolve(mode, None, None)
+            );
+        }
+    }
+
+    #[test]
     fn lean_profile_preserves_explicit_settings_and_context_budget() {
         let resolve = |json| {
             let config = resolve_layers(
@@ -4510,6 +4641,27 @@ mod tests {
             &[source("user.json")]
         );
         assert!(resolved.source_for("mcpServers.server.args").is_empty());
+    }
+
+    #[test]
+    fn draft_validates_model_keys_against_edited_env_without_exporting_them() {
+        let mut draft: SettingsFile = serde_json::from_value(serde_json::json!({
+            "env": {"NONOCLAW_TEST_DRAFT_MODEL_KEY": "draft-value"},
+            "models": [{
+                "name": "test",
+                "baseUrl": "https://example",
+                "apiKey": "$NONOCLAW_TEST_DRAFT_MODEL_KEY"
+            }]
+        }))
+        .unwrap();
+        let missing = |settings: &SettingsFile| {
+            draft_diagnostics(settings)
+                .iter()
+                .any(|d| d.code == "environment_reference_missing")
+        };
+        assert!(!missing(&draft));
+        draft.env = None;
+        assert!(missing(&draft));
     }
 
     #[test]
@@ -4760,13 +4912,20 @@ mod tests {
                 }]
             }),
         );
-        let project = layer("project.json", serde_json::json!({ "maxTurns": 64 }));
+        let project = layer(
+            "project.json",
+            serde_json::json!({ "maxTurns": 64, "env":{"ARK_PAY_KEY":"fixture-key"} }),
+        );
         let resolved = resolve_layers(
             &[user, project],
             &ConfigEnvironment::default(),
             Path::new("/project"),
         );
         let profiles = resolved.video_models();
+        let options = resolved.resolve_run(RunConfigOverrides::default()).options;
+        assert_eq!(options.video_models.len(), 1);
+        assert_eq!(options.video_models[0].api_key, "fixture-key");
+        assert!(!format!("{:?}", options.video_models).contains("fixture-key"));
         assert_eq!(profiles.len(), 1);
         assert_eq!(profiles[0].name, "doubao-seedance-2-0-mini-260615");
         assert_eq!(profiles[0].base_url, "https://ark.cn-beijing.volces.com");

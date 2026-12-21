@@ -143,7 +143,9 @@ nonoclaw --serve-http 127.0.0.1:8765
 
 全局配置在 `~/.nonoclaw/settings.json`，项目配置在 `.nonoclaw/settings.json`，本地覆盖在 `.nonoclaw/settings.local.json`。桌面版也提供设置界面。上文的 [JSON 示例](#configure) 展示了模型和 VM 配置。不要把 API 密钥提交到项目仓库。`NONOCLAW_HOME` 可以更改运行数据目录，`NONOCLAW_DATA_DIR` 只控制安装位置。
 
-**默认使用六工具 Lean**（[查看实测与复测方法](scripts/profile_benchmark/README.md)）。桌面版打开「全局设置」，按下表修改并保存，完全退出后重新启动。项目配置可以覆盖全局选择。
+**默认使用六工具 Lean**（[查看实测与复测方法](scripts/profile_benchmark/README.md)）。在桌面版或网页版聊天输入框下方，点击模型旁的模式菜单即可切换 Lean、Ultra 或 Full。下一条消息生效，无需重启。已发送或排队的消息保留发送时的模式。选择按项目保存在当前客户端，不改写配置文件。选择「跟随设置」即可恢复项目或全局默认值。
+
+要修改默认值，可在桌面版「全局设置」按下表修改并保存，完全退出后重新启动。项目配置可以覆盖全局选择。
 
 | 方案 | 对话与模型 → 提示词方案 | 上下文与压缩 → 预算方案 |
 |---|---|---|
@@ -152,6 +154,21 @@ nonoclaw --serve-http 127.0.0.1:8765
 | Full | `full` | 未设置或 `standard` |
 
 提示词方案优先于预算方案的默认值。只改提示词不会切换上下文预算。若要复现实测的 Ultra，请在「工具与技能」将旧版 MCP 上限、工具筛选上限和常驻工具恢复为未设置。
+
+聊天框选择会同时指定提示词和预算，优先于上表中的文件设置。跟随设置时，显式 `promptProfile` 只改变提示词，缺省时由预算决定。Lean 默认不自动增加工具，Ultra 默认使用搜索发现技能。显式 `toolAutoSelectTopK`、`coreTools` 和 `skillDisclosure` 仍生效。
+
+| 设置 | 选择顺序 |
+|---|---|
+| 默认对话模型 | `model` → 首个标记 `default` 的对话模型 → 首个对话模型 → 内置默认值 |
+| 摘要模型 | 有效的 `compactModel` → 首个 `compact` 角色 → 当前对话模型 |
+| 文档识别 | `docModel` 名称或内联配置 → 未设置时使用首个 `doc` 角色 |
+| 技能索引预算 | `contextBudget.skillIndexTokens` → `skillIndexMaxTokens` → 预算方案默认值 |
+| 工具筛选上限 | `toolAutoSelectTopK` → 非 Lean 模式下的旧版 `autoSelectMcpTopK` → 方案默认值 |
+
+虚拟机策略由启动时的用户全局配置和显式 `--settings` 决定，后者按字段覆盖前者。项目文件和项目本地文件中的 `vm` 和 `env.NONOCLAW_VM_DIR` 配置会被忽略并提示，避免项目自行切回宿主机。切换项目沿用同一执行策略。QEMU 使用隔离工作区。
+
+Windows 便携包只保留密钥变量引用。打包后应在目标机器配置对应环境变量。构建脚本已移除 `--include-current-secrets`。
+
 
 Lean 默认只带 ToolSearch、Read、Edit、Bash、Grep、Glob，额外工具通过 ToolSearch 激活，下一轮可用。它适合以代码阅读、修改和测试为主的任务。频繁使用多个 MCP 服务可能增加轮次。VM 图形工具、权限检查和压缩阈值保留。Lean 忽略旧版 `autoSelectMcpTopK`。要启用额外的意图筛选，请设置 `toolAutoSelectTopK`。显式设置的 `coreTools`、工具筛选上限、MCP 策略和技能披露优先。
 

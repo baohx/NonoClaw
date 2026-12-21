@@ -421,7 +421,7 @@ function resumeKeepsHistoryUntilConfirmed() {
     "an unconfirmed resume leaves the active conversation usable");
   assert(state().acceptSnapshot("B", 1), "a different session can start at an earlier revision");
   state().loadMessages([{ role: "user", content: "replacement" }]);
-  state().setInfo("model", "B");
+  state().setInfo({ type: "info", model: "model", session_id: "B", available_models: [] });
   assert(state().sessionId === "B" && state().messages[0]?.content === "replacement",
     "the confirmed snapshot replaces history and survives the following info frame");
 }

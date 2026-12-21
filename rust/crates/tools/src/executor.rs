@@ -993,6 +993,7 @@ mod tests {
             .collect::<Vec<_>>();
         let cwd = std::env::temp_dir();
         let options = ToolOptions {
+            video_models: Default::default(),
             model: "test".into(),
             permission_mode: nonoclaw_core::PermissionMode::Default,
             is_non_interactive: true,
@@ -1043,6 +1044,7 @@ mod tests {
         ];
         let cwd = std::env::temp_dir();
         let options = ToolOptions {
+            video_models: Default::default(),
             model: "test".into(),
             permission_mode: nonoclaw_core::PermissionMode::Default,
             is_non_interactive: true,
@@ -1083,6 +1085,7 @@ mod tests {
             std::env::temp_dir().join(format!("nonoclaw-tool-result-{}", uuid::Uuid::new_v4()));
         tokio::fs::create_dir_all(&cwd).await.unwrap();
         let options = ToolOptions {
+            video_models: Default::default(),
             model: "test".into(),
             permission_mode: nonoclaw_core::PermissionMode::Default,
             is_non_interactive: true,
@@ -1166,6 +1169,7 @@ mod tests {
         let executor = executor(registry, 1);
         let cwd = std::env::temp_dir();
         let options = ToolOptions {
+            video_models: Default::default(),
             model: "test".into(),
             permission_mode: nonoclaw_core::PermissionMode::Default,
             is_non_interactive: true,
@@ -1226,6 +1230,7 @@ mod tests {
         );
         let cwd = std::env::temp_dir();
         let options = ToolOptions {
+            video_models: Default::default(),
             model: "test".into(),
             permission_mode: nonoclaw_core::PermissionMode::Default,
             is_non_interactive: true,
@@ -1260,6 +1265,7 @@ mod tests {
         );
         let cwd = std::env::temp_dir();
         let options = ToolOptions {
+            video_models: Default::default(),
             model: "test".into(),
             permission_mode: nonoclaw_core::PermissionMode::Default,
             is_non_interactive: true,

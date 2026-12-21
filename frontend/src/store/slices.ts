@@ -5,6 +5,8 @@ import type {
   ClientMsg,
   FileEntry,
   ImageRef,
+  HarnessMode,
+  InfoMsg,
   ModelHealthEntry,
   ModelInfo,
   PermissionMode,
@@ -82,12 +84,16 @@ export interface SessionSlice {
   availableModels: ModelInfo[];
   /** Reasoning effort selected in the picker; `undefined` = model default. */
   reasoningEffort: string | undefined;
+  harnessDefault?: InfoMsg["harness_mode"];
+  harnessMode?: HarnessMode;
+  harnessKey?: string;
+  setHarnessMode: (mode?: HarnessMode) => void;
   addMessage: (message: ChatMessage) => void;
   ensureStreaming: () => void;
   appendStreaming: (text: string) => void;
   appendThinking: (text: string) => void;
   finishStreaming: () => void;
-  setInfo: (model: string, sessionId: string, hasMobileAccessToken?: boolean, availableModels?: ModelInfo[]) => void;
+  setInfo: (info: InfoMsg, hasMobileAccessToken?: boolean) => void;
   setModel: (model: string) => void;
   setReasoningEffort: (effort: string | undefined) => void;
   setSessions: (sessions: SessionInfoWire[]) => void;
@@ -378,6 +384,18 @@ export const createConnectionSlice: Slice<ConnectionSlice> = (set) => ({
   cleanupConnection: () => set((state) => transitionConnection(connectionState(state), { type: "cleanup" })),
 });
 
+function harnessSelection(info: InfoMsg) {
+  const harnessDefault = info.harness_mode;
+  const harnessKey = info.project_root && harnessDefault
+    ? `nonoclaw:harness:${info.project_root}` : undefined;
+  let harnessMode: HarnessMode | undefined;
+  try {
+    const saved = harnessKey && localStorage.getItem(harnessKey);
+    if (saved === "lean" || saved === "ultra" || saved === "full") harnessMode = saved;
+  } catch {}
+  return { harnessKey, harnessMode, harnessDefault };
+}
+
 export const createSessionSlice: Slice<SessionSlice> = (set, get) => ({
   messages: [],
   historyRawMessages: [],
@@ -402,14 +420,25 @@ export const createSessionSlice: Slice<SessionSlice> = (set, get) => ({
   appendStreaming: (text) => set((state) => appendStreamingTransition(state, text)),
   appendThinking: (text) => set((state) => appendThinkingTransition(state, text)),
   finishStreaming: () => set((state) => finishStreamingTransition(state)),
-  setInfo: (model, sessionId, hasMobileAccessToken = false, availableModels = []) => set((state) => ({
-    ...(state.sessionId && state.sessionId !== sessionId ? boundaryCleanup(state, sessionId) : {}),
-    model,
-    sessionId,
+  setInfo: (info, hasMobileAccessToken = false) => set((state) => ({
+    ...harnessSelection(info),
+    ...(state.sessionId && state.sessionId !== info.session_id ? boundaryCleanup(state, info.session_id) : {}),
+    model: info.model,
+    sessionId: info.session_id,
     hasMobileAccessToken,
-    availableModels,
+    availableModels: info.available_models,
   })),
   setModel: (model) => set({ model }),
+  setHarnessMode: (harnessMode) => {
+    const key = get().harnessKey;
+    if (key) {
+      try {
+        if (harnessMode) localStorage.setItem(key, harnessMode);
+        else localStorage.removeItem(key);
+      } catch {}
+    }
+    set({ harnessMode });
+  },
   setReasoningEffort: (reasoningEffort) => set({ reasoningEffort }),
   setSessions: (sessions) => set({ sessions }),
   acceptSnapshot: (sessionId, revision) => {

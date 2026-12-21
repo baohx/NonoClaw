@@ -112,12 +112,13 @@ module.exports = function bindDesktop(parent, origin, bin, env, home) {
       if (result.error) throw Error(result.error);
       const errors = result.diagnostics.filter((d) => d.severity === "error");
       if (errors.length) throw Error(errors.map((d) => d.message).join(" · "));
+      const warnings = result.diagnostics.filter((d) => d.severity === "warning");
       if (
-        result.diagnostics.length &&
+        warnings.length &&
         dialog.showMessageBoxSync(win, {
           type: "warning",
           message: "配置检查有提示，仍要保存吗？",
-          detail: result.diagnostics.map((d) => d.message).join("\n"),
+          detail: warnings.map((d) => d.message).join("\n"),
           buttons: ["继续编辑", "保存"],
           cancelId: 0,
         }) === 0
@@ -125,7 +126,10 @@ module.exports = function bindDesktop(parent, origin, bin, env, home) {
         return null;
       const next = storage.save(file, text, revision);
       dirty = false;
-      return next;
+      return {
+        revision: next,
+        info: result.diagnostics.filter((d) => d.severity === "info").map((d) => d.message),
+      };
     });
     await win.loadURL(page.href);
   });

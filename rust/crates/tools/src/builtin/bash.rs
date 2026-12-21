@@ -481,6 +481,7 @@ mod tests {
     #[tokio::test]
     async fn runs_inline_when_background_registry_is_unavailable() {
         let options = crate::tool::ToolOptions {
+            video_models: Default::default(),
             model: "test".into(),
             permission_mode: PermissionMode::Default,
             is_non_interactive: true,

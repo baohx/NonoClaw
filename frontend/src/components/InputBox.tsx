@@ -3,7 +3,7 @@ import { useRef, useCallback, useEffect, useState } from "react";
 import { useStore } from "../store";
 import { getBrowserAccessToken, sanitizeBrowserText } from "../security";
 import type { MediaAttachment } from "../store/slices";
-import type { AttachmentRef, PermissionMode, UploadResponse } from "../types";
+import type { AttachmentRef, HarnessMode, PermissionMode, UploadResponse } from "../types";
 
 interface Props {
   onSubmit: (text: string, attachments: AttachmentRef[], previewUrls?: Record<string, string>) => void;
@@ -43,6 +43,9 @@ export default function InputBox({ onSubmit, onCancel, onSetPermissionMode, onSe
   const removeMediaAttachment = useStore((state) => state.removeAttachment);
   const clearAttachments = useStore((state) => state.clearAttachments);
   const sessionId = useStore((state) => state.sessionId);
+  const harnessMode = useStore((state) => state.harnessMode);
+  const harnessDefault = useStore((state) => state.harnessDefault);
+  const setHarnessMode = useStore((state) => state.setHarnessMode);
   const model = useStore((state) => state.model);
   const availableModels = useStore((state) => state.availableModels);
   const reasoningEffort = useStore((state) => state.reasoningEffort);
@@ -331,9 +334,27 @@ export default function InputBox({ onSubmit, onCancel, onSetPermissionMode, onSe
                   title={disabled ? "Model can be changed after this run finishes" : "Model for the next run"}
                 >
                   {!availableModels.length && <option value={model}>{model || "加载模型…"}</option>}
-                  {availableModels.map((item) => <option key={item.name} value={item.name}>{item.label || item.name}</option>)}
+                  {availableModels.map((item) => <option key={item.name} value={item.name}>{item.label || item.name}{item.default ? " · 默认" : ""}</option>)}
                 </select>
               </label>
+              {harnessDefault && (
+                <label className="composer__harness">
+                  <select
+                    aria-label="下一条消息的模式"
+                    title={`当前项目 · ${harnessMode ? "手动选择" : "跟随设置"} · 下一条消息生效`}
+                    value={harnessMode ?? ""}
+                    disabled={inputLocked}
+                    onChange={(event) => setHarnessMode(event.target.value as HarnessMode || undefined)}
+                  >
+                    <option value="" hidden={!harnessMode}>{
+                      harnessMode ? `跟随设置（${harnessDefault}）` : harnessDefault[0].toUpperCase() + harnessDefault.slice(1)
+                    }</option>
+                    <option value="lean">Lean</option>
+                    <option value="ultra">Ultra</option>
+                    <option value="full">Full</option>
+                  </select>
+                </label>
+              )}
               {effortOptions.length > 0 && (
                 <label>
                   <select

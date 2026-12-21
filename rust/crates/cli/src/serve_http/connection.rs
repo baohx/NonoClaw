@@ -1153,11 +1153,24 @@ async fn handle_ws(
             model,
             auth_token: expose_remote_token.then(|| state.auth_token.clone()),
             redact_history: history_redaction_enabled(config),
+            project_root: nonoclaw_core::display_path(config.cwd()),
+            harness_mode: {
+                use nonoclaw_engine::prompt::PromptProfile;
+                match config.configured_profile().1 {
+                    PromptProfile::Lean => "lean",
+                    PromptProfile::Full => "full",
+                    PromptProfile::Ultra => "ultra",
+                    PromptProfile::Minimal => "minimal",
+                    PromptProfile::Custom(_) => "custom",
+                }
+                .into()
+            },
             available_models: config
                 .all_models()
                 .iter()
                 .filter(|p| p.is_conversation_model())
                 .map(|p| ModelInfo {
+                    default: p.name == config.active_model.value,
                     name: p.name.clone(),
                     label: p.label.clone().unwrap_or_else(|| p.name.clone()),
                     context_window: p.context_window,
@@ -1403,6 +1416,7 @@ async fn handle_ws(
                         "prompt": queued.prompt,
                         "model": queued.model,
                         "reasoning_effort": queued.reasoning_effort,
+                        "harness_mode": queued.harness_mode,
                         "max_turns": queued.max_turns,
                         "append_system_prompt": queued.append_system_prompt,
                         "arguments": queued.arguments,
@@ -1868,6 +1882,7 @@ async fn handle_ws(
                 prompt,
                 model,
                 reasoning_effort,
+                harness_mode,
                 max_turns,
                 append_system_prompt,
                 arguments,
@@ -1920,6 +1935,7 @@ async fn handle_ws(
                                     prompt,
                                     model,
                                     reasoning_effort,
+                                    harness_mode,
                                     max_turns,
                                     append_system_prompt,
                                     arguments,
@@ -2034,6 +2050,7 @@ async fn handle_ws(
                                 Some(body.clone()),
                                 arguments.clone(),
                                 None,
+                                harness_mode,
                                 tx2.clone(),
                                 Arc::clone(&s.pending_permissions),
                                 *s.permission_mode.lock().await,
@@ -2247,6 +2264,7 @@ async fn handle_ws(
                         append_system_prompt.clone(),
                         arguments.clone(),
                         reasoning_effort.clone(),
+                        harness_mode,
                         tx2.clone(),
                         Arc::clone(&s.pending_permissions),
                         *s.permission_mode.lock().await,
@@ -3183,6 +3201,7 @@ async fn handle_ws(
                     None,
                     None,
                     None,
+                    None,
                     tx.clone(),
                     Arc::clone(&state.pending_permissions),
                     *state.permission_mode.lock().await,
@@ -3754,6 +3773,8 @@ mod characterization_tests {
                 auth_token: Some("t".into()),
                 redact_history: true,
                 available_models: vec![],
+                harness_mode: "lean".into(),
+                project_root: "/project".into(),
             },
             ServerMsg::SessionList { sessions: vec![] },
             ServerMsg::MessagesLoaded {

@@ -2,43 +2,22 @@
 """Project Linux user settings into a relocatable, MCP-free Windows template."""
 
 import argparse
-import copy
 import json
-import os
+import sys
 from pathlib import Path, PureWindowsPath
 
 
-def _resolve_references(value, env):
-    if isinstance(value, dict):
-        result = {}
-        for key, item in value.items():
-            if key in {"apiKey", "api_key", "apikey"} and isinstance(item, str):
-                result[key] = env.get(item[1:], item) if item.startswith("$") else item
-            else:
-                result[key] = _resolve_references(item, env)
-        return result
-    if isinstance(value, list):
-        return [_resolve_references(item, env) for item in value]
-    return value
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from portable_credentials import sanitize
 
 
-def portable_settings(source, include_secrets=False):
-    """Return a copy; never mutate the caller's Linux settings."""
-    result = _resolve_references(copy.deepcopy(source), source.get("env") or {})
+def portable_settings(source):
+    """Return a sanitized copy without expanding API keys."""
+    result = sanitize(source, source.get("env") or {})
     # Build-host network settings, not a recipient's Windows network.
     result.pop("proxy", None)
     result.pop("proxyMode", None)
     result["mcpServers"] = {}
-    if not include_secrets:
-        result["env"] = {}
-        for section in ("models", "videoModels"):
-            for model in result.get(section, []):
-                if isinstance(model, dict) and "apiKey" in model:
-                    model["apiKey"] = ""
-        if isinstance(result.get("docModel"), dict):
-            result["docModel"]["apiKey"] = ""
-        result["jev"] = {}
-        result["providerBilling"] = {}
     root = "${NONOCLAW_HOME}\\.."
     result["executables"] = {
         "node": {"node": {"path": root + r"\runtime\node\node.exe"}},
@@ -67,10 +46,9 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("source", type=Path)
     parser.add_argument("destination", type=Path)
-    parser.add_argument("--include-current-secrets", action="store_true")
     args = parser.parse_args()
     source = json.loads(args.source.read_text(encoding="utf-8"))
-    result = portable_settings(source, args.include_current_secrets)
+    result = portable_settings(source)
     validate_relative_paths(result)
     args.destination.parent.mkdir(parents=True, exist_ok=True)
     args.destination.write_text(

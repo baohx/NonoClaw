@@ -145,6 +145,7 @@ pub trait QuestionResolver: Send + Sync {
 /// Session-wide options shared by every tool invocation.
 #[derive(Debug, Clone)]
 pub struct ToolOptions {
+    pub video_models: std::sync::Arc<[crate::builtin::video_generate::VideoModelProfile]>,
     pub model: String,
     pub permission_mode: PermissionMode,
     /// `true` for `--print` / SDK mode; tools that need interaction must degrade.

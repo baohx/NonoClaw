@@ -17,15 +17,15 @@ const groups = {
   运行环境: "env executables vm",
 };
 const titles = {
-  model: "默认模型",
+  model: "默认模型（优先于模型列表中的 default）",
   models: "模型列表",
   maxTokens: "每轮最大输出",
   maxTurns: "最大轮数",
   thinking: "思考设置",
-  promptProfile: "提示词方案",
+  promptProfile: "提示词方案（聊天框手动选择优先）",
   autoCompact: "自动压缩",
   compactThreshold: "压缩阈值",
-  compactModel: "摘要模型",
+  compactModel: "摘要模型（优先于 compact 角色）",
   compactMaxTokens: "摘要输出上限",
   contextWindow: "上下文窗口",
   charsPerToken: "每 token 字符数",
@@ -34,7 +34,7 @@ const titles = {
   coreTools: "常驻工具",
   toolAutoSelectTopK: "工具筛选上限",
   skillDisclosure: "技能展示",
-  skillIndexMaxTokens: "技能索引上限",
+  skillIndexMaxTokens: "旧版技能索引上限（contextBudget.skillIndexTokens 优先）",
   autoSelectMcp: "自动筛选 MCP",
   autoSelectMcpTopK: "旧版 MCP 上限（Lean 忽略）",
   mcpNoMatchPolicy: "无匹配时策略",
@@ -46,7 +46,7 @@ const titles = {
   localHistoryRedaction: "本地历史脱敏",
   dreamEnabled: "自动整理记忆",
   dreamIdleMinutes: "空闲分钟数",
-  docModel: "文档模型",
+  docModel: "文档模型（优先于 doc 角色）",
   attachmentConverter: "附件转换器",
   videoModels: "视频模型",
   elevenlabsApiKey: "语音识别密钥",
@@ -55,7 +55,7 @@ const titles = {
   providerBilling: "服务商计费",
   env: "环境变量",
   executables: "工具链路径",
-  vm: "虚拟机",
+  vm: "虚拟机（全局生效，命令行 --settings 可覆盖）",
 };
 const choices = {
   tokenMode: ["standard", "ultra"],
@@ -443,9 +443,9 @@ $("#save").onclick = async () => {
       revision,
     );
     if (next) {
-      revision = next;
+      revision = next.revision;
       changed(false);
-      message("已保存 · 重启 NonoClaw 后全部生效");
+      message(["已保存 · 重启 NonoClaw 后全部生效", ...next.info].join(" · "));
     }
   } catch (e) {
     message(e.message, true);

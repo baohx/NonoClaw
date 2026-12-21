@@ -10,6 +10,36 @@ function resetStore(): void {
   useStore.setState(useStore.getInitialState(), true);
 }
 
+{
+  resetStore();
+  const storage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  const saved = new Map<string, string>();
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+    getItem: (key: string) => saved.get(key),
+    setItem: (key: string, value: string) => saved.set(key, value),
+    removeItem: (key: string) => saved.delete(key),
+  } });
+  try {
+    const open = (root: string) => dispatchServerMessage({
+      type: "info", session_id: root, model: "fixture", available_models: [],
+      project_root: root, harness_mode: "full",
+    });
+    open("/one");
+    assert(useStore.getState().harnessDefault === "full", "picker follows configured mode");
+    useStore.getState().setHarnessMode("ultra");
+    open("/two");
+    assert(!useStore.getState().harnessMode, "override stays in first project");
+    open("/one");
+    assert(useStore.getState().harnessMode === "ultra", "override survives reopening");
+    useStore.getState().setHarnessMode();
+    open("/one");
+    assert(!useStore.getState().harnessMode, "reset restores settings");
+  } finally {
+    if (storage) Object.defineProperty(globalThis, "localStorage", storage);
+    else Reflect.deleteProperty(globalThis, "localStorage");
+  }
+}
+
 /** info + authoritative snapshot so the ordering guard has a session to match. */
 function establishSession(): void {
   dispatchServerMessage({

@@ -223,6 +223,7 @@ mod tests {
     async fn agent_and_coordinator_normalize_optional_profile_consistently() {
         let runner = RecordingRunner::default();
         let options = crate::tool::ToolOptions {
+            video_models: Default::default(),
             model: "fixture-model".into(),
             permission_mode: nonoclaw_core::PermissionMode::Auto,
             is_non_interactive: true,
@@ -321,6 +322,7 @@ mod tests {
     #[tokio::test]
     async fn legacy_top_level_shape_is_rejected_with_a_valid_tasks_example() {
         let options = crate::tool::ToolOptions {
+            video_models: Default::default(),
             model: "fixture-model".into(),
             permission_mode: nonoclaw_core::PermissionMode::Auto,
             is_non_interactive: true,
