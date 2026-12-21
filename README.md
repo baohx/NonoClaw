@@ -165,7 +165,7 @@ nonoclaw --serve-http 127.0.0.1:8765
 | 技能索引预算 | `contextBudget.skillIndexTokens` → `skillIndexMaxTokens` → 预算方案默认值 |
 | 工具筛选上限 | `toolAutoSelectTopK` → 非 Lean 模式下的旧版 `autoSelectMcpTopK` → 方案默认值 |
 
-虚拟机策略由启动时的用户全局配置和显式 `--settings` 决定，后者按字段覆盖前者。项目文件和项目本地文件中的 `vm` 配置会被忽略并提示，避免项目自行切回宿主机。切换项目沿用同一执行策略。QEMU 使用隔离工作区。
+虚拟机策略由启动时的用户全局配置和显式 `--settings` 决定，后者按字段覆盖前者。项目文件和项目本地文件中的 `vm` 和 `env.NONOCLAW_VM_DIR` 配置会被忽略并提示，避免项目自行切回宿主机。切换项目沿用同一执行策略。QEMU 使用隔离工作区。
 
 Windows 便携包只保留密钥变量引用。打包后应在目标机器配置对应环境变量。构建脚本已移除 `--include-current-secrets`。
 

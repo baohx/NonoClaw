@@ -2080,27 +2080,39 @@ pub fn resolve_layers(
     let mut diagnostics = Vec::new();
 
     for layer in layers {
-        diagnose_overrides(&settings, layer, &field_sources, &mut diagnostics);
-        let mut present = &layer.present_fields;
         let mut filtered;
-        if layer.has("vm")
-            && matches!(
-                layer.source,
-                ConfigSource::Project { .. } | ConfigSource::Local { .. }
-            )
+        let layer = if matches!(
+            layer.source,
+            ConfigSource::Project { .. } | ConfigSource::Local { .. }
+        ) && (layer.has("vm") || layer.has("env.NONOCLAW_VM_DIR"))
         {
-            filtered = layer.present_fields.clone();
-            filtered.remove("vm");
-            present = &filtered;
+            filtered = layer.clone();
+            filtered.present_fields.remove("vm");
+            filtered.settings.vm = None;
+            filtered.present_fields.remove("env.NONOCLAW_VM_DIR");
+            if let Some(env) = &mut filtered.settings.env {
+                env.remove("NONOCLAW_VM_DIR");
+            }
             diagnostics.push(ConfigDiagnostic::warning(
                 "project_vm_ignored",
-                "项目文件不能覆盖执行位置和虚拟机配置。",
-                Some("vm".into()),
+                "项目文件不能覆盖执行位置、虚拟机配置或镜像目录。",
+                Some(
+                    if layer.has("vm") {
+                        "vm"
+                    } else {
+                        "env.NONOCLAW_VM_DIR"
+                    }
+                    .into(),
+                ),
                 layer.source.clone(),
                 "请在全局设置或可信的 --settings 文件中配置 vm。",
             ));
-        }
-        merge_settings_value(&mut settings, &layer.settings, Some(present));
+            &filtered
+        } else {
+            layer
+        };
+        diagnose_overrides(&settings, layer, &field_sources, &mut diagnostics);
+        merge_settings_value(&mut settings, &layer.settings, Some(&layer.present_fields));
         record_layer_sources(layer, &mut field_sources);
     }
 
@@ -4275,6 +4287,43 @@ mod tests {
         // Nothing selected -> untouched.
         let cfg = resolved.resolve_run(RunConfigOverrides::default());
         assert_eq!(cfg.options.reasoning_effort, None);
+    }
+
+    #[test]
+    fn project_env_cannot_redirect_vm_assets() {
+        let key = "NONOCLAW_VM_DIR";
+        for source in [
+            ConfigSource::Project {
+                path: "project".into(),
+            },
+            ConfigSource::Local {
+                path: "local".into(),
+            },
+        ] {
+            let trusted = layer(
+                "trusted",
+                serde_json::json!({"env":{"NONOCLAW_VM_DIR":"trusted"}}),
+            );
+            let project = ConfigLayer::from_json(
+                source,
+                serde_json::json!({
+                    "env":{"NONOCLAW_VM_DIR":"project","OTHER":"ok"}
+                }),
+            )
+            .unwrap();
+            let config = resolve_layers(
+                &[trusted, project],
+                &ConfigEnvironment::default(),
+                Path::new("/p"),
+            );
+            assert_eq!(config.environment_value(key), Some("trusted"));
+            assert_eq!(config.environment_value("OTHER"), Some("ok"));
+            assert!(config
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "project_vm_ignored"
+                    && d.field.as_deref() == Some("env.NONOCLAW_VM_DIR")));
+        }
     }
 
     #[test]
