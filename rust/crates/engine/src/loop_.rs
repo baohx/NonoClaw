@@ -5403,7 +5403,7 @@ mod tests {
             &serde_json::from_value(serde_json::json!({"promptProfile":"lean"})).unwrap(),
         );
         let (core, lean) = measure(&options, &[]);
-        assert_eq!(core, ["ToolSearch", "Read", "Edit", "Bash"]);
+        assert_eq!(core, ["ToolSearch", "Read", "Edit", "Bash", "Grep", "Glob"]);
         assert!(lean < full && lean < ultra);
         let (expanded, _) = measure(&options, &["Write".into()]);
         assert!(expanded.starts_with(&core));

@@ -75,9 +75,11 @@ User settings live in `~/.nonoclaw/settings.json`. Project settings live in `.no
 
 ### Lean coding profile
 
+[Ultra and Lean benchmark](scripts/profile_benchmark/README.md)
+
 Set `"promptProfile": "lean"` in settings or choose **lean** in the desktop prompt profile menu. Restart the app. Remove the field to restore the default for your token mode.
 
-Lean starts with ToolSearch, Read, Edit and Bash. It skips automatic tool selection from past prompts. ToolSearch can activate additional schemas on the next request, so tasks that need many integrations may take more turns. Explicit core tools, selection limits, MCP policies and skill disclosure still apply. VM mode keeps its browser and desktop tools. This profile leaves permissions, model limits and compaction thresholds unchanged.
+Lean starts with ToolSearch, Read, Edit, Bash, Grep and Glob. Lean ignores the legacy `autoSelectMcpTopK` setting. Set `toolAutoSelectTopK` explicitly to enable intent selection. By default it skips automatic tool selection from past prompts. ToolSearch can activate additional schemas on the next request, so tasks that need many integrations may take more turns. Explicit core tools, selection limits, MCP policies and skill disclosure still apply. VM mode keeps its browser and desktop tools. This profile leaves permissions, model limits and compaction thresholds unchanged.
 
 To compare prompt and tool sizes locally, run `cd rust && cargo test -p nonoclaw-engine lean_payload -- --nocapture`. The fixture counts system text and tool JSON with the GPT-4o tokenizer. For a real comparison, repeat the same task with the same model and fresh sessions. Check the result, total billed tokens, cache hits, turns and elapsed time.
 
@@ -141,9 +143,9 @@ nonoclaw --serve-http 127.0.0.1:8765
 
 全局配置在 `~/.nonoclaw/settings.json`，项目配置在 `.nonoclaw/settings.json`，本地覆盖在 `.nonoclaw/settings.local.json`。桌面版也提供设置界面。上文的 [JSON 示例](#configure) 展示了模型和 VM 配置。不要把 API 密钥提交到项目仓库。`NONOCLAW_HOME` 可以更改运行数据目录，`NONOCLAW_DATA_DIR` 只控制安装位置。
 
-**按需加载工具**。在桌面设置的「对话与模型 → 提示词方案」选择 `lean`，或在项目的 `.nonoclaw/settings.local.json` 中添加 `"promptProfile": "lean"`，重启后生效。删除这一项可恢复预算方案的默认值。
+**按需加载工具**（[查看实测与复测方法](scripts/profile_benchmark/README.md)）。在桌面设置的「对话与模型 → 提示词方案」选择 `lean`，或在项目的 `.nonoclaw/settings.local.json` 中添加 `"promptProfile": "lean"`，重启后生效。删除这一项可恢复预算方案的默认值。
 
-Lean 默认只带 ToolSearch、Read、Edit、Bash，额外工具通过 ToolSearch 激活，下一轮可用。它适合以代码阅读、修改和测试为主的任务。频繁使用多个 MCP 服务可能增加轮次。VM 图形工具、权限检查和压缩阈值保留。显式设置的 `coreTools`、工具筛选上限、MCP 策略和技能披露优先。
+Lean 默认只带 ToolSearch、Read、Edit、Bash、Grep、Glob，额外工具通过 ToolSearch 激活，下一轮可用。它适合以代码阅读、修改和测试为主的任务。频繁使用多个 MCP 服务可能增加轮次。VM 图形工具、权限检查和压缩阈值保留。Lean 忽略旧版 `autoSelectMcpTopK`。要启用额外的意图筛选，请设置 `toolAutoSelectTopK`。显式设置的 `coreTools`、工具筛选上限、MCP 策略和技能披露优先。
 
 ### 项目 VM 与同步
 

@@ -36,7 +36,7 @@ const titles = {
   skillDisclosure: "技能展示",
   skillIndexMaxTokens: "技能索引上限",
   autoSelectMcp: "自动筛选 MCP",
-  autoSelectMcpTopK: "旧版 MCP 上限",
+  autoSelectMcpTopK: "旧版 MCP 上限（Lean 忽略）",
   mcpNoMatchPolicy: "无匹配时策略",
   mcpSafeTools: "安全工具",
   mcpServers: "MCP 服务",

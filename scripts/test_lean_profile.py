@@ -49,7 +49,7 @@ class LeanProfileTest(unittest.TestCase):
             home = Path(project) / "home"
             home.mkdir()
             config = {
-                "promptProfile": "lean", "dreamEnabled": False,
+                "promptProfile": "lean", "autoSelectMcpTopK": 15, "dreamEnabled": False,
                 "vm": {"defaultExecution": "host"},
                 "models": [{
                     "name": "gpt-4o", "apiKey": "local", "apiFormat": "openai",
@@ -68,7 +68,7 @@ class LeanProfileTest(unittest.TestCase):
             finally:
                 server.shutdown()
             self.assertEqual(result.returncode, 0, result.stderr)
-            core = ["ToolSearch", "Read", "Edit", "Bash"]
+            core = ["ToolSearch", "Read", "Edit", "Bash", "Grep", "Glob"]
             self.assertEqual(server.schemas, [core, core + ["SkillSearch"]])
             self.assertEqual(result.stdout.strip(), "OK")
 

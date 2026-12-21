@@ -93,11 +93,11 @@ pub const CONFIG_REFERENCE: &[ConfigFieldReference] = &[
     },
     ConfigFieldReference {
         name: "autoSelectMcpTopK",
-        description: "Legacy MCP relevance cap; toolAutoSelectTopK takes precedence.",
+        description: "Legacy selection limit, ignored by Lean. Use toolAutoSelectTopK to override the profile.",
     },
     ConfigFieldReference {
         name: "toolAutoSelectTopK",
-        description: "Maximum intent-selected non-core tool schemas. Default 5.",
+        description: "Maximum additional intent-selected tools. Defaults to 5 in Full, 3 in Ultra and none in Lean.",
     },
     ConfigFieldReference {
         name: "coreTools",
@@ -3725,15 +3725,12 @@ fn apply_lean_defaults(options: &mut EngineOptions, settings: &SettingsFile) {
         return;
     }
     if settings.core_tools.is_none() {
-        options.core_tools = ["ToolSearch", "Read", "Edit", "Bash"]
+        options.core_tools = ["ToolSearch", "Read", "Edit", "Bash", "Grep", "Glob"]
             .map(String::from)
             .into();
     }
-    if settings
-        .tool_auto_select_top_k
-        .or(settings.auto_select_mcp_top_k)
-        .is_none()
-    {
+    // A legacy MCP limit must not opt Lean into replaying every prior prompt.
+    if settings.tool_auto_select_top_k.is_none() {
         options.tool_auto_select_top_k = 0;
     }
     if settings.skill_disclosure.is_none() {
@@ -4318,12 +4315,20 @@ mod tests {
                 .any(|d| d.code == "invalid_prompt_profile"));
             config.resolve_run(RunConfigOverrides::default()).options
         };
-        let lean = resolve(serde_json::json!({"promptProfile":"lean"}));
+        let lean = resolve(serde_json::json!({"promptProfile":"lean","autoSelectMcpTopK":15}));
+        for profile in ["full", "ultra"] {
+            let options =
+                resolve(serde_json::json!({"promptProfile":profile,"autoSelectMcpTopK":15}));
+            assert_eq!(options.tool_auto_select_top_k, 15);
+        }
         assert_eq!(
             lean.context_budget,
             resolve(serde_json::json!({})).context_budget
         );
-        assert_eq!(lean.core_tools, ["ToolSearch", "Read", "Edit", "Bash"]);
+        assert_eq!(
+            lean.core_tools,
+            ["ToolSearch", "Read", "Edit", "Bash", "Grep", "Glob"]
+        );
         assert_eq!(lean.tool_auto_select_top_k, 0);
         assert_eq!(
             lean.skill_disclosure,
@@ -4331,7 +4336,7 @@ mod tests {
         );
         let custom = resolve(serde_json::json!({
             "promptProfile":"lean", "tokenMode":"ultra", "coreTools":["Read"],
-            "toolAutoSelectTopK":2, "skillDisclosure":"all"
+            "autoSelectMcpTopK":15, "toolAutoSelectTopK":2, "skillDisclosure":"all"
         }));
         assert_eq!(custom.core_tools, ["Read"]);
         assert_eq!(custom.tool_auto_select_top_k, 2);

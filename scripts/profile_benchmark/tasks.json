@@ -1,0 +1,38 @@
+[
+  {
+    "name": "format",
+    "prompt": "修复聊天工具输入展示。formatToolInput 的树形输出中单个字符串值的 4000 字符上限应按 Unicode 码点计算，不能切坏 emoji。超过才截取前4000个码点并追加一个 …，顶层字符串仍原样返回。 仅修改 frontend/src/format.ts，不改测试。使用 Read 和 Edit 完成，验证由外部自动运行，不运行命令。完成后简短说明。",
+    "target": "frontend/src/format.ts",
+    "companion": "frontend/src/format.test.ts"
+  },
+  {
+    "name": "audit",
+    "prompt": "修复缓存审计解析不稳定的问题。parse_session 读 JSONL 时除跳过坏 JSON，还要跳过非对象的合法 JSON（null、数组、字符串、数字、布尔值），后续 run_outcome 仍正确分组，保留其他对象及顺序。 仅修改 scripts/cache_audit.py，不改测试。使用 Read 和 Edit 完成，验证由外部自动运行，不运行命令。完成后简短说明。",
+    "target": "scripts/cache_audit.py",
+    "companion": "scripts/test_cache_audit.py"
+  },
+  {
+    "name": "patch",
+    "prompt": "改进 SWE-bench 补丁收集。没有 gitignore 时也应排除任意层级未跟踪的 node_modules/ 和 .venv/ 内文件，但仍收集这些目录中已跟踪文件的修改，保留普通新增源码与名称近似目录。不要改变真实暂存区。 仅修改 scripts/swebench_patch.py，不改测试。使用 Read 和 Edit 完成，验证由外部自动运行，不运行命令。完成后简短说明。",
+    "target": "scripts/swebench_patch.py",
+    "companion": "scripts/test_swebench_patch.py"
+  },
+  {
+    "name": "search",
+    "prompt": "修复执行轨迹搜索残留。当同一个 recordId 已索引后更新为 requestOnly，旧文本必须从搜索和 size 中消失，首次移除计为一次更改，重复移除计0。恢复普通记录后能再次搜索。 找到对应实现并修改，仅修改相关源码，不改测试。外部会自动验证，完成后简短说明。",
+    "target": "frontend/src/ledger/search.ts",
+    "companion": "frontend/src/ledger/types.ts"
+  },
+  {
+    "name": "label",
+    "prompt": "修复执行轨迹 token 数边界。formatTokenCount 中会四舍五入成 1000k 的值从绝对值 999500 起就应展示为 1.0M，支持负数，其他区间及空值格式保持原样。 找到对应实现并修改，仅修改相关源码，不改测试。外部会自动验证，完成后简短说明。",
+    "target": "frontend/src/ledger/types.ts",
+    "companion": "frontend/src/ledger/search.ts"
+  },
+  {
+    "name": "portable",
+    "prompt": "改进便携版配置。portable_settings 必须递归移除任意嵌套字典或列表中名为 debugLogPath 或 traceLogPath 的字段（大小写不敏感），无论 include_secrets 是否开启，其余字段行为不变，不能修改原始入参。 找到对应实现并修改，仅修改相关源码，不改测试。外部会自动验证，完成后简短说明。",
+    "target": "scripts/prepare-portable-settings.py",
+    "companion": "scripts/verify-portable-electron.py"
+  }
+]
