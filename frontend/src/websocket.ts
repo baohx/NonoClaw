@@ -23,6 +23,11 @@ interface SocketRuntime {
   opening: boolean;
 }
 
+export function encodeGitAction(request: Extract<ClientMsg, { type: "git_action" }>): string {
+  // The guest generates an ID when plain HTTP lacks randomUUID.
+  return JSON.stringify({ ...request, request_id: request.request_id ?? globalThis.crypto?.randomUUID?.() });
+}
+
 function websocketUrl(url: string): string {
   const params = new URLSearchParams(window.location.search);
   const token = getBrowserAccessToken(window.location.search);
@@ -242,7 +247,7 @@ export function useWebSocket(url: string) {
         finish(result);
       } };
       runtime.gitPending = pending;
-      try { socket.send(JSON.stringify({ ...request, request_id: request.request_id ?? crypto.randomUUID() })); } catch { interruptGit(runtime); }
+      try { socket.send(encodeGitAction(request)); } catch { interruptGit(runtime); }
     });
   }
 

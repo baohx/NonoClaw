@@ -1,9 +1,23 @@
 import { useStore } from "./store.ts";
-import { discardPendingDeltas, dispatchServerMessage, switchResponse } from "./websocket.ts";
+import { encodeGitAction, discardPendingDeltas, dispatchServerMessage, switchResponse } from "./websocket.ts";
 import type { ProjectInfo, ServerMsg } from "./types.ts";
 
 function assert(condition: boolean, message: string): asserts condition {
   if (!condition) throw new Error(`websocket invariant failed: ${message}`);
+}
+
+{
+  const saved = Object.getOwnPropertyDescriptor(globalThis, "crypto");
+  const request = { type: "git_action", cwd: "/one", action: { kind: "inspect" } } as const;
+  try {
+    Object.defineProperty(globalThis, "crypto", { configurable: true, value: {} });
+    assert(encodeGitAction(request) === JSON.stringify(request), "HTTP can defer the request ID to the VM");
+    const id = "3f12a011-30e6-42f0-9698-685b9f6bb964";
+    assert(JSON.parse(encodeGitAction({ ...request, request_id: id })).request_id === id, "retain supplied ID");
+  } finally {
+    if (saved) Object.defineProperty(globalThis, "crypto", saved);
+    else Reflect.deleteProperty(globalThis, "crypto");
+  }
 }
 
 {
