@@ -1337,7 +1337,12 @@ fn serialize_body_anthropic(params: &RequestParams) -> Result<String> {
         body["tool_choice"] = serde_json::to_value(tc)?;
     }
     if let Some(thinking) = &params.thinking {
-        body["thinking"] = serde_json::to_value(thinking)?;
+        body["thinking"] = match thinking {
+            ThinkingConfig::Adaptive { .. } => serde_json::json!({"type":"adaptive"}),
+            ThinkingConfig::Enabled { budget_tokens } => {
+                serde_json::json!({"type":"enabled","budget_tokens":budget_tokens})
+            }
+        };
     }
     if let Some(effort) = &params.reasoning_effort {
         body["output_config"] = serde_json::json!({ "effort": effort });
@@ -3467,6 +3472,26 @@ mod tests {
             extra_body: None,
             trace_label: Some("provider-fixture".into()),
             session_id: None,
+        }
+    }
+
+    #[test]
+    fn anthropic_thinking_has_a_protocol_type() {
+        let mut params = fixture_params();
+        for (thinking, expected) in [
+            (
+                ThinkingConfig::adaptive(),
+                serde_json::json!({"type":"adaptive"}),
+            ),
+            (
+                ThinkingConfig::enabled(4096),
+                serde_json::json!({"type":"enabled","budget_tokens":4096}),
+            ),
+        ] {
+            params.thinking = Some(thinking);
+            let body: serde_json::Value =
+                serde_json::from_str(&serialize_body_anthropic(&params).unwrap()).unwrap();
+            assert_eq!(body["thinking"], expected);
         }
     }
 

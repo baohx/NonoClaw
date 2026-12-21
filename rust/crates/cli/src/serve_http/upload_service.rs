@@ -480,6 +480,7 @@ mod tests {
         std::fs::write(
             &settings_path,
             serde_json::to_vec(&serde_json::json!({
+                "attachmentConverter": "legacy",
                 "docModel": {
                     "provider": "deepseek_ocr",
                     "model": "fixture-doc-model",

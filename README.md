@@ -153,7 +153,7 @@ nonoclaw --serve-http 127.0.0.1:8765
 | Ultra | 未设置 | `ultra` |
 | Full | `full` | 未设置或 `standard` |
 
-提示词方案优先于预算方案的默认值。只改提示词不会切换上下文预算。若要复现实测的 Ultra，请在「工具与技能」将旧版 MCP 上限、工具筛选上限和常驻工具恢复为未设置。
+提示词方案优先于预算方案的默认值。只改提示词不会切换上下文预算。若要复现实测的 Ultra，请在「兼容设置」重置旧版 MCP 上限，在「工具与技能」重置工具筛选上限和常驻工具。
 
 聊天框选择会同时指定提示词和预算，优先于上表中的文件设置。跟随设置时，显式 `promptProfile` 只改变提示词，缺省时由预算决定。Lean 默认不自动增加工具，Ultra 默认使用搜索发现技能。显式 `toolAutoSelectTopK`、`coreTools` 和 `skillDisclosure` 仍生效。
 
@@ -164,6 +164,14 @@ nonoclaw --serve-http 127.0.0.1:8765
 | 文档识别 | `docModel` 名称或内联配置 → 未设置时使用首个 `doc` 角色 |
 | 技能索引预算 | `contextBudget.skillIndexTokens` → `skillIndexMaxTokens` → 预算方案默认值 |
 | 工具筛选上限 | `toolAutoSelectTopK` → 非 Lean 模式下的旧版 `autoSelectMcpTopK` → 方案默认值 |
+
+桌面版「兼容设置」只列出已经填写的旧字段，搜索仍可找到它们。新配置建议在模型列表中设置 `default`、`contextWindow` 和 `charsPerToken`。省略 `coreTools` 即可使用各模式的内置工具。空数组会替换内置列表。
+
+- `models[].profile` 填不带扩展名的文件名。例如 `reviewer` 优先查找项目的 `.nonoclaw/agents/reviewer.md`，其次查找用户目录的 `~/.nonoclaw/agents/reviewer.md`。在 YAML 文件头中写入 `name: reviewer` 和 `system_prompt_append: 先列出风险及对应位置`，用单独一行的 `---` 包围文件头。权限与工具列表也可由此文件覆盖，请只使用可信配置。
+- `thinking` 留空或填 `false` 表示不发送此参数。`true` 请求自适应思考，`{"type":"enabled","budget_tokens":4096}` 请求固定预算。各接口支持程度不同，混用时建议留空，按模型使用聊天框的推理强度菜单。
+- `promptProfile: "minimal"` 只精简基础指令，不改变上下文预算。分区预算留空时沿用内置值，在设置页展开 `contextBudget` 可查看标准和 Ultra 的默认值。
+- `skillDisclosure` 可选 `search` 按需搜索、`index` 列出名称或 `all` 加入技能说明。自动筛选 MCP 时，`mcpNoMatchPolicy: "safe"` 会在没有匹配项时展示 `mcpSafeTools` 中的完整工具名，例如 `["mcp__docs__search"]`。工具权限仍独立检查。
+- 语音识别使用 `ELEVENLABS_API_KEY`，可在系统环境或「运行环境 → env」中设置。旧的顶层 `elevenlabsApiKey` 不再读取。
 
 虚拟机策略由启动时的用户全局配置和显式 `--settings` 决定，后者按字段覆盖前者。项目文件和项目本地文件中的 `vm` 和 `env.NONOCLAW_VM_DIR` 配置会被忽略并提示，避免项目自行切回宿主机。切换项目沿用同一执行策略。QEMU 使用隔离工作区。
 

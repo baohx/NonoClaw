@@ -5,16 +5,17 @@ document.documentElement.classList.toggle(
 );
 const $ = (selector) => document.querySelector(selector);
 const groups = {
-  对话与模型: "model models maxTurns maxTokens thinking promptProfile",
+  对话与模型: "models maxTurns maxTokens thinking promptProfile",
   上下文与压缩:
-    "autoCompact compactThreshold compactModel compactMaxTokens contextWindow charsPerToken tokenMode contextBudget",
+    "autoCompact compactThreshold compactModel compactMaxTokens tokenMode contextBudget",
   工具与技能:
-    "toolAutoSelectTopK coreTools skillDisclosure skillIndexMaxTokens autoSelectMcp autoSelectMcpTopK mcpNoMatchPolicy mcpSafeTools",
+    "toolAutoSelectTopK coreTools skillDisclosure autoSelectMcp mcpNoMatchPolicy mcpSafeTools",
   "MCP 与扩展": "mcpServers hooks jev",
   权限与记忆: "permissions localHistoryRedaction dreamEnabled dreamIdleMinutes",
-  文档与媒体: "docModel attachmentConverter videoModels elevenlabsApiKey",
+  文档与媒体: "docModel attachmentConverter videoModels",
   网络与计费: "proxy proxyMode providerBilling",
   运行环境: "env executables vm",
+  兼容设置: "model contextWindow charsPerToken skillIndexMaxTokens autoSelectMcpTopK",
 };
 const titles = {
   model: "默认模型（优先于模型列表中的 default）",
@@ -49,7 +50,6 @@ const titles = {
   docModel: "文档模型（优先于 doc 角色）",
   attachmentConverter: "附件转换器",
   videoModels: "视频模型",
-  elevenlabsApiKey: "语音识别密钥",
   proxy: "代理地址",
   proxyMode: "代理模式",
   providerBilling: "服务商计费",
@@ -68,7 +68,22 @@ const choices = {
   "vm.workspaceMode": ["shared", "isolated"],
   "vm.defaultExecution": ["vm", "host"],
 };
-let schema,
+const hints = {
+  model: "旧配置优先于模型列表中的 default。建议只为一个对话模型开启 default。",
+  models: "用 default 指定默认对话模型。profile 可填项目 .nonoclaw/agents/ 下的文件名，不含 .md。留空使用普通对话。",
+  contextWindow: "仅在模型未声明 contextWindow 时使用。建议在模型列表中分别填写。",
+  charsPerToken: "估算 token 时每个 token 对应的字符数。模型值优先，全局未设置时为 4。",
+  thinking: "全局生效，只适合支持该选项的接口。混用模型时建议留空。关闭表示不发送 thinking 参数。",
+  promptProfile: "minimal 仅保留身份、安全与任务完成指令，不切换预算。聊天框手动选择的模式优先。",
+  contextBudget: "每项单位为估算 token。输入框显示标准与 Ultra 的内置值。仅填写要覆盖的项，手动值会影响两种预算。",
+  skillDisclosure: "search 按需查找，index 列出技能名称，all 加入技能说明。Lean 和 Ultra 默认 search，Full 配标准预算默认 index。",
+  coreTools: "建议留空。填写会替换当前模式的常驻列表，ToolSearch 始终保留。删除整个选项可恢复默认。",
+  skillIndexMaxTokens: "仅在 contextBudget.skillIndexTokens 未设置时生效。建议改用分区预算。",
+  autoSelectMcpTopK: "仅在非 Lean 模式且未设置 toolAutoSelectTopK 时生效。新上限也影响 Lean，不能直接等值迁移。",
+  mcpSafeTools: "启用自动筛选且无匹配时策略为 safe 时，列出要展示的完整工具名，例如 mcp__docs__search。不会授予执行权限。",
+};
+let budgets,
+  schema,
   descriptions,
   draft,
   revision,
@@ -253,6 +268,30 @@ function field(parent, obj, key, spec, path, required = false) {
     }
     return;
   }
+  if (path === "thinking") {
+    const select = el(row, "select");
+    select.ariaLabel = path;
+    for (const [key, label] of [["", "跟随模型"], ["off", "关闭"], ["adaptive", "自适应"], ["enabled", "固定预算"]])
+      select.add(new Option(label, key));
+    const fixed = value?.budget_tokens != null;
+    select.value = value == null ? "" : value === false ? "off" : fixed ? "enabled" : "adaptive";
+    select.onchange = () => {
+      if (!select.value) delete obj[key];
+      else obj[key] = select.value === "enabled" ? { type: "enabled", budget_tokens: 4096 } : select.value === "adaptive";
+      refresh();
+    };
+    if (fixed) {
+      const input = el(row, "input");
+      input.type = "number";
+      input.ariaLabel = "thinking.budget_tokens";
+      input.min = 1;
+      input.max = 4294967295;
+      input.required = true;
+      input.value = value.budget_tokens;
+      input.oninput = () => mutate({ type: "enabled", budget_tokens: input.valueAsNumber });
+    }
+    return;
+  }
   const options =
     choices[path] || (type === "boolean" ? ["true", "false"] : null);
   if (options) {
@@ -294,6 +333,10 @@ function field(parent, obj, key, spec, path, required = false) {
     input.spellcheck = false;
     input.value = value ?? "";
     input.placeholder = required ? "必填" : "未设置";
+    if (path.startsWith("contextBudget.") && budgets?.standard[key] != null)
+      input.placeholder = "标准 " + budgets.standard[key] + " / Ultra " + budgets.ultra[key];
+    if (path.endsWith(".profile") && path.startsWith("models."))
+      input.placeholder = "可选，例如 reviewer（不含 .md）";
     if (type === "integer") {
       input.min = spec.minimum ?? 0;
       input.max =
@@ -366,6 +409,7 @@ function render() {
     ? Object.keys(schema.properties)
     : groups[current].split(" ");
   for (const key of keys) {
+    if (!search && current === "兼容设置" && draft[key] == null) continue;
     const spec = schema.properties[key];
     if (
       search &&
@@ -382,14 +426,16 @@ function render() {
       continue;
     const section = el(fields, "section");
     field(section, draft, key, spec, key);
-    el(section, "small", descriptions[key] || "");
+    el(section, "small", hints[key] || descriptions[key] || "");
   }
-  if (!fields.children.length) el(fields, "small", "没有找到匹配项");
+  if (!fields.children.length)
+    el(fields, "small", !search && current === "兼容设置" ? "当前没有使用兼容项。可通过搜索查看旧字段。" : "没有找到匹配项");
 }
 async function load() {
   try {
     const data = await window.preferences.load();
     schema = data.schema;
+    budgets = data.budgets;
     revision = data.revision;
     descriptions = Object.fromEntries(
       data.reference.map((r) => [r.name, r.description]),
