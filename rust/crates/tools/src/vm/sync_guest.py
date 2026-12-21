@@ -2,6 +2,7 @@
 import base64
 import ctypes
 import hashlib
+import fcntl
 import json
 import os
 import stat
@@ -54,6 +55,7 @@ def version(parent, name, with_data=False):
 def scan(root, exclude, fresh):
     files = {}
     blocked = []
+    executable = []
 
     def visit(parent, prefix):
         with os.scandir(parent) as entries:
@@ -69,11 +71,17 @@ def scan(root, exclude, fresh):
                         visit(child, path + "/")
                 elif stat.S_ISREG(mode):
                     files[path] = version(parent, name)[0]
+                    if mode & stat.S_IXUSR:
+                        executable.append(path)
                 else:
                     blocked.append(path)
 
+    fcntl.flock(root, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    busy = any(os.path.lexists(f"/proc/self/fd/{root}/.git/{name}") for name in
+               ("index.lock", "MERGE_HEAD", "rebase-apply", "rebase-merge", "CHERRY_PICK_HEAD", "REVERT_HEAD"))
+    check(not busy, "Git operation in progress, sync paused")
     visit(root, "")
-    return dict(files=files, blocked=blocked, fresh=fresh)
+    return dict(files=files, blocked=blocked, fresh=fresh, executable=executable)
 
 
 def exchange(left, src, right, dst):

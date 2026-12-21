@@ -205,7 +205,7 @@ apt-get -qq update >/dev/null
 # packages). Bookworm's python3-pip already ships /usr/bin/pip.
 apt-get -qq install -y openssh-server chromium xvfb xdotool fonts-noto-cjk \
     ca-certificates curl less procps iproute2 cloud-guest-utils socat x11vnc \
-    nfs-common git ripgrep python3 jq unzip tar gzip \
+    nfs-common git gh ripgrep python3 jq unzip tar gzip \
     build-essential pkg-config libssl-dev python3-dev python3-pip python3-venv \
     xfce4-session xfwm4 xfce4-panel xfdesktop4 thunar xfce4-terminal dbus-x11 python3-gi gir1.2-gtk-3.0 \
     >/dev/null

@@ -147,6 +147,7 @@ export function useWebSocket(url: string) {
                 type: "git_result", cwd: pending.cwd, ok: false, view: null, message: message.message,
               });
               socket.send(JSON.stringify({ type: "git_refresh" }));
+              socket.send(JSON.stringify({ type: "file_tree" }));
               return;
             }
             if (message.type === "project_switch_blocked" || message.type === "project_sync") {
@@ -241,7 +242,7 @@ export function useWebSocket(url: string) {
         finish(result);
       } };
       runtime.gitPending = pending;
-      try { socket.send(JSON.stringify(request)); } catch { interruptGit(runtime); }
+      try { socket.send(JSON.stringify({ ...request, request_id: request.request_id ?? crypto.randomUUID() })); } catch { interruptGit(runtime); }
     });
   }
 

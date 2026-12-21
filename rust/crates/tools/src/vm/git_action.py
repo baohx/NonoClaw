@@ -1,5 +1,6 @@
 """Executed inside the guest, following git_import.py. JSON over pinned SSH."""
 import hashlib
+import fcntl
 import json
 import sys
 from pathlib import Path
@@ -33,6 +34,115 @@ def fingerprint(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def branch_info():
+    refs = {}
+    for line in git("for-each-ref", "--format=%(refname)%09%(objectname)%09%(symref)",
+                    "refs/heads/", "refs/remotes/origin/").splitlines():
+        ref, sha, sym = line.split("\t", 2)
+        if not sym:
+            refs[ref] = sha
+    return refs
+
+
+def fetch_origin(view):
+    remote = validate_remote(view["remote"])
+    require(git("remote", "get-url", "--all", "origin") == remote, "请先核对 origin 获取和推送地址")
+    os.environ["GIT_ALLOW_PROTOCOL"] = "file" if remote.startswith("/") else "https:ssh"
+    git("-c", "fetch.pruneTags=false", "fetch", "--atomic", "--no-tags", "--no-prune-tags",
+        "--no-recurse-submodules", "--no-write-fetch-head", "--prune", "--refmap=",
+        "origin", "+refs/heads/*:refs/remotes/origin/*", timeout=100,
+        error="获取失败，请检查 VM 网络和 origin 权限")
+    return "已获取 origin 最新分支，工作文件未修改"
+
+
+def checkout_plan(old, tree):
+    # Read only the entries Git would change. Reject unsupported transitions
+    # before asking the host to authorize any checkout.
+    raw = git("diff-tree", "-r", "--raw", "--no-abbrev", "--no-renames", "-z", old, tree)
+    parts = iter(raw.split("\0"))
+    plan = {}
+    for row in parts:
+        if not row:
+            continue
+        path = next(parts)
+        before, after, _, _, _ = row[1:].split()
+        require({before, after} <= {"000000", "100644", "100755"},
+                "变更包含符号链接或子模块，已停止")
+        require(len(plan) < 5000 and not any(p in ("", ".", "..", ".git") for p in path.split("/")),
+                "路径异常或本次变更超过 5000 个文件")
+        old_hash = fingerprint(path)
+        require((old_hash is None) == (before == "000000"),
+                "目标与现有文件冲突，已停止")
+        if old_hash is not None:
+            require(bool(os.stat(path).st_mode & stat.S_IXUSR) == (before == "100755"),
+                    "工作文件执行权限与索引不同，请先检查")
+        plan[path] = [old_hash, before, after]
+    return plan
+
+
+def authorize_checkout(view, plan):
+    # Keep the lock until this process exits, even if the SSH client disconnects.
+    lock = os.open(".", os.O_DIRECTORY)
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    print(json.dumps(dict(checkout=plan)), flush=True)
+    require(sys.stdin.buffer.readline() == b"ok\n", "宿主机未确认文件基线")
+    require(inspect_repo()[0]["version"] == view["version"], "仓库已变化，请刷新")
+
+
+def change_branch(action, view):
+    kind, ref = action["kind"], action["target"]
+    require(view["head"] and not view["files"], "请先提交改动，或在 VM 中用 git stash -u 保存改动")
+    require(not any(s and not s.startswith("H ") for s in git("ls-files", "-v", "-z").split("\0")),
+            "暂不支持稀疏检出或隐藏改动的索引标记")
+    old = view["head"]
+    if kind == "create":
+        require(ref and not ref.startswith("-") and ref != "HEAD", "无效分支名")
+        git("check-ref-format", "refs/heads/" + ref, error="无效分支名")
+        require("refs/heads/" + ref not in view["refs"], "本地分支已存在")
+        target, branch = old, ref
+    else:
+        require(ref in view["refs"], "目标分支不存在，请重新获取")
+        target = view["refs"][ref]
+        branch = ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ref[len("refs/remotes/origin/"):]
+        require(not branch.startswith("-") and branch != "HEAD", "不支持该分支名")
+    tree = git("rev-parse", target + "^{tree}")
+    identity = []
+    if kind in ("merge", "advance"):
+        ahead, behind = map(int, git("rev-list", "--left-right", "--count", old + "..." + target).split())
+        if not behind:
+            return "当前分支已包含目标提交"
+        if kind == "advance":
+            require(ref == "refs/remotes/origin/" + view["branch"] and not ahead,
+                    "分支已分叉或目标不同，请检查后选择合并")
+        if ahead:
+            tree = git("merge-tree", "--write-tree", old, target,
+                       error="无法自动合并，存在冲突或没有共同历史。原分支未变，请在 VM 处理")
+            for key in ("name", "email"):
+                value = action[key].strip() or view[key]
+                require(value and len(value) <= 256 and not any(c in value for c in "\n\r<>\0"),
+                        "创建合并提交需要作者姓名和邮箱")
+                identity += ["-c", "user." + key + "=" + value]
+    plan = checkout_plan(old, tree)
+    authorize_checkout(view, plan)
+    if kind in ("merge", "advance"):
+        git(*identity, "-c", "merge.autoStash=false", "merge", "--no-edit", "--no-overwrite-ignore",
+            "--no-autostash", "--ff" if identity else "--ff-only", target, timeout=90,
+            error="合并未完成，请检查 VM 中的分支、签名或合并状态")
+        branch = view["branch"]
+    elif kind == "create":
+        git("switch", "--no-overwrite-ignore", "-c", branch, old)
+    elif ref.startswith("refs/remotes/origin/"):
+        require("refs/heads/" + branch not in view["refs"], "同名本地分支已存在，请先切换到本地分支")
+        git("switch", "--no-overwrite-ignore", "-c", branch, "--track", ref)
+    else:
+        git("switch", "--no-overwrite-ignore", "--no-guess", "--", branch)
+    require(git("symbolic-ref", "HEAD") == "refs/heads/" + branch
+            and git("rev-parse", "HEAD^{tree}") == tree
+            and (identity or git("rev-parse", "HEAD") == target),
+            "分支或文件树与预期不同，请核对 VM 历史")
+    return {"advance": "已快进到 ", "merge": "已合并到 "}.get(kind, "已切换到 ") + branch
+
+
 def inspect_repo():
     require(Path(".git").is_dir() and not Path(".git").is_symlink()
             and git("rev-parse", "--show-toplevel") == os.getcwd()
@@ -55,7 +165,11 @@ def inspect_repo():
                 "文件过多或存在未解决的合并冲突，请在 VM 中检查")
         path = item[3:]
         files.append(dict(path=path, x=item[0], y=item[1]))
-        hashes[path] = fingerprint(path)
+        if Path(path).is_dir() and git("ls-files", "--stage", "-z", "--", path).startswith("160000 "):
+            hashes[path] = None
+            files[-1]["gitlink"] = True
+        else:
+            hashes[path] = fingerprint(path)
     remote = ""
     if "origin" in git("remote").splitlines():
         remote = git("remote", "get-url", "--push", "--all", "origin")
@@ -66,14 +180,19 @@ def inspect_repo():
     view = dict(files=files, branch=branch[11:], head=head, remote=remote,
                 name=git("config", "--get", "user.name", optional=True),
                 email=git("config", "--get", "user.email", optional=True))
+    view["refs"] = branch_info()
+    same = view["refs"].get("refs/remotes/origin/" + view["branch"])
+    view["distance"] = (list(map(int, git("rev-list", "--left-right", "--count",
+                                         head + "..." + same).split())) if head and same else None)
     index = git("ls-files", "-v", "--stage", "-z")
     modes = {p: os.stat(p).st_mode & stat.S_IXUSR for p, h in hashes.items() if h is not None}
+    view["extra"] = flow_status()
     stamp = [os.stat(".git").st_ino, view, hashes, modes, index]
     view["version"] = hashlib.sha256(json.dumps(stamp).encode()).hexdigest()
     return view, hashes
 
 
-def verify_index(paths):
+def verify_index(paths, partial=False):
     # Porcelain may hide differences under assume-unchanged or skip-worktree.
     entries = {}
     for row in git("ls-files", "-v", "--stage", "-z").split("\0"):
@@ -87,6 +206,11 @@ def verify_index(paths):
         flag, mode, oid, stage = entries[path]
         require(flag == "H" and stage == "0" and mode in ("100644", "100755"),
                 "暂存文件含特殊索引标记或类型，请在 VM 中检查")
+        if partial:
+            require(os.path.isfile(path) and not os.path.islink(path)
+                    and bool(os.stat(path).st_mode & stat.S_IXUSR) == (mode == "100755"),
+                    "部分提交要求工作文件存在且执行权限一致")
+            continue
         require(os.path.isfile(path) and not os.path.islink(path)
                 and bool(os.stat(path).st_mode & stat.S_IXUSR) == (mode == "100755")
                 and git("hash-object", "--no-filters", "--", path) == oid,
@@ -141,6 +265,23 @@ def execute(action):
     if kind == "inspect":
         return "同步检查完成"
     require(view["version"] == action["version"], "文件、暂存区或分支已变化，请重新同步检查")
+    require(not view["extra"].get("flow") or
+            (kind == "advanced" and action["op"].startswith("flow_")), "请先完成或取消冲突处理")
+    if any(f.get("gitlink") for f in view["files"]):
+        require(kind == "advanced" and action["op"].startswith(("repo_", "flow_abort")),
+                "请先在 VM 核对子模块状态")
+    if kind == "advanced":
+        op, args = action["op"], action.get("args") or {}
+        require(isinstance(args, dict), "无效操作参数")
+        handler = {"diff": diff_action, "repo": repo_action, "github": github_action,
+                   "flow": flow_action, "stash": stash_action}.get(op.partition("_")[0])
+        require(handler, "未知操作")
+        message, extra = handler(op, args, view)
+        return message, {op.partition("_")[0]: extra}
+    if kind == "fetch":
+        return fetch_origin(view)
+    if kind in ("create", "switch", "merge", "advance"):
+        return change_branch(action, view)
     if kind == "connect":
         require(not view["remote"], "已有 origin，不能覆盖")
         git("remote", "add", "origin", validate_remote(action["remote"]))
@@ -150,7 +291,7 @@ def execute(action):
     staged = {f["path"] for f in view["files"] if f["x"] not in (" ", "?")}
     paths = sorted(staged) if kind == "commit" else action["paths"]
     require(paths and all(p in hashes for p in paths), "请选择有效的变更文件")
-    if kind == "commit":
+    if kind == "commit" and not action.get("partial"):
         require(all(f["y"] == " " for f in view["files"] if f["path"] in staged),
                 "暂存后文件又有变化，请重新暂存后提交")
     if kind != "unstage":
@@ -159,7 +300,7 @@ def execute(action):
         require(sys.stdin.buffer.readline() == b"ok\n", "同步校验失败")
     require(inspect_repo()[0]["version"] == view["version"], "校验期间仓库发生变化，请刷新")
     if kind == "commit":
-        verify_index(paths)
+        verify_index(paths, action.get("partial"))
         return publish_commit(action, view)
     if kind == "stage":
         git("add", "-A", "--", *paths)
@@ -181,11 +322,20 @@ def main():
             shutil.copyfileobj(sys.stdin.buffer, bundle)
             bundle.flush()
             action["source"] = bundle.name
-            message = execute(action)
+            message = logged_execute(action)
     else:
-        message = execute(action)
+        message = logged_execute(action)
+    extra = {}
+    if isinstance(message, tuple):
+        message, extra = message
+    if "preview" in extra:
+        return dict(ok=True, message=message, preview=extra["preview"], view=None)
     try:
         view, _ = inspect_repo()
+        for key in ("github", "repo", "diff"):
+            if key in extra:
+                view["extra"][key] = extra[key]
+        view["extra"]["history"] = journal_rows()
     except Exception:
         view = None
         message += "。暂时无法读取最新状态，请刷新检查"
@@ -194,8 +344,10 @@ def main():
 
 try:
     response = main()
-except (UnicodeError, OSError, subprocess.TimeoutExpired):
+except (UnicodeError, OSError, subprocess.SubprocessError, sqlite3.Error):
     response = dict(ok=False, message="VM 文件或网络异常，请刷新核对结果后再操作", view=None)
+except (KeyError, TypeError, IndexError):
+    response = dict(ok=False, message="参数或仓库状态异常，请重新检查", view=None)
 except ValueError as exc:
     response = dict(ok=False, message=str(exc), view=None)
 print(json.dumps(response))

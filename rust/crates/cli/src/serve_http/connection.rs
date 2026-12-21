@@ -1724,7 +1724,11 @@ async fn handle_ws(
                 );
                 socket.send(ServerMsg::ModelsHealth { results }).await;
             }
-            ClientMsg::GitAction { cwd, action } => {
+            ClientMsg::GitAction {
+                cwd,
+                action,
+                request_id,
+            } => {
                 use nonoclaw_tools::vm::git_action::{self, Outcome};
                 let Some((transition, project)) = socket.lock_project().await else {
                     continue;
@@ -1736,7 +1740,7 @@ async fn handle_ws(
                 } else if state.session_hub.active_run_count().await != 0 {
                     Outcome::failed("请等待当前任务结束后再进行 Git 操作")
                 } else {
-                    git_action::apply(project.cwd(), action).await
+                    git_action::apply(project.cwd(), action, request_id).await
                 };
                 drop(transition);
                 socket

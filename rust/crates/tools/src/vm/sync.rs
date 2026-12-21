@@ -19,9 +19,16 @@ use tokio::{
 };
 
 type Files = BTreeMap<String, String>;
+// Before-content hash, original and target Git file modes. Persist before
+// allowing Git to touch the worktree, including across backend restarts.
+pub(super) type Checkout = BTreeMap<String, (Option<String>, String, String)>;
 
 #[derive(Serialize, Deserialize, Default, PartialEq)]
 struct State {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    checkout: Checkout,
+    #[serde(default)]
+    executable: Option<BTreeSet<String>>,
     base: Files,
     conflicts: BTreeMap<String, String>,
     pending: BTreeMap<String, Pair>,
@@ -41,7 +48,7 @@ enum Change {
     Conflict,
 }
 
-fn change(base: Option<&String>, h: Option<&String>, g: Option<&String>, conflict: bool) -> Change {
+fn change<T: PartialEq>(base: Option<T>, h: Option<T>, g: Option<T>, conflict: bool) -> Change {
     if h == g {
         Change::Equal
     } else if conflict {
@@ -58,6 +65,7 @@ fn change(base: Option<&String>, h: Option<&String>, g: Option<&String>, conflic
 #[derive(Deserialize)]
 struct Scan {
     fresh: bool,
+    executable: BTreeSet<String>,
     files: Files,
     blocked: Vec<String>,
 }
@@ -141,6 +149,14 @@ fn save(path: &Path, state: &State) -> Result<()> {
     Ok(())
 }
 
+fn set_mode(modes: &mut BTreeSet<String>, path: &str, enabled: bool) {
+    if enabled {
+        modes.insert(path.to_owned());
+    } else {
+        modes.remove(path);
+    }
+}
+
 fn set(files: &mut Files, path: &str, value: Option<&String>) {
     if let Some(hash) = value {
         files.insert(path.to_owned(), hash.clone());
@@ -208,6 +224,53 @@ async fn backup(
     Ok(())
 }
 
+pub(super) async fn lock_files(
+    cwd: &Path,
+    inst: &VmInstance,
+    background: bool,
+) -> Result<Option<fs::File>> {
+    let dir = backend::instance_dir(cwd, &inst.name);
+    let lock = fs::File::create(dir.join("sync.lock"))?;
+    #[cfg(unix)]
+    // A second backend or MCP client may be finishing a background pass.
+    // Foreground tools wait within the overall sync deadline.
+    loop {
+        match rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => break,
+            Err(rustix::io::Errno::WOULDBLOCK) if background => return Ok(None),
+            Err(rustix::io::Errno::WOULDBLOCK) => {
+                tokio::time::sleep(Duration::from_millis(100)).await
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(Some(lock))
+}
+
+pub(super) fn begin_checkout(cwd: &Path, inst: &VmInstance, checkout: Checkout) -> Result<()> {
+    let manifest = backend::instance_dir(cwd, &inst.name).join("sync-v2.json");
+    let mut state: State = serde_json::from_slice(&fs::read(&manifest)?)?;
+    ensure!(state.checkout.is_empty(), "前一次分支操作仍在同步");
+    for (path, (hash, before, after)) in &checkout {
+        ensure!(
+            state.base.get(path) == hash.as_ref(),
+            "同步基线已变化，请刷新"
+        );
+        if hash.is_some() {
+            ensure!(
+                host::executable(cwd, path)? == (before == "100755"),
+                "宿主执行权限不一致，请先核对 {path}"
+            );
+        }
+        ensure!(
+            matches!(after.as_str(), "000000" | "100644" | "100755"),
+            "不支持的文件模式"
+        );
+    }
+    state.checkout = checkout;
+    save(&manifest, &state)
+}
+
 // Return true if files were transferred so foreground callers can rescan.
 async fn pass(cwd: &Path, inst: &VmInstance, background: bool) -> Result<bool> {
     ensure!(
@@ -215,22 +278,8 @@ async fn pass(cwd: &Path, inst: &VmInstance, background: bool) -> Result<bool> {
         "VM is not bound to this project"
     );
     let dir = backend::instance_dir(cwd, &inst.name);
-    #[cfg(unix)]
-    let _lock = {
-        let lock = fs::File::create(dir.join("sync.lock"))?;
-        // A second backend or MCP client may be finishing a background pass.
-        // Foreground tools wait within the overall sync deadline.
-        loop {
-            match rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
-                Ok(()) => break,
-                Err(rustix::io::Errno::WOULDBLOCK) if background => return Ok(false),
-                Err(rustix::io::Errno::WOULDBLOCK) => {
-                    tokio::time::sleep(Duration::from_millis(100)).await
-                }
-                Err(e) => return Err(e.into()),
-            }
-        }
-        lock
+    let Some(_lock) = lock_files(cwd, inst, background).await? else {
+        return Ok(false);
     };
     let manifest = dir.join("sync-v2.json");
     let (mut state, init) = match fs::read(&manifest) {
@@ -239,28 +288,37 @@ async fn pass(cwd: &Path, inst: &VmInstance, background: bool) -> Result<bool> {
         Err(e) => return Err(e.into()),
     };
     let root = cwd.to_owned();
-    let (local, mut blocked) = tokio::task::spawn_blocking(move || host::scan(&root)).await??;
+    let host::Scan {
+        files: local,
+        mut blocked,
+        executable: host_modes,
+    } = tokio::task::spawn_blocking(move || host::scan(&root)).await??;
     let mut bridge = Bridge::open(cwd, inst)?;
     let remote: Scan =
         serde_json::from_value(bridge.call(json!({"op":"scan","init":init})).await?)?;
     // Legacy manifests were written before upload; never infer a deletion from
     // an incomplete old tree. An existing untracked guest file may be stale.
     let adopting = init && !remote.fresh;
+    let recovering = !state.checkout.is_empty();
+    let legacy_modes = state.executable.is_none();
+    let modes = state.executable.get_or_insert_with(BTreeSet::new);
     blocked.extend(remote.blocked);
     let blocked: BTreeSet<_> = blocked.into_iter().collect();
     let paths: BTreeSet<_> = local
         .keys()
         .chain(remote.files.keys())
         .chain(state.base.keys())
+        .chain(state.checkout.keys())
         .chain(state.conflicts.keys())
         .cloned()
         .collect();
     let mut pending = BTreeMap::new();
     let mut uploads = Vec::new();
     let mut size = 0;
-    let mut dirty = init;
+    let mut dirty = init || recovering || legacy_modes;
     let mut transferred = false;
     for path in paths {
+        let checkout = state.checkout.get(&path);
         if path.split('/').any(|part| {
             part.is_empty()
                 || part == "."
@@ -273,19 +331,54 @@ async fn pass(cwd: &Path, inst: &VmInstance, background: bool) -> Result<bool> {
                 .ancestors()
                 .any(|p| blocked.contains(p.to_str().unwrap_or_default()))
         {
+            ensure!(checkout.is_none(), "分支文件无法安全同步 {path}");
             continue;
         }
         let h = local.get(&path);
         let g = remote.files.get(&path);
         let base = state.base.get(&path);
+        let guest_x = cfg!(unix) && remote.executable.contains(&path);
+        let host_x = host_modes.contains(&path);
+        let base_x = modes.contains(&path);
+        if let Some((old, before, _)) = checkout {
+            let same = h == g && guest_x == host_x;
+            if !same && (h != old.as_ref() || host_x != (before == "100755")) {
+                let pair = Pair {
+                    host: h.cloned(),
+                    guest: g.cloned(),
+                };
+                let bytes = h
+                    .map(|hash| host::get(cwd, &path, hash).map(|v| v.0))
+                    .transpose()?;
+                backup(&dir, &path, base, &pair, bytes.as_deref(), &mut bridge).await?;
+                bail!("分支切换期间宿主文件发生变化，已保存双份备份。请核对 {path} 并使两端一致后重试");
+            }
+            if !same {
+                let (data, mode) = if let Some(hash) = g {
+                    let (bytes, mode) = bridge.get(&path, hash).await?;
+                    (Some(bytes), mode)
+                } else {
+                    (None, 0)
+                };
+                host::apply(cwd, &path, h.map(String::as_str), data.as_deref(), mode)?;
+                transferred = true;
+            }
+            set_mode(modes, &path, guest_x);
+            set(&mut state.base, &path, g);
+            state.conflicts.remove(&path);
+            continue;
+        }
         let action = change(
-            base,
-            h,
-            g,
-            state.conflicts.contains_key(&path) || (adopting && g.is_some()),
+            base.map(|hash| (hash, base_x)),
+            h.map(|hash| (hash, host_x)),
+            g.map(|hash| (hash, guest_x)),
+            state.conflicts.contains_key(&path)
+                || (adopting && g.is_some())
+                || (legacy_modes && h == g && host_x != guest_x),
         );
         if action == Change::Equal {
-            dirty |= state.conflicts.remove(&path).is_some() || h != base;
+            dirty |= state.conflicts.remove(&path).is_some() || h != base || base_x != host_x;
+            set_mode(modes, &path, host_x);
             if h != base {
                 set(&mut state.base, &path, h);
             }
@@ -321,6 +414,7 @@ async fn pass(cwd: &Path, inst: &VmInstance, background: bool) -> Result<bool> {
                     bridge.upload(&mut uploads).await?;
                     size = 0;
                 }
+                set_mode(modes, &path, host_x);
                 set(&mut state.base, &path, h);
             }
             Change::Download => {
@@ -331,6 +425,7 @@ async fn pass(cwd: &Path, inst: &VmInstance, background: bool) -> Result<bool> {
                     (None, 0)
                 };
                 host::apply(cwd, &path, h.map(String::as_str), data.as_deref(), mode)?;
+                set_mode(modes, &path, guest_x);
                 set(&mut state.base, &path, g);
             }
         }
@@ -338,6 +433,7 @@ async fn pass(cwd: &Path, inst: &VmInstance, background: bool) -> Result<bool> {
         dirty = true;
     }
     bridge.upload(&mut uploads).await?;
+    state.checkout.clear();
     if dirty || state.pending != pending {
         state.pending = pending;
         save(&manifest, &state)?;
@@ -475,6 +571,21 @@ mod tests {
         fs::remove_file(dir.join("host")).unwrap();
         fs::write(dir.join("guest"), b"changed").unwrap();
         assert!(!backup_valid(dir, "a", &versions));
+    }
+
+    #[test]
+    fn execute_bit_participates_in_three_way_sync() {
+        let plain = Some(("same", false));
+        let script = Some(("same", true));
+        assert_eq!(change(plain, plain, script, false), Change::Download);
+        assert_eq!(change(plain, script, plain, false), Change::Upload);
+        assert_eq!(
+            change(plain, script, Some(("edit", false)), false),
+            Change::Conflict
+        );
+        let old: State =
+            serde_json::from_str(r#"{"base":{},"conflicts":{},"pending":{}}"#).unwrap();
+        assert!(old.checkout.is_empty() && old.executable.is_none());
     }
 
     #[test]

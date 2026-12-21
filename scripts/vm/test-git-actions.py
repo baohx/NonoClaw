@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 VM = Path(__file__).resolve().parents[2] / "rust/crates/tools/src/vm"
-SCRIPT = (VM / "git_import.py").read_text() + "\n" + (VM / "git_action.py").read_text()
+SCRIPT = "\n".join((VM / (name + ".py")).read_text() for name in ['git_import', 'git_flow', 'git_diff', 'git_repo', 'git_github', 'git_action'])
 
 
 class PanelTest(unittest.TestCase):
@@ -32,6 +32,138 @@ class PanelTest(unittest.TestCase):
         reply = json.loads(result.splitlines()[-1])
         self.assertEqual(reply["ok"], ok, reply["message"])
         return reply["view"]
+
+    def prepare_flow(self):
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.name", "Dev")
+        self.git("config", "user.email", "dev@example.org")
+        self.code = self.cwd/"code"
+        self.code.write_text("base")
+        self.git("add", "code")
+        self.git("commit", "-qm", "base")
+
+    def advanced(self, op, ok=True, approve=True, **args):
+        return self.action("advanced", version=self.action("inspect")["version"], op=op,
+                           args=args, ok=ok, approve=approve)
+
+    def test_stash_round_trip(self):
+        self.prepare_flow()
+        self.code.write_text("new")
+        self.git("add", "code")
+        self.code.write_text("later")
+        (self.cwd/"other").write_text("other")
+        sha = self.advanced("stash_save")["extra"]["stashes"][0]
+        self.assertFalse(self.git("status", "--porcelain"))
+        self.advanced("stash_apply", sha=sha)
+        self.assertEqual(self.git("show", ":code"), "new")
+        self.assertEqual(self.code.read_text(), "later")
+        self.assertEqual((self.cwd/"other").read_text(), "other")
+        self.assertFalse(self.advanced("stash_drop", sha=sha)["extra"]["stashes"])
+
+    def test_stash_staged_deletion(self):
+        self.prepare_flow()
+        self.git("rm", "-q", "code")
+        view = self.advanced("stash_save")
+        self.assertEqual(self.code.read_text(), "base")
+        self.assertEqual(len(view["extra"]["stashes"]), 1)
+        self.advanced("stash_apply", sha=view["extra"]["stashes"][0])
+        self.assertFalse(self.code.exists())
+        self.assertEqual(self.git("diff", "--cached", "--name-only"), "code")
+
+    def test_duplicate_request(self):
+        self.prepare_flow()
+        self.code.write_text("new")
+        data = dict(version=self.action("inspect")["version"], op="stash_save", request_id="a"*36)
+        self.action("advanced", **data)
+        self.action("advanced", ok=False, **data)
+        self.assertEqual(len(self.action("inspect")["extra"]["history"]), 1)
+
+    def exercise_conflict(self, mode):
+        self.prepare_flow()
+        self.git("switch", "-qc", "topic")
+        self.code.write_text("topic")
+        self.git("commit", "-qam", "topic")
+        self.git("switch", "-q", "main")
+        self.code.write_text("main")
+        self.git("commit", "-qam", "main")
+        self.advanced(mode, target="refs/heads/topic")
+        self.advanced("flow_abort")
+        self.assertEqual(self.git("branch", "--show-current"), "main")
+        flow = self.advanced(mode, target="refs/heads/topic")["extra"]["flow"]
+        self.assertEqual(set(flow["texts"].values()), {"base", "topic", "main"})
+        self.advanced("flow_resolve", path="code", choice="manual", text="combined")
+        self.assertEqual(self.advanced("flow_continue")["extra"]["flow"]["phase"], "ready")
+        self.advanced("flow_apply", ok=False, approve=False)
+        self.assertEqual(self.code.read_text(), "main")
+        self.advanced("flow_apply")
+        self.assertEqual(self.code.read_text(), "combined")
+        self.assertEqual(len(self.git("show", "-s", "--format=%P").split()), 2 if mode == "flow_merge" else 1)
+
+    def test_interactive_merge(self):
+        self.exercise_conflict("flow_merge")
+
+    def test_interactive_rebase(self):
+        self.exercise_conflict("flow_rebase")
+
+    def test_switch_merge_and_conflict_preserve_history(self):
+        path = self.cwd / "base"
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.name", "Tester")
+        self.git("config", "user.email", "test@example.invalid")
+
+        def commit(filename, text):
+            (self.cwd / filename).write_text(text)
+            self.git("add", "--", filename)
+            self.git("commit", "-qm", text)
+            return self.git("rev-parse", "HEAD")
+
+        def change(kind, target, ok=True, approve=True):
+            return self.action(kind, version=self.action("inspect")["version"],
+                               target=target, name="", email="", ok=ok, approve=approve)
+
+        base = commit("base", "original")
+        change("create", "topic", approve=False, ok=False)
+        self.assertEqual(self.git("branch", "--show-current"), "main")
+        change("create", "topic")
+        topic = commit("base", "change")
+        path.write_text("dirty")
+        change("switch", "refs/heads/main", ok=False)
+        self.assertEqual(path.read_text(), "dirty")
+        path.write_text("change")
+        change("switch", "refs/heads/main")
+        self.assertEqual(path.read_text(), "original")
+        main = commit("extra", "new")
+        view = change("merge", "refs/heads/topic")
+        self.assertEqual(self.git("show", "-s", "--format=%P", view["head"]), main + " " + topic)
+        self.assertEqual(path.read_text(), "change")
+        self.git("switch", "-qc", "conflict", base)
+        commit("base", "other")
+        change("switch", "refs/heads/main")
+        change("merge", "refs/heads/conflict", ok=False)
+        self.assertEqual(self.git("rev-parse", "HEAD"), view["head"])
+        self.assertFalse((self.cwd / ".git/MERGE_HEAD").exists())
+        self.assertFalse(self.git("status", "--porcelain"))
+
+    def test_stale_branch_ignored_files_and_unsafe_names(self):
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.name", "Tester")
+        self.git("config", "user.email", "test@example.invalid")
+        (self.cwd / ".gitignore").write_text("local\n")
+        self.git("add", ".gitignore")
+        self.git("commit", "-qm", "first")
+        self.git("switch", "-qc", "other")
+        (self.cwd / "local").write_text("tracked")
+        self.git("add", "-f", "local")
+        self.git("commit", "-qm", "track")
+        self.git("switch", "-q", "main")
+        (self.cwd / "local").write_text("private")
+        view = self.action("inspect")
+        self.action("switch", target="refs/heads/other", version=view["version"], ok=False)
+        self.assertEqual((self.cwd / "local").read_text(), "private")
+        self.action("create", target="--detach", version=view["version"], ok=False)
+        self.git("branch", "later")
+        self.action("switch", target="refs/heads/later", version=view["version"], ok=False)
+        self.assertEqual(self.git("branch", "--show-current"), "main")
 
     def test_literal_paths_stale_preview_and_replay(self):
         path = self.cwd / ":(glob)*"
@@ -71,7 +203,8 @@ class PanelTest(unittest.TestCase):
     def test_history_preserved_without_checkout(self):
         self.git("init", "-q", "-b", "main")
         (self.cwd / "tracked").write_text("original")
-        self.git("add", "tracked")
+        (self.cwd / "identical").write_text("same")
+        self.git("add", "tracked", "identical")
         self.git("-c", "user.name=Dev", "-c", "user.email=a@b.invalid", "commit", "-qm", "first")
         sha = self.git("rev-parse", "HEAD")
         self.git("tag", "v1")
@@ -81,7 +214,15 @@ class PanelTest(unittest.TestCase):
             (self.cwd / ".git").rename(self.root / "saved")
             (self.cwd / "tracked").write_text("local")
             source = dict(source=bundle.name, branch="main", remote="")
-            view = self.action("import", **source)
+            def preview():
+                result = subprocess.check_output(["python3", "-I", "-c", SCRIPT], cwd=self.cwd,
+                    env=self.env, input=json.dumps(dict(kind="import", preview=True, **source)), text=True)
+                return json.loads(result)
+            plan = preview()
+            self.assertIn("1 个跟踪文件", plan["message"])
+            self.assertFalse((self.cwd / ".git").exists())
+            self.action("import", ok=False, expected="stale", **source)
+            view = self.action("import", expected=plan["preview"], **source)
             self.assertEqual(view["head"], sha)
             self.assertEqual(self.git("rev-parse", "v1"), sha)
             self.assertEqual(self.git("rev-parse", "topic"), sha)

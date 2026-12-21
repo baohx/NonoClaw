@@ -68,6 +68,8 @@ pub(super) enum ClientMsg {
     },
     GitAction {
         cwd: String,
+        #[serde(default)]
+        request_id: Option<String>,
         action: nonoclaw_tools::vm::git_action::Action,
     },
     GitRefresh,
