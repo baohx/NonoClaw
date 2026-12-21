@@ -509,7 +509,7 @@ export default function App() {
           <main className={empty ? "stage is-empty" : "stage"}>
             <div ref={chatRef} className="chat-scroll" onScroll={handleScroll}>
               <div ref={transcriptRef}>
-                <ChatView toolsHidden={toolsHidden} send={send} />
+                <ChatView key={JSON.stringify([projectPath, sessionId])} toolsHidden={toolsHidden} send={send} />
               </div>
             </div>
             <InputBox

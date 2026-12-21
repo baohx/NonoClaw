@@ -166,6 +166,7 @@ const MessageCard = memo(function MessageCard({
   const [showExport, setShowExport] = useState(false);
   const [exporting, setExporting] = useState<ExportFormat | null>(null);
   const renderedRef = useRef<HTMLDivElement>(null);
+  const located = useStore((s) => s.locatedMessageId === msg.id);
 
   if (msg.role === "system") {
     return (
@@ -175,7 +176,6 @@ const MessageCard = memo(function MessageCard({
     );
   }
   if (msg.role === "tool") {
-    const located = useStore((s) => s.locatedMessageId === msg.id);
     return (
       <div id={`msg-${msg.id}`} className={`msg msg-enter${located ? " msg--located" : ""}`}>
         <ToolCard msg={msg} />
@@ -196,7 +196,6 @@ const MessageCard = memo(function MessageCard({
   })();
 
   const isUser = msg.role === "user";
-  const located = useStore((s) => s.locatedMessageId === msg.id);
   return (
     <div id={`msg-${msg.id}`} className={`msg msg-enter msg--${isUser ? "user" : "assistant"}${located ? " msg--located" : ""}`}>
       <div className={`msg__role msg__role--${isUser ? "user" : "assistant"}`}>
