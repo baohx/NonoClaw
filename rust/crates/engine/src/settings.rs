@@ -172,10 +172,6 @@ pub const CONFIG_REFERENCE: &[ConfigFieldReference] = &[
         description: "Legacy limit overridden by contextBudget.skillIndexTokens. Standard 2000, Ultra 500.",
     },
     ConfigFieldReference {
-        name: "elevenlabsApiKey",
-        description: "Server-side speech-to-text credential or environment reference.",
-    },
-    ConfigFieldReference {
         name: "charsPerToken",
         description: "Global token-estimation divisor.",
     },
@@ -313,8 +309,6 @@ pub struct SettingsFile {
     /// Default true.
     #[serde(rename = "localHistoryRedaction", default)]
     pub local_history_redaction: Option<bool>,
-    #[serde(rename = "elevenlabsApiKey", default)]
-    pub elevenlabs_api_key: Option<String>,
     /// Jev (TypeSafe AI System One) decision-model settings. Off unless a
     /// key is present and enabled; powers calibrated classification of run
     /// outcomes (Level-1 reward labels) with the heuristic path as fallback.
@@ -377,7 +371,7 @@ pub struct JevSettings {
 }
 
 impl JevSettings {
-    /// Debug form with the API key redacted (mirrors elevenlabs handling).
+    /// Debug form with the API key redacted.
     fn redacted_debug(&self) -> String {
         format!(
             "JevSettings {{ enabled: {:?}, base_url: {:?}, model: {:?}, api_key: {} }}",
@@ -537,10 +531,6 @@ impl fmt::Debug for SettingsFile {
                 }),
             )
             .field("compact_model", &self.compact_model)
-            .field(
-                "elevenlabs_api_key",
-                &self.elevenlabs_api_key.as_ref().map(|_| "[REDACTED]"),
-            )
             .field("jev", &self.jev.as_ref().map(|j| j.redacted_debug()))
             .field("proxy_mode", &self.proxy_mode)
             .field("chars_per_token", &self.chars_per_token)
@@ -595,7 +585,6 @@ impl Default for SettingsFile {
             dream_enabled: None,
             dream_idle_minutes: None,
             local_history_redaction: None,
-            elevenlabs_api_key: None,
             jev: None,
             proxy: None,
             proxy_mode: None,
@@ -1322,13 +1311,6 @@ impl ResolvedConfig {
             .collect()
     }
 
-    pub fn elevenlabs_api_key(&self) -> Option<String> {
-        self.settings
-            .elevenlabs_api_key
-            .as_deref()
-            .map(|value| self.resolve_reference(value))
-    }
-
     /// Resolved video generation model profiles (task-based APIs, not chat).
     /// API keys have `$ENV` references expanded; empty result = module off.
     pub fn video_models(&self) -> Vec<VideoModelProfile> {
@@ -1834,7 +1816,25 @@ fn parse_thinking(value: &Value) -> Option<ThinkingConfig> {
     match value {
         Value::Bool(true) => Some(ThinkingConfig::adaptive()),
         Value::Bool(false) | Value::Null => None,
-        _ => serde_json::from_value(value.clone()).ok(),
+        Value::Object(obj) => {
+            match obj
+                .get("type")
+                .or_else(|| value.pointer("/type_field/type"))
+                .map(Value::as_str)
+            {
+                Some(Some("adaptive")) if !obj.contains_key("budget_tokens") => {
+                    Some(ThinkingConfig::adaptive())
+                }
+                Some(Some("enabled")) | None => obj
+                    .get("budget_tokens")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|n| *n > 0)
+                    .map(ThinkingConfig::enabled),
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 
@@ -1979,7 +1979,6 @@ fn merge_settings_value(
     }
     replace_present!("models", models);
     replace_present!("compactModel", compact_model);
-    replace_present!("elevenlabsApiKey", elevenlabs_api_key);
     if present("jev", overlay.jev.is_some()) {
         // Deep-merge like executables: a partial overlay (e.g. only
         // "enabled": false) must not wipe a key set at the base layer.
@@ -2440,6 +2439,17 @@ fn validate_settings(
             .and_then(|sources| sources.last())
             .cloned()
     };
+    if let Some(value) = &settings.thinking {
+        if !matches!(value, Value::Bool(false) | Value::Null) && parse_thinking(value).is_none() {
+            diagnostics.push(ConfigDiagnostic::error(
+                "invalid_thinking",
+                "thinking 应为布尔值、自适应配置或带正整数 budget_tokens 的预算配置。",
+                Some("thinking".into()),
+                source("thinking"),
+                "例如 true 或 {\"type\":\"enabled\",\"budget_tokens\":4096}。",
+            ));
+        }
+    }
     if settings.compact_threshold == Some(0) {
         diagnostics.push(ConfigDiagnostic::error(
             "invalid_compact_threshold",
@@ -2745,15 +2755,6 @@ fn validate_settings(
         }
         _ => {}
     }
-    if let Some(key) = &settings.elevenlabs_api_key {
-        diagnose_missing_env_reference(
-            key,
-            "elevenlabsApiKey",
-            source("elevenlabsApiKey"),
-            environment,
-            diagnostics,
-        );
-    }
     if let Some(servers) = &settings.mcp_servers {
         for (name, server) in servers {
             diagnose_missing_env_reference(
@@ -2944,9 +2945,6 @@ fn record_environment_reference_sources(
         record(&config.base_url, "docModel.baseUrl".into(), sources);
         record(&config.api_key, "docModel.apiKey".into(), sources);
     }
-    if let Some(key) = &settings.elevenlabs_api_key {
-        record(key, "elevenlabsApiKey".into(), sources);
-    }
     if let Some(servers) = &settings.mcp_servers {
         for (name, server) in servers {
             record(
@@ -3066,7 +3064,6 @@ fn record_layer_sources(layer: &ConfigLayer, sources: &mut BTreeMap<String, Vec<
         "thinking",
         "compactModel",
         "compactMaxTokens",
-        "elevenlabsApiKey",
         "charsPerToken",
         "docModel",
         "attachmentConverter",
@@ -4327,6 +4324,47 @@ mod tests {
     }
 
     #[test]
+    fn thinking_accepts_current_and_legacy_forms_and_rejects_invalid_values() {
+        use serde_json::json;
+        for value in [
+            json!(true),
+            json!({"type":"adaptive"}),
+            json!({"type_field":{"type":"adaptive"}}),
+        ] {
+            assert!(matches!(
+                parse_thinking(&value),
+                Some(ThinkingConfig::Adaptive { .. })
+            ));
+        }
+        for value in [
+            json!({"budget_tokens":4096}),
+            json!({"type":"enabled","budget_tokens":4096}),
+        ] {
+            assert!(matches!(
+                parse_thinking(&value),
+                Some(ThinkingConfig::Enabled {
+                    budget_tokens: 4096
+                })
+            ));
+        }
+        assert!(parse_thinking(&json!(false)).is_none());
+        for bad in [
+            json!("true"),
+            json!({"type":"enabled"}),
+            json!({"budget_tokens":0}),
+            json!({"type":"other","budget_tokens":42}),
+        ] {
+            let settings = SettingsFile {
+                thinking: Some(bad),
+                ..Default::default()
+            };
+            assert!(draft_diagnostics(&settings)
+                .iter()
+                .any(|d| d.code == "invalid_thinking"));
+        }
+    }
+
+    #[test]
     fn defaults_and_vm_trust_follow_the_same_resolved_snapshot() {
         let json = serde_json::json!({"vm":{"defaultExecution":"vm","backend":"firecracker"},
             "models":[{"name":"doc","role":"doc","baseUrl":"x","apiKey":"k"},
@@ -4812,8 +4850,7 @@ mod tests {
             &[layer(
                 "secrets.json",
                 serde_json::json!({
-                    "elevenlabsApiKey":"eleven-secret",
-                    "env":{"PRIVATE_TOKEN":"environment-secret"},
+                    "env":{"PRIVATE_TOKEN":"environment-secret","ELEVENLABS_API_KEY":"eleven-secret"},
                     "models":[{
                         "name":"safe-model",
                         "baseUrl":"http://localhost",

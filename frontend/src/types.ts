@@ -452,7 +452,38 @@ export interface CommitInfo {
   date: string;
   subject: string;
 }
+export type GitAction =
+  | { kind: "inspect" }
+  | { kind: "connect"; version: string; remote: string }
+  | { kind: "stage" | "unstage"; version: string; paths: string[] }
+  | { kind: "commit"; version: string; message: string; name: string; email: string }
+  | { kind: "push"; version: string }
+  | { kind: "import"; source: string; branch: string; remote: string }
+  | { kind: "init"; branch: string; remote: string };
+
+export interface GitView {
+  version: string;
+  branch: string;
+  head: string;
+  remote: string;
+  files: { path: string; x: string; y: string }[];
+  name: string;
+  email: string;
+}
+
+export interface GitResult {
+  type: "git_result";
+  cwd: string;
+  ok: boolean;
+  message: string;
+  view: GitView | null;
+}
+
 export interface GitInfo {
+  source: "vm" | "host";
+  state: "ready" | "unavailable" | "no_repo";
+  upstream: string | null;
+  head: string | null;
   branch: string | null;
   ahead: number;
   behind: number;
@@ -648,7 +679,12 @@ export interface ProjectsListMsg {
   projects: RegisteredProject[];
 }
 
+export type ProjectSwitchNotice =
+  | { type: "project_switch_blocked"; path: string; active_runs: number }
+  | { type: "project_sync"; path: string; status: "syncing" | "failed" | "completed" };
+
 export type ServerMsg =
+  | GitResult
   | EventMsg
   | PermissionRequired
   | QuestionRequired
@@ -663,9 +699,11 @@ export type ServerMsg =
   | SessionPromptsMsg
   | ProjectInfoMsg
   | SystemProbeMsg
+  | { type: "git_status"; cwd: string; git: GitInfo }
   | GitShowMsg
   | ModelsHealthMsg
-  | ProjectsListMsg;
+  | ProjectsListMsg
+  | ProjectSwitchNotice;
 
 // ── Browser → Server messages ─────────────────────────────────────────────
 
@@ -746,6 +784,8 @@ export interface SwitchProjectRequest {
   path: string;
   /** Cancel every active run before switching. */
   force?: boolean;
+  /** Leave unsynced VM edits for recovery. Does not cancel active runs. */
+  force_sync?: boolean;
 }
 
 export interface ListProjectsRequest {
@@ -789,6 +829,7 @@ export interface ModelsHealthMsg {
 }
 
 export type ClientMsg =
+  | { type: "git_action"; cwd: string; action: GitAction }
   | RunRequest
   | CancelRequest
   | ClearRequest
@@ -805,6 +846,7 @@ export type ClientMsg =
   | RemoveProjectRequest
   | ProjectInfoRefreshRequest
   | ModelsHealthCheckRequest
+  | { type: "git_refresh" }
   | GitShowRequest
   | SessionPromptsRequest
   | LoadOlderRequest

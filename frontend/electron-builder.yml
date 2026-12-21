@@ -15,6 +15,7 @@ directories:
 files:
   - dist/**/*
   - desktop/main.cjs
+  - desktop/quit.cjs
   - desktop/preload.cjs
   - desktop/preferences/**/*
 

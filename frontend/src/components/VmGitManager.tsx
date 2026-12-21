@@ -1,0 +1,127 @@
+import { useRef, useState } from "react";
+import type { GitAction, GitInfo, GitResult } from "../types";
+import { sanitizeBrowserText } from "../security";
+
+type Props = {
+  git: GitInfo;
+  onAction: (action: GitAction) => Promise<GitResult>;
+};
+
+export default function VmGitManager({ git, onAction }: Props) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [result, setResult] = useState<GitResult | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [confirm, setConfirm] = useState(false);
+  const [mode, setMode] = useState<"init" | "import">("import");
+  const [source, setSource] = useState("");
+  const [branch, setBranch] = useState("");
+  const [remote, setRemote] = useState("");
+  const [name, setName] = useState<string>();
+  const [email, setEmail] = useState<string>();
+  const [message, setMessage] = useState("");
+  const view = result?.view;
+  const staged = view?.files.filter(({ x }) => x !== " " && x !== "?") ?? [];
+  const changed = staged.some(({ y }) => y !== " ");
+  const setup = git.state === "no_repo" && !view;
+  const bundle = source.trim().endsWith(".bundle");
+
+  async function run(action: GitAction) {
+    if (busy) return;
+    setConfirm(false);
+    setBusy(true);
+    const next = await onAction(action);
+    setResult(next);
+    if (next.ok && action.kind === "commit") setMessage("");
+    setBusy(false);
+  }
+
+  return <>
+    <button className="git-manage" disabled={git.state === "unavailable"}
+      onClick={() => {
+        setResult(null);
+        setConfirm(false);
+        dialog.current?.showModal();
+        if (git.state === "ready") void run({ kind: "inspect" });
+      }}>{git.state === "no_repo" ? "导入 / 新建" : "管理"}</button>
+    <dialog ref={dialog} className="vm-git" aria-label="管理 VM Git"
+      onKeyDown={e => e.stopPropagation()} onCancel={e => { if (busy) e.preventDefault(); }}>
+      <header>
+        <strong>VM Git</strong>
+        <span>{view && `${view.branch || "分离 HEAD"} · ${view.head.slice(0, 10) || "尚无提交"}`}</span>
+        {!setup && <button disabled={busy} onClick={() => run({ kind: "inspect" })}>同步检查</button>}
+        <button disabled={busy} onClick={() => dialog.current?.close()}>关闭</button>
+      </header>
+      <p role="status" className={!busy && result?.ok === false ? "vm-git-error" : ""}>
+        {busy ? "正在同步文件并处理请求…" : sanitizeBrowserText(result?.message ?? "")}
+      </p>
+      <fieldset disabled={busy}>
+        {setup && <>
+          <div>
+            <button aria-pressed={mode === "import"} onClick={() => setMode("import")}>已有仓库</button>
+            <button aria-pressed={mode === "init"} onClick={() => setMode("init")}>新建仓库</button>
+          </div>
+          {mode === "import" && <>
+            <p>导入历史会保留现有工作文件。请核对文件差异后再暂存。未推送的提交需要从 bundle 导入。</p>
+            <label>GitHub HTTPS / SSH 地址或 bundle 路径
+              <input name="source" placeholder="https://github.com/owner/repo.git" value={source} onChange={e => setSource(e.target.value)} />
+            </label>
+            <details>
+              <summary>从宿主机迁移未推送的提交</summary>
+              <p>在宿主机项目根目录手动执行以下命令。请先确保 .nonoclaw 目录存在。</p>
+              <code>git bundle create .nonoclaw/import.bundle --branches --tags HEAD</code>
+              <p>选择此文件，或填写 VM 内 /tmp 或 /root 下的 .bundle 路径。暂存状态不会随历史迁移。</p>
+              <button onClick={() => setSource(".nonoclaw/import.bundle")}>使用 .nonoclaw/import.bundle</button>
+            </details>
+          </>}
+          <label>分支
+            <input name="branch" placeholder={mode === "init" ? "main" : "默认分支"} value={branch} onChange={e => setBranch(e.target.value)} />
+          </label>
+          {(mode === "init" || bundle) && <label>GitHub 远端地址（可选，推送时需要）
+            <input name="remote" placeholder="git@github.com:owner/repo.git" value={remote} onChange={e => setRemote(e.target.value)} />
+          </label>}
+          {mode === "import"
+            ? <button className="primary" disabled={!source.trim()} onClick={() => run({ kind: "import", source: source.trim(), branch: branch.trim(), remote: bundle ? remote.trim() : "" })}>导入历史</button>
+            : <button className="primary" onClick={() => run({ kind: "init", branch: branch.trim() || "main", remote: remote.trim() })}>初始化</button>}
+        </>}
+        {view && !confirm && <>
+          <strong>文件变更 · {view.files.length}　已暂存 · {staged.length}</strong>
+          <div className="vm-git-files">
+            {view.files.map(({ path, x, y }) => (
+              <div className="vm-git-file" key={path}>
+                <code title="暂存区 / 工作区">{x}{y}</code><bdi>{path}</bdi>
+                {x !== " " && x !== "?" && <button onClick={() => run({ kind: "unstage", version: view.version, paths: [path] })}>取消暂存</button>}
+                {y !== " " && <button onClick={() => run({ kind: "stage", version: view.version, paths: [path] })}>暂存</button>}
+              </div>
+            ))}
+          </div>
+          {changed && <span className="vm-git-error">暂存后文件发生变化，请重新暂存或取消暂存。</span>}
+          <div>
+            <input name="name" aria-label="提交者姓名" placeholder="提交者姓名" value={name ?? view.name} onChange={e => setName(e.target.value)} />
+            <input name="email" aria-label="提交者邮箱" placeholder="提交者邮箱" value={email ?? view.email} onChange={e => setEmail(e.target.value)} />
+          </div>
+          <textarea name="message" aria-label="提交说明" rows={3} value={message} placeholder="提交说明" onChange={e => setMessage(e.target.value)} />
+          <footer>
+            <button className="primary" disabled={!staged.length || changed || !message.trim() || !(name ?? view.name).trim() || !(email ?? view.email).trim()}
+              onClick={() => run({ kind: "commit", version: view.version, message: message.trim(), name: (name ?? view.name).trim(), email: (email ?? view.email).trim() })}>提交已暂存</button>
+            <button disabled={!view.head || !view.branch || !view.remote || view.remote === "不支持的 origin 地址"} onClick={() => setConfirm(true)}>推送</button>
+          </footer>
+          {view.remote === "不支持的 origin 地址" && <span>请在 VM 内检查 origin 地址，使用不带凭证的 GitHub HTTPS 或 SSH 地址。</span>}
+          {!view.remote && <div>
+            <input name="remote" aria-label="远端地址" placeholder="git@github.com:owner/repo.git" value={remote} onChange={e => setRemote(e.target.value)} />
+            <button disabled={!remote.trim()} style={{ flexShrink: 0 }} onClick={() => run({ kind: "connect", version: view.version, remote: remote.trim() })}>绑定 origin</button>
+          </div>}
+        </>}
+        {view && confirm && <>
+          <strong>将 VM 提交推送到 origin/{view.branch}</strong>
+          <code>{view.remote}</code>
+          <code>HEAD {view.head}</code>
+          <p>仅推送已提交的历史，未提交的工作文件不会上传。</p>
+          <footer>
+            <button onClick={() => setConfirm(false)}>取消</button>
+            <button className="primary" onClick={() => run({ kind: "push", version: view.version })}>确认推送</button>
+          </footer>
+        </>}
+      </fieldset>
+    </dialog>
+  </>;
+}

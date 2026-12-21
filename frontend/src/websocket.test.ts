@@ -1,13 +1,51 @@
 import { useStore } from "./store.ts";
-import { discardPendingDeltas, dispatchServerMessage } from "./websocket.ts";
-import type { ServerMsg } from "./types.ts";
+import { discardPendingDeltas, dispatchServerMessage, switchResponse } from "./websocket.ts";
+import type { ProjectInfo, ServerMsg } from "./types.ts";
 
 function assert(condition: boolean, message: string): asserts condition {
   if (!condition) throw new Error(`websocket invariant failed: ${message}`);
 }
 
+{
+  const path = "/target";
+  const failed = { type: "project_sync", path, status: "failed" } as const;
+  const active = { type: "project_switch_blocked", path, active_runs: 2 } as const;
+  assert(!switchResponse(failed, "cancel"), "cancel leaves the original project open");
+  const retry = switchResponse(failed, "retry");
+  assert(retry?.path === path && !retry.force && !retry.force_sync, "retry requests strict sync");
+  const force = switchResponse(failed, "force-sync");
+  assert(force?.force_sync === true && !force.force, "sync override cannot stop active runs");
+  const stop = switchResponse(active, "stop");
+  assert(stop?.force === true && !stop.force_sync, "stopping runs does not bypass sync");
+  assert(!switchResponse(active, "force-sync"), "new run requires a separate confirmation");
+  assert(!switchResponse({ ...failed, status: "syncing" }, "force-sync"), "cannot skip ongoing sync");
+}
+
 function resetStore(): void {
   useStore.setState(useStore.getInitialState(), true);
+}
+
+{
+  resetStore();
+  const store = useStore.getState;
+  const sha = "a".repeat(40);
+  const info = { cwd: "/one", git: { source: "vm", state: "ready", head: sha } } as ProjectInfo;
+  store().setFileTree("/one", []);
+  store().setProjectInfo(info);
+  dispatchServerMessage({ type: "git_status", cwd: "/two", git: { ...info.git!, head: "stale" } });
+  assert(store().projectInfo?.git?.head === sha, "ignore Git updates for other projects");
+  dispatchServerMessage({ type: "git_status", cwd: "/one", git: { ...info.git!, branch: "guest-only" } });
+  assert(store().projectInfo?.git?.branch === "guest-only", "refresh current VM branch");
+  store().setPendingCommit({ sha, output: "" });
+  dispatchServerMessage({ type: "git_show", sha, output: "vm patch" });
+  assert(store().pendingCommit?.output === "vm patch", "selected VM patch loads");
+  dispatchServerMessage({ type: "error", operation: "git_show", message: "not found" });
+  assert(!store().messages.length && store().pendingCommit?.output !== "vm patch", "Git failure replaces stale patch outside chat");
+  store().setFileTree("/two", []);
+  store().setProjectInfo(info);
+  dispatchServerMessage({ type: "git_show", sha, output: "old patch" });
+  assert(!store().pendingCommit && !store().projectInfo, "switch discards old patches and snapshots");
+  resetStore();
 }
 
 {
@@ -38,6 +76,15 @@ function resetStore(): void {
     if (storage) Object.defineProperty(globalThis, "localStorage", storage);
     else Reflect.deleteProperty(globalThis, "localStorage");
   }
+}
+
+{
+  resetStore();
+  const before = useStore.getState();
+  dispatchServerMessage({
+    type: "error", operation: "project_context_changed", message: "reconnecting",
+  });
+  assert(useStore.getState() === before, "project reconnect should not add chat errors");
 }
 
 /** info + authoritative snapshot so the ordering guard has a session to match. */

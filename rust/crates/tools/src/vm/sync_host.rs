@@ -334,3 +334,9 @@ mod tests {
         assert!(!outside.path().join("file").exists());
     }
 }
+
+// The import UI accepts one fixed export location, never a client-supplied host path.
+pub(super) fn import_bundle(root: &Path) -> io::Result<File> {
+    let dir = Directory::open(&root.join(".nonoclaw"))?;
+    open_regular(&dir.path.join("import.bundle"))
+}

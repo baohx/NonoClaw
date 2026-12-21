@@ -245,7 +245,11 @@ impl SessionHub {
     }
 
     pub(super) async fn has_active_runs(&self) -> bool {
-        !self.active_runs.lock().await.is_empty()
+        self.active_run_count().await > 0
+    }
+
+    pub(super) async fn active_run_count(&self) -> usize {
+        self.active_runs.lock().await.len()
     }
 
     /// Park a Run that arrived while its session was busy. Returns the new
@@ -384,30 +388,34 @@ impl SessionHub {
     pub(super) async fn cancel_all_runs_and_wait(&self, reason: &str) -> Result<(), usize> {
         let deadline = tokio::time::Instant::now() + RUN_CANCEL_WAIT_TIMEOUT;
         loop {
-            let (controller, mut done) = {
-                let active = self.active_runs.lock().await;
-                let Some(run) = active.values().next() else {
-                    return Ok(());
-                };
-                (run.controller.clone(), run.done.clone())
-            };
-            if let Some(controller) = controller.as_ref() {
-                controller.cancel(reason);
+            let tasks: Vec<_> = self
+                .active_runs
+                .lock()
+                .await
+                .values()
+                .map(|task| (task.controller.clone(), task.done.clone()))
+                .collect();
+            if tasks.is_empty() {
+                return Ok(());
             }
-            if !*done.borrow() {
-                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                if remaining.is_zero() {
-                    return Err(self.active_runs.lock().await.len());
+            // Signal all sessions before waiting on any one slow task.
+            for (controller, _) in &tasks {
+                if let Some(controller) = controller {
+                    controller.cancel(reason);
                 }
-                match tokio::time::timeout(remaining, done.changed()).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(_)) | Err(_) => {
-                        // done sender dropped without signaling: fall through
-                        // and re-check the registry once before giving up.
-                        if deadline <= tokio::time::Instant::now() {
-                            return Err(self.active_runs.lock().await.len());
-                        }
-                    }
+            }
+            for (_, mut done) in tasks {
+                if !*done.borrow()
+                    && tokio::time::timeout_at(deadline, done.changed())
+                        .await
+                        .is_err()
+                {
+                    let remaining = self.active_run_count().await;
+                    return if remaining == 0 {
+                        Ok(())
+                    } else {
+                        Err(remaining)
+                    };
                 }
             }
         }
@@ -746,6 +754,42 @@ mod tests {
         assert_eq!(hub.clear_queue("s1").await, 2);
         assert!(hub.pop_queued("s1").await.is_none());
         assert_eq!(hub.clear_queue("s1").await, 0, "clearing twice is a no-op");
+    }
+
+    #[tokio::test]
+    async fn project_switch_signals_every_session_before_waiting_for_release() {
+        let hub = SessionHub::new();
+        let mut runs = Vec::new();
+        for id in ["first", "second"] {
+            let controller = RunController::new(nonoclaw_engine::RunContext::new(
+                id,
+                "/fixture".into(),
+                "model",
+                Default::default(),
+            ));
+            let lease = hub
+                .try_acquire_run(id, Some(controller.clone()))
+                .await
+                .unwrap();
+            runs.push((controller, lease));
+        }
+        assert_eq!(hub.active_run_count().await, 2);
+        let cancel = hub.cancel_all_runs_and_wait("switching projects");
+        tokio::pin!(cancel);
+        tokio::select! {
+            biased;
+            _ = &mut cancel => panic!("switch must wait for release"),
+            _ = tokio::task::yield_now() => {}
+        }
+        for (controller, lease) in runs {
+            assert_eq!(
+                controller.context().cancellation_reason().as_deref(),
+                Some("switching projects")
+            );
+            lease.finish().await;
+        }
+        assert_eq!(cancel.await, Ok(()));
+        assert!(!hub.has_active_runs().await);
     }
 
     /// A finished run must wake the drain path exactly once per completion.

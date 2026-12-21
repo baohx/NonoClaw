@@ -2,6 +2,7 @@
 import fcntl
 import json
 import os
+import selectors
 import shlex
 import socket
 import subprocess
@@ -50,7 +51,8 @@ def verify(home, binary, port):
     env = dict(os.environ, HOME=str(home), NONOCLAW_HOME=str(data),
                NONOCLAW_VM_DIR=assets, ANTHROPIC_API_KEY="test")
     server = subprocess.Popen([binary, "--serve-http", f"127.0.0.1:{port}", "--no-open"],
-                              cwd=project, env=env)
+                              cwd=project, env=dict(env, NONOCLAW_DESKTOP_PIPE="1"),
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     try:
         wait(lambda: any(data.glob("projects/*/vm/default/sync-v2.json")), 180)
         manifest = next(data.glob("projects/*/vm/default/sync-v2.json"))
@@ -127,7 +129,30 @@ def verify(home, binary, port):
         print("Host wins, old conflicts, recovery and tool preflight passed", flush=True)
         guest("printf resolved >both")
         wait(lambda: (project / "both").read_text() == "resolved")
-        guest("printf final >last")
+        # Break only this test VM's manifest. The desktop must remain usable
+        # after the backend refuses to quit, and retry must flush the last save.
+        with (instance / "sync.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            saved = manifest.read_bytes()
+            manifest.write_bytes(b"{")
+            guest("printf final >last")
+        try:
+            server.stdin.write(b"quit\n")
+            server.stdin.flush()
+            with selectors.DefaultSelector() as ready:
+                ready.register(server.stdout, selectors.EVENT_READ)
+                output = b""
+                while b"NONOCLAW_SYNC_FAILED" not in output:
+                    assert ready.select(timeout=40), "no failure response"
+                    chunk = os.read(server.stdout.fileno(), 4096)
+                    assert chunk, "backend closed before reporting the failed sync"
+                    output += chunk
+            assert server.poll() is None
+            assert (instance / "sync-pending").exists()
+            assert guest("cat last") == "final"
+        finally:
+            manifest.write_bytes(saved)
+        print("Failed quit retained the live VM and pending marker", flush=True)
     finally:
         server.terminate()
         assert server.wait(timeout=155) == 0

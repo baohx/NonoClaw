@@ -14,6 +14,8 @@ use nonoclaw_engine::{
     ConfigDiagnostic, ConfigFieldReference, ExtensionDescriptor, ExtensionDiagnostic,
     ExtensionKind, ResolvedConfig,
 };
+pub use nonoclaw_tools::vm::git::show as git_show;
+use nonoclaw_tools::vm::git::Snapshot as GitInfo;
 use nonoclaw_tools::ToolRegistry;
 use serde::Serialize;
 
@@ -199,28 +201,6 @@ impl From<&ConfigDiagnostic> for ConfigDiagnosticInfo {
             suggestion: diagnostic.suggestion.clone(),
         }
     }
-}
-
-#[derive(Debug, Serialize, Clone)]
-pub struct GitInfo {
-    pub branch: Option<String>,
-    pub ahead: u32,
-    pub behind: u32,
-    pub staged: u32,
-    pub modified: u32,
-    pub untracked: u32,
-    pub conflicts: u32,
-    pub is_empty: bool,
-    pub recent_commits: Vec<CommitInfo>,
-    pub user: Option<String>,
-}
-
-#[derive(Debug, Serialize, Clone)]
-pub struct CommitInfo {
-    pub sha: String,
-    pub author: String,
-    pub date: String,
-    pub subject: String,
 }
 
 /// The nonoclaw home dir: `$NONOCLAW_HOME` or `~/.nonoclaw`.
@@ -422,7 +402,7 @@ pub async fn gather(
         "aging": compact::AGING_FOLD_FROM, "prune": compact::PRUNE_THRESHOLD_CHARS,
         "keep": compact::KEEP_RECENT_TURNS,
     });
-    let git = git_info(cwd).await;
+    let git = Some(nonoclaw_tools::vm::git::snapshot(cwd).await);
     let model_providers = crate::billing::model_provider_map(config.all_models());
 
     ProjectInfo {
@@ -855,143 +835,6 @@ fn collect_settings_layers(cwd: &Path) -> Vec<PathLayer> {
         "Project · hooks.json",
         cwd.join(".nonoclaw/hooks.json"),
     );
-    out
-}
-
-/// Structured git snapshot. Returns `None` outside a repo. Shells out (no git2
-/// dep) — mirrors `engine::context::git_out`.
-async fn git_info(cwd: &Path) -> Option<GitInfo> {
-    let branch_raw = git_out(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
-    // Empty repo (git init, no commits): rev-parse fails but .git/ exists.
-    // Return is_empty=true instead of None so the UI shows "no commits yet".
-    if branch_raw.is_empty() {
-        if !cwd.join(".git").exists() {
-            return None; // genuinely not a git repo
-        }
-        let user_raw = git_out(cwd, &["config", "user.name"]).await;
-        let user = (!user_raw.is_empty()).then_some(user_raw);
-        return Some(GitInfo {
-            branch: None,
-            ahead: 0,
-            behind: 0,
-            staged: 0,
-            modified: 0,
-            untracked: 0,
-            conflicts: 0,
-            is_empty: true,
-            recent_commits: vec![],
-            user,
-        });
-    }
-    let branch = (branch_raw == "HEAD")
-        .then(|| "HEAD (detached)".to_string())
-        .or(Some(branch_raw));
-
-    let ahead = git_out(cwd, &["rev-list", "--count", "@{upstream}..HEAD"])
-        .await
-        .parse::<u32>()
-        .unwrap_or(0);
-    let behind = git_out(cwd, &["rev-list", "--count", "HEAD..@{upstream}"])
-        .await
-        .parse::<u32>()
-        .unwrap_or(0);
-
-    let porcelain = git_out(cwd, &["status", "--porcelain"]).await;
-    let mut staged = 0u32;
-    let mut modified = 0u32;
-    let mut untracked = 0u32;
-    let mut conflicts = 0u32;
-    for line in porcelain.lines() {
-        let b = line.as_bytes();
-        if b.len() < 2 {
-            continue;
-        }
-        let x = b[0] as char;
-        let y = b[1] as char;
-        if x == '?' && y == '?' {
-            untracked += 1;
-        } else if x == 'U' || y == 'U' {
-            conflicts += 1;
-        } else {
-            if x != ' ' && x != '?' {
-                staged += 1;
-            }
-            if y != ' ' && y != '?' {
-                modified += 1;
-            }
-        }
-    }
-
-    let log = git_out(
-        cwd,
-        &[
-            "log",
-            "-40",
-            "--date=short",
-            "--format=%h%x09%an%x09%ad%x09%s",
-        ],
-    )
-    .await;
-    let recent_commits: Vec<CommitInfo> = log.lines().filter_map(parse_commit_line).collect();
-    let is_empty = recent_commits.is_empty();
-    let user_raw = git_out(cwd, &["config", "user.name"]).await;
-    let user = (!user_raw.is_empty()).then_some(user_raw);
-
-    Some(GitInfo {
-        branch,
-        ahead,
-        behind,
-        staged,
-        modified,
-        untracked,
-        conflicts,
-        is_empty,
-        recent_commits,
-        user,
-    })
-}
-
-async fn git_out(cwd: &Path, args: &[&str]) -> String {
-    let mut cmd = tokio::process::Command::new("git");
-    cmd.arg("-C").arg(cwd).args(args);
-    cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::null());
-    match cmd.output().await {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
-        _ => String::new(),
-    }
-}
-
-/// Parse a `git log --format=%h\t%an\t%ad\t%s` line into a [`CommitInfo`].
-fn parse_commit_line(line: &str) -> Option<CommitInfo> {
-    let mut it = line.splitn(4, '\t');
-    Some(CommitInfo {
-        sha: it.next()?.to_string(),
-        author: it.next()?.to_string(),
-        date: it.next()?.to_string(),
-        subject: it.next().unwrap_or("").to_string(),
-    })
-}
-
-/// `git show` a commit's stat + patch, capped (large diffs truncate). `sha` is
-/// validated to hex 4-40 chars to keep it from being an arbitrary git arg.
-pub async fn git_show(cwd: &Path, sha: &str) -> Option<String> {
-    if sha.is_empty() || sha.len() > 40 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
-        return None;
-    }
-    let out = git_out(cwd, &["show", "--stat", "--patch", "--no-color", sha]).await;
-    if out.is_empty() {
-        return None;
-    }
-    Some(truncate_chars(&out, 6000))
-}
-
-fn truncate_chars(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        return s.to_string();
-    }
-    let mut out: String = s.chars().take(max).collect();
-    out.push('…');
     out
 }
 

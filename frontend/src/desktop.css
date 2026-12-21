@@ -176,3 +176,40 @@
 .insight .execution-location__row { margin-top: 3px; min-width: 0; color: var(--faint); font: 9px/1.25 var(--font-mono); }
 .insight .execution-location__row > span:first-child { flex: none; color: var(--accent); font-weight: 700; }
 .insight .execution-location__row > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.project-switch-dialog { margin: auto; color: var(--text); }
+.project-switch-dialog::backdrop { background: rgb(0 0 0 / 40%); }
+.project-switch-dialog .dialog__actions { flex-wrap: wrap; }
+
+.git-manage, .vm-git button {
+  cursor: pointer; background: var(--accent-soft); color: var(--text); border: 0;
+  font: 500 12px var(--font-sans); padding: 5px 10px; border-radius: 7px;
+}
+.git-manage { font-size: 11px; padding: 3px 7px; }
+.vm-git button:hover, .git-manage:hover { background: var(--border-strong); }
+.vm-git button.primary, .vm-git button[aria-pressed=true] { color: var(--bg); background: var(--accent); }
+.vm-git button:disabled, .git-manage:disabled { opacity: .46; cursor: default; }
+.vm-git {
+  margin: auto; width: min(560px, 94vw); max-height: 88vh; border: 1px solid var(--border);
+  border-radius: 16px; box-shadow: var(--shadow-dialog); padding: 20px; text-align: left;
+  color: var(--text); background: var(--bg); font: 13px/1.55 var(--font-sans); overflow-wrap: anywhere;
+}
+.vm-git::backdrop { background: #0006; }
+.vm-git fieldset, .vm-git label { display: grid; gap: 10px; border: none; min-width: 0; padding: 0; margin: 0; }
+.vm-git label { gap: 4px; }
+.vm-git header, .vm-git footer, .vm-git fieldset > div:not(.vm-git-files), .vm-git-file {
+  display: flex; align-items: center; gap: 8px;
+}
+.vm-git header strong { font-size: 17px; }
+.vm-git header span, .vm-git-file bdi { flex: 1; min-width: 0; }
+.vm-git span, .vm-git p { color: var(--muted); }
+.vm-git .vm-git-error { color: var(--rose); }
+.vm-git summary { cursor: pointer; }
+.vm-git input, .vm-git textarea {
+  min-width: 0; width: 100%; border-radius: 8px; padding: 8px 10px; border: 1px solid var(--border);
+  background: var(--bg-deep); font: inherit; color: inherit; box-sizing: border-box; resize: vertical;
+}
+.vm-git-files { max-height: 30vh; overflow-y: auto; }
+.vm-git-file { padding: 6px 0; border-top: 1px solid var(--border); }
+.vm-git-file bdi, .vm-git code { white-space: pre-wrap; font: 12px var(--font-mono); }
+.vm-git-file code { color: var(--sky); }

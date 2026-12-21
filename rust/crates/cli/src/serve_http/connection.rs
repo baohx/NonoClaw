@@ -983,22 +983,19 @@ pub async fn serve(
         Arc::clone(&state),
         stop.clone(),
     ));
-    let result = tokio::select! {
+    let _transition = tokio::select! {
         result = async { axum::serve(
             listener,
             app.into_make_service_with_connect_info::<SocketAddr>(),
-        ).await } => result,
-        signal = super::vm_lifecycle::shutdown_signal() => signal,
+        ).await } => {
+            let guard = state.vm_lifecycle.shutdown(&state, &stop, false).await?;
+            result?;
+            guard
+        },
+        result = super::vm_lifecycle::wait_for_shutdown(&state, &stop) => result?,
     };
-    let _transition = state.projects.lock_transition().await;
-    let _ = state
-        .session_hub
-        .cancel_all_runs_and_wait("server shutdown")
-        .await;
-    stop.cancel();
     watcher.await?;
     skills.await?;
-    result?;
     Ok(())
 }
 
@@ -1143,6 +1140,7 @@ async fn handle_ws(
     // exactly-once terminal is sent before Clear or a replacement run.
     let mut run_handle: Option<tokio::task::JoinHandle<()>> = None;
     let (initial_project, mut project_updates) = state.projects.snapshot_and_subscribe();
+    let mut failed_sync_target = None;
     let mut socket = ProjectSocket {
         state: &state,
         tx: &tx,
@@ -1725,6 +1723,38 @@ async fn handle_ws(
                     "models health check finished"
                 );
                 socket.send(ServerMsg::ModelsHealth { results }).await;
+            }
+            ClientMsg::GitAction { cwd, action } => {
+                use nonoclaw_tools::vm::git_action::{self, Outcome};
+                let Some((transition, project)) = socket.lock_project().await else {
+                    continue;
+                };
+                let result = if !expose_remote_token {
+                    Outcome::failed("请在本机桌面或本机浏览器操作 VM Git")
+                } else if cwd != nonoclaw_core::display_path(project.cwd()) {
+                    Outcome::failed("项目已切换，请刷新")
+                } else if state.session_hub.active_run_count().await != 0 {
+                    Outcome::failed("请等待当前任务结束后再进行 Git 操作")
+                } else {
+                    git_action::apply(project.cwd(), action).await
+                };
+                drop(transition);
+                socket
+                    .send_current(ServerMsg::GitResult { cwd, result })
+                    .await;
+            }
+            ClientMsg::GitRefresh => {
+                let Some((project_transition, project)) = socket.lock_project().await else {
+                    continue;
+                };
+                drop(project_transition);
+                let git = nonoclaw_tools::vm::git::snapshot(project.cwd()).await;
+                socket
+                    .send_current(ServerMsg::GitStatus {
+                        cwd: nonoclaw_core::display_path(project.cwd()),
+                        git,
+                    })
+                    .await;
             }
             ClientMsg::GitShow { sha } => {
                 let Some((project_transition, project)) = socket.lock_project().await else {
@@ -2744,49 +2774,20 @@ async fn handle_ws(
             }
 
             // ── Switch project working directory ──────────────────────
-            ClientMsg::SwitchProject { path, force } => {
+            ClientMsg::SwitchProject {
+                path,
+                force,
+                force_sync,
+            } => {
+                use super::protocol::SyncStatus;
+                let previous_failure = failed_sync_target.take();
                 // Run startup and project replacement share this gate. Once it
                 // is held, a global active-run check cannot race with a new
                 // WS, REST, or AutoDream run acquiring its session lease.
-                let Some((project_transition, _)) = socket.lock_project().await else {
+                let Some((project_transition, current_project)) = socket.lock_project().await
+                else {
                     continue;
                 };
-                if state.session_hub.has_active_runs().await {
-                    if !force {
-                        drop(project_transition);
-                        socket
-                            .send_current(safe_error(
-                                ErrorCode::InvalidRequest,
-                                "cannot switch project while a run is active",
-                                false,
-                                "switch_project",
-                            ))
-                            .await;
-                        continue;
-                    }
-                    // The user confirmed the switch: cancel every active run
-                    // and wait for the leases to drain (bounded), then fall
-                    // through to the regular replacement below. The transition
-                    // lock stays held, so no new run can start meanwhile.
-                    if let Err(active) = state
-                        .session_hub
-                        .cancel_all_runs_and_wait("switching projects")
-                        .await
-                    {
-                        drop(project_transition);
-                        socket
-                            .send_current(safe_error(
-                                ErrorCode::InvalidRequest,
-                                format!("cannot switch project: {active} run(s) still cancelling"),
-                                true,
-                                "switch_project",
-                            ))
-                            .await;
-                        continue;
-                    }
-                }
-
-                let current_project = state.project();
                 // Accept both slash styles without byte-slicing arbitrary
                 // UTF-8 input. Relative paths resolve against one cwd snapshot.
                 let has_drive_prefix = path.as_bytes().get(1) == Some(&b':');
@@ -2812,6 +2813,20 @@ async fn handle_ws(
                         .await;
                     continue;
                 };
+
+                if resolved == current_project.cwd() {
+                    continue;
+                }
+                if !force {
+                    let active_runs = state.session_hub.active_run_count().await;
+                    if active_runs > 0 {
+                        drop(project_transition);
+                        socket
+                            .send_current(ServerMsg::ProjectSwitchBlocked { path, active_runs })
+                            .await;
+                        continue;
+                    }
+                }
 
                 // Fully prepare config, skills, and upload storage before
                 // changing any globally visible project pointer.
@@ -2883,9 +2898,50 @@ async fn handle_ws(
                 };
                 let sid = handle.session.id().to_string();
 
+                // Only stop work once the destination is ready. Keep the
+                // transition gate until publication so no run can start.
+                if force {
+                    if let Err(active) = state
+                        .session_hub
+                        .cancel_all_runs_and_wait("switching projects")
+                        .await
+                    {
+                        drop(project_transition);
+                        socket
+                            .send_current(safe_error(
+                                ErrorCode::InvalidRequest,
+                                format!("仍有 {active} 个任务正在停止，项目未切换，请稍后重试"),
+                                true,
+                                "switch_project",
+                            ))
+                            .await;
+                        continue;
+                    }
+                }
+
                 // Persist old-project metadata, then swap every project-scoped
                 // input atomically and load metadata from the new project.
+                let notify = |status| ServerMsg::ProjectSync {
+                    path: path.clone(),
+                    status,
+                };
+                let force_sync =
+                    force_sync && !force && previous_failure.as_ref() == Some(&resolved);
+                if !socket.send_current(notify(SyncStatus::Syncing)).await {
+                    continue;
+                }
                 state.persist_pending_permissions().await;
+                if let Err(error) = state
+                    .vm_lifecycle
+                    .switch(&state, Arc::clone(&next), force_sync)
+                    .await
+                {
+                    tracing::warn!(%error, "VM sync blocked project switch");
+                    failed_sync_target = Some(resolved);
+                    drop(project_transition);
+                    socket.send_current(notify(SyncStatus::Failed)).await;
+                    continue;
+                }
                 state.pending_permissions.lock().await.clear();
                 state.pending_questions.lock().await.clear();
                 state.permission_meta.lock().await.clear();
@@ -2893,7 +2949,7 @@ async fn handle_ws(
                 *state.active_model.lock().await = selected_model.clone();
                 *state.permission_mode.lock().await = initial_permission_mode(next.config());
                 socket.generation = next.generation();
-                state.vm_lifecycle.switch(&state, Arc::clone(&next)).await;
+                socket.send_current(notify(SyncStatus::Completed)).await;
                 state.load_pending_permissions().await;
 
                 state
@@ -3565,6 +3621,8 @@ mod characterization_tests {
             ClientMsg::QuestionAnswer { .. } => "question_answer",
             ClientMsg::FileTree => "file_tree",
             ClientMsg::OpenFile { .. } => "open_file",
+            ClientMsg::GitAction { .. } => "git_action",
+            ClientMsg::GitRefresh => "git_refresh",
             ClientMsg::ProjectInfoRefresh => "project_info_refresh",
             ClientMsg::ModelsHealthCheck => "models_health_check",
             ClientMsg::GitShow { .. } => "git_show",
@@ -3609,6 +3667,11 @@ mod characterization_tests {
                 r#"{"type":"open_file","path":"src/main.rs","force_code":true}"#,
                 "open_file",
             ),
+            (
+                r#"{"type":"git_action","cwd":"/one","action":{"kind":"inspect"}}"#,
+                "git_action",
+            ),
+            (r#"{"type":"git_refresh"}"#, "git_refresh"),
             (r#"{"type":"project_info_refresh"}"#, "project_info_refresh"),
             (r#"{"type":"models_health_check"}"#, "models_health_check"),
             (r#"{"type":"git_show","sha":"abc123"}"#, "git_show"),
@@ -3800,6 +3863,14 @@ mod characterization_tests {
                 sha: "abc".into(),
                 output: "patch".into(),
             },
+            ServerMsg::ProjectSync {
+                path: "/other".into(),
+                status: super::super::protocol::SyncStatus::Failed,
+            },
+            ServerMsg::ProjectSwitchBlocked {
+                path: "/other".into(),
+                active_runs: 2,
+            },
         ];
         let tags: Vec<_> = messages
             .into_iter()
@@ -3825,7 +3896,9 @@ mod characterization_tests {
                 "file_tree",
                 "system_probe",
                 "project_info",
-                "git_show"
+                "git_show",
+                "project_sync",
+                "project_switch_blocked"
             ]
         );
     }

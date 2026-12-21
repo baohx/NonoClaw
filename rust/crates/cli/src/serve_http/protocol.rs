@@ -66,6 +66,11 @@ pub(super) enum ClientMsg {
         #[serde(default)]
         force_code: bool,
     },
+    GitAction {
+        cwd: String,
+        action: nonoclaw_tools::vm::git_action::Action,
+    },
+    GitRefresh,
     ProjectInfoRefresh,
     /// Probe every conversation model with a minimal liveness request
     /// (tiny max_tokens, one-word prompt). Results arrive as one
@@ -103,6 +108,8 @@ pub(super) enum ClientMsg {
         /// refuses the switch while any session holds a run lease.
         #[serde(default)]
         force: bool,
+        #[serde(default)]
+        force_sync: bool,
     },
     /// List every project in the server-side project registry.
     ListProjects,
@@ -169,6 +176,14 @@ pub(super) struct SessionInfoWire {
     /// Metadata tag; forks carry "fork:<source>#<index>" lineage (F3/F4).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum SyncStatus {
+    Syncing,
+    Failed,
+    Completed,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -300,6 +315,15 @@ pub(super) enum ServerMsg {
     SystemProbe {
         system: nonoclaw_engine::RuntimeProbeReport,
     },
+    GitResult {
+        cwd: String,
+        #[serde(flatten)]
+        result: nonoclaw_tools::vm::git_action::Outcome,
+    },
+    GitStatus {
+        cwd: String,
+        git: nonoclaw_tools::vm::git::Snapshot,
+    },
     GitShow {
         sha: String,
         output: String,
@@ -308,6 +332,15 @@ pub(super) enum ServerMsg {
     /// entry per conversation model, in request order.
     ModelsHealth {
         results: Vec<ModelHealthEntry>,
+    },
+    ProjectSync {
+        path: String,
+        status: SyncStatus,
+    },
+    /// Only the requesting socket may confirm cancellation and retry.
+    ProjectSwitchBlocked {
+        path: String,
+        active_runs: usize,
     },
     /// The full project registry, returned for `list_projects` and after any
     /// add/remove so every client stays in sync.
@@ -1065,6 +1098,8 @@ mod tests {
             ClientMsg::QuestionAnswer { .. } => "question_answer",
             ClientMsg::FileTree => "file_tree",
             ClientMsg::OpenFile { .. } => "open_file",
+            ClientMsg::GitAction { .. } => "git_action",
+            ClientMsg::GitRefresh => "git_refresh",
             ClientMsg::ProjectInfoRefresh => "project_info_refresh",
             ClientMsg::ModelsHealthCheck => "models_health_check",
             ClientMsg::GitShow { .. } => "git_show",
@@ -1084,7 +1119,9 @@ mod tests {
         let legacy: ClientMsg =
             serde_json::from_str(r#"{"type":"switch_project","path":"/tmp/proj"}"#).unwrap();
         match legacy {
-            ClientMsg::SwitchProject { force, .. } => assert!(!force),
+            ClientMsg::SwitchProject {
+                force, force_sync, ..
+            } => assert!(!force && !force_sync),
             other => panic!("unexpected variant: {other:?}"),
         }
 
@@ -1092,7 +1129,9 @@ mod tests {
             serde_json::from_str(r#"{"type":"switch_project","path":"/tmp/proj","force":true}"#)
                 .unwrap();
         match forced {
-            ClientMsg::SwitchProject { force, .. } => assert!(force),
+            ClientMsg::SwitchProject {
+                force, force_sync, ..
+            } => assert!(force && !force_sync),
             other => panic!("unexpected variant: {other:?}"),
         }
     }
@@ -1125,6 +1164,11 @@ mod tests {
                 r#"{"type":"open_file","path":"src/main.rs","force_code":true}"#,
                 "open_file",
             ),
+            (
+                r#"{"type":"git_action","cwd":"/one","action":{"kind":"inspect"}}"#,
+                "git_action",
+            ),
+            (r#"{"type":"git_refresh"}"#, "git_refresh"),
             (r#"{"type":"project_info_refresh"}"#, "project_info_refresh"),
             (r#"{"type":"models_health_check"}"#, "models_health_check"),
             (r#"{"type":"git_show","sha":"abc123"}"#, "git_show"),

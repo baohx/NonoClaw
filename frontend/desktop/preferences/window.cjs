@@ -6,6 +6,7 @@ const storage = require("./storage.cjs");
 
 module.exports = function bindDesktop(parent, origin, bin, env, home) {
   let settings;
+  let dirty = false;
   const file = path.join(home, "settings.json");
   function backend(action, input = "") {
     try {
@@ -85,22 +86,13 @@ module.exports = function bindDesktop(parent, origin, bin, env, home) {
       if (e.senderFrame !== wc.mainFrame || e.senderFrame.url !== page.href)
         throw Error("无效设置页面");
     }
-    let dirty = false;
+    dirty = false;
     wc.ipc.on("settings-dirty", (e, value) => {
       check(e);
       dirty = value;
     });
-    win.on("close", (e) => {
-      if (
-        dirty &&
-        dialog.showMessageBoxSync(win, {
-          type: "question",
-          message: "放弃尚未保存的修改？",
-          buttons: ["继续编辑", "放弃"],
-          cancelId: 0,
-        }) === 0
-      )
-        e.preventDefault();
+    win.on("close", e => {
+      if (!canCloseSettings()) e.preventDefault();
     });
     wc.ipc.handle("settings-load", (e) => {
       check(e);
@@ -133,4 +125,19 @@ module.exports = function bindDesktop(parent, origin, bin, env, home) {
     });
     await win.loadURL(page.href);
   });
+
+  function canCloseSettings() {
+    if (!dirty || !settings || settings.isDestroyed()) return true;
+    return dialog.showMessageBoxSync(settings, {
+      type: "question",
+      message: "放弃尚未保存的修改？",
+      buttons: ["继续编辑", "放弃"],
+      cancelId: 0,
+    }) === 1;
+  }
+  return () => {
+    if (!canCloseSettings()) return false;
+    if (settings && !settings.isDestroyed()) settings.destroy();
+    return true;
+  };
 };

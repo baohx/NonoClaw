@@ -983,7 +983,13 @@ fn desktop_config(action: &str) -> Result<()> {
     let output = match action {
         "schema" => {
             let schema = serde_json::to_value(schemars::schema_for!(SettingsFile))?;
-            json!({"schema": schema, "reference": nonoclaw_engine::config_reference()})
+            json!({
+                "schema": schema, "reference": nonoclaw_engine::config_reference(),
+                "budgets": {
+                    "standard": nonoclaw_engine::ContextBudget::standard(),
+                    "ultra": nonoclaw_engine::ContextBudget::ultra(),
+                }
+            })
         }
         "validate" => {
             let value: serde_json::Value = serde_json::from_reader(std::io::stdin().lock())?;

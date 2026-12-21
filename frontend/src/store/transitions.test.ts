@@ -36,6 +36,18 @@ function connection(): ConnectionState {
   };
 }
 
+{
+  const state = connection();
+  let refused = false;
+  try {
+    enqueueClientMessage(state, { type: "git_action", cwd: "/one", action: { kind: "push", version: "old" } });
+  } catch {
+    refused = true;
+  }
+  assert(refused && state.outboundQueue.length === 0, "never replay Git writes after reconnect");
+  assert(enqueueClientMessage(state, { type: "file_tree" }).added, "file reads still queue");
+}
+
 function ordering(): SessionOrderingState {
   return {
     sessionId: "session-a",

@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { breathController } from "./breath";
 import { clearMobileAccessToken, getBrowserAccessToken, sanitizeBrowserText, setBrowserHistoryRedaction, setMobileAccessToken } from "./security";
 import { useStore } from "./store";
 import { acceptScopedEnvelope } from "./store/transitions";
 import { traceEntryFromEvent, traceTerminalEntry } from "./trace";
-import type { ClientMsg, ScopedSubagentEvent, ServerMsg } from "./types";
+import type { ClientMsg, GitResult, ProjectSwitchNotice, ScopedSubagentEvent, ServerMsg, SwitchProjectRequest } from "./types";
 
 const RECONNECT_DELAY_MS = 500;
 const MAX_RECONNECT_DELAY_MS = 10_000;
@@ -14,6 +14,7 @@ const SUPPORTED_PROTOCOL_VERSION = 1;
 
 interface SocketRuntime {
   socket: WebSocket | null;
+  gitPending?: { cwd: string; finish: (result: GitResult) => void };
   reconnectTimer: ReturnType<typeof setTimeout> | null;
   reconnectDelay: number;
   mounted: boolean;
@@ -33,16 +34,27 @@ function websocketUrl(url: string): string {
   return `${url}?${query.toString()}`;
 }
 
-/** Module-level mirror of the hook's runtime so non-hook code (server-error
- * retries) can reach the live socket. Single mounted hook owns this at a
- * time, matching the single-connection design. */
-const socketRuntimeRef: { current: SocketRuntime | null } = { current: null };
+type SwitchAction = "cancel" | "stop" | "retry" | "force-sync";
 
-/** Path of the most recent switch_project send, used to retry with force
- * after a run-gate rejection. */
-let lastSwitchProjectPath: string | null = null;
+export function switchResponse(notice: ProjectSwitchNotice, action: SwitchAction): SwitchProjectRequest | null {
+  const request = { type: "switch_project", path: notice.path } as const;
+  if (notice.type === "project_switch_blocked") {
+    return action === "stop" ? { ...request, force: true } : null;
+  }
+  if (notice.status !== "failed") return null;
+  if (action === "retry") return request;
+  return action === "force-sync" ? { ...request, force_sync: true } : null;
+}
+
+function interruptGit(runtime: SocketRuntime) {
+  const pending = runtime.gitPending;
+  runtime.gitPending = undefined;
+  if (pending) pending.finish({ type: "git_result", cwd: pending.cwd, ok: false, view: null,
+    message: "连接中断，操作结果未知。请先同步检查，确认状态后再操作。" });
+}
 
 export function useWebSocket(url: string) {
+  const [blockedSwitch, setBlockedSwitch] = useState<(ProjectSwitchNotice & { socket: WebSocket }) | null>(null);
   const runtimeRef = useRef<SocketRuntime>({
     socket: null,
     reconnectTimer: null,
@@ -63,6 +75,7 @@ export function useWebSocket(url: string) {
       runtime.reconnectTimer = null;
     }
 
+    setBlockedSwitch(null);
     runtime.opening = true;
     const generation = useStore.getState().beginConnection();
     breathController.consumeConnection("connecting");
@@ -125,7 +138,24 @@ export function useWebSocket(url: string) {
             || generation !== useStore.getState().connectionGeneration) return;
           latest.lastMessageAt = Date.now();
           try {
-            dispatchServerMessage(JSON.parse(event.data as string) as ServerMsg);
+            const message = JSON.parse(event.data as string) as ServerMsg;
+            const pending = latest.gitPending;
+            if (message.type === "git_result" || (message.type === "error" && message.operation === "git_action")) {
+              if (!pending || (message.type === "git_result" && pending.cwd !== message.cwd)) return;
+              latest.gitPending = undefined;
+              pending.finish(message.type === "git_result" ? message : {
+                type: "git_result", cwd: pending.cwd, ok: false, view: null, message: message.message,
+              });
+              socket.send(JSON.stringify({ type: "git_refresh" }));
+              return;
+            }
+            if (message.type === "project_switch_blocked" || message.type === "project_sync") {
+              setBlockedSwitch(message.type === "project_sync" && message.status === "completed"
+                ? null : { ...message, socket });
+              return;
+            }
+            if (message.type === "error" && message.operation === "switch_project") setBlockedSwitch(null);
+            dispatchServerMessage(message);
           } catch {
             // Never echo malformed frames: they may contain prompts, credentials,
             // attachment data, or unsafe upstream errors.
@@ -137,7 +167,9 @@ export function useWebSocket(url: string) {
           const latest = runtimeRef.current;
           if (!latest.mounted || latest.socket !== socket
             || !useStore.getState().markDisconnected(generation)) return;
+          interruptGit(latest);
           latest.socket = null;
+          setBlockedSwitch(null);
           breathController.consumeConnection("disconnected");
           if (latest.reconnectTimer) return;
           const delay = latest.reconnectDelay;
@@ -181,37 +213,66 @@ export function useWebSocket(url: string) {
       runtime.reconnectTimer = null;
     }
     if (runtime.socket?.readyState === WebSocket.CONNECTING) return;
+    interruptGit(runtime);
     const previous = runtime.socket;
     runtime.socket = null;
     try { previous?.close(); } catch {}
     connect();
   }, [connect]);
 
+  // A write belongs to exactly one live connection. Losing its response
+  // requires inspecting the repository again, never replaying the command.
+  function gitAction(request: Extract<ClientMsg, { type: "git_action" }>): Promise<GitResult> {
+    const runtime = runtimeRef.current;
+    const socket = runtime.socket;
+    const state = useStore.getState();
+    if (runtime.gitPending || socket?.readyState !== WebSocket.OPEN || state.fileTreeRoot !== request.cwd
+      || state.projectInfo?.git?.source !== "vm") {
+      return Promise.resolve({ type: "git_result", cwd: request.cwd, ok: false, view: null,
+        message: "项目已切换、连接不可用或操作进行中，请稍后同步检查。" });
+    }
+    return new Promise((finish) => {
+      // Allow the server's five-minute deadline plus transport time.
+      const deadline = window.setTimeout(() => {
+        if (runtime.socket === socket && runtime.gitPending === pending) forceReconnect();
+      }, 310_000);
+      const pending = { cwd: request.cwd, finish: (result: GitResult) => {
+        window.clearTimeout(deadline);
+        finish(result);
+      } };
+      runtime.gitPending = pending;
+      try { socket.send(JSON.stringify(request)); } catch { interruptGit(runtime); }
+    });
+  }
+
   const send = useCallback((message: ClientMsg) => {
+    if (message.type === "git_action") return;
     if (message.type === "run") {
       const mode = useStore.getState().harnessMode;
       if (mode) message = { ...message, harness_mode: mode };
     }
-    if (message.type === "switch_project") lastSwitchProjectPath = message.path;
     const runtime = runtimeRef.current;
     const socket = runtime.socket;
     const healthy = !!socket
       && socket.readyState === WebSocket.OPEN
-      && Date.now() - runtime.lastMessageAt < STALE_AFTER_MS;
+      && (runtime.gitPending || message.type === "git_show" || message.type === "git_refresh" || Date.now() - runtime.lastMessageAt < STALE_AFTER_MS);
     if (healthy) {
       try {
         socket.send(JSON.stringify(message));
+        if (message.type === "git_show") {
+          useStore.getState().setPendingCommit({ sha: message.sha, output: "正在读取提交…" });
+        }
         return;
       } catch {}
     }
-    useStore.getState().enqueueOutbound(message);
+    // Never replay a request for a different repository after reconnect.
+    if (message.type !== "git_show") useStore.getState().enqueueOutbound(message);
     forceReconnect();
   }, [forceReconnect]);
 
   useEffect(() => {
     const runtime = runtimeRef.current;
     runtime.mounted = true;
-    socketRuntimeRef.current = runtime;
     connect();
 
     const onVisibility = () => {
@@ -220,15 +281,15 @@ export function useWebSocket(url: string) {
       const stale = !current.socket
         || current.socket.readyState !== WebSocket.OPEN
         || Date.now() - current.lastMessageAt > FOREGROUND_STALE_AFTER_MS;
-      if (stale) forceReconnect();
+      if (stale && !current.gitPending) forceReconnect();
     };
     document.addEventListener("visibilitychange", onVisibility);
 
     return () => {
       const current = runtimeRef.current;
+      interruptGit(current);
       current.mounted = false;
       current.opening = false;
-      if (socketRuntimeRef.current === current) socketRuntimeRef.current = null;
       document.removeEventListener("visibilitychange", onVisibility);
       if (current.reconnectTimer) clearTimeout(current.reconnectTimer);
       current.reconnectTimer = null;
@@ -245,7 +306,18 @@ export function useWebSocket(url: string) {
     };
   }, [connect, forceReconnect]);
 
-  return { send, forceReconnect };
+  function resolveSwitch(action: SwitchAction) {
+    setBlockedSwitch(null);
+    if (!blockedSwitch) return;
+    const request = switchResponse(blockedSwitch, action);
+    if (!request) return;
+    // Never queue destructive confirmation for replay after reconnecting.
+    const { socket } = blockedSwitch;
+    if (runtimeRef.current.socket !== socket || socket.readyState !== WebSocket.OPEN) return;
+    socket.send(JSON.stringify(request));
+  }
+
+  return { send, gitAction, forceReconnect, blockedSwitch, resolveSwitch };
 }
 
 export function supportsProtocol(version: number | undefined): boolean {
@@ -402,8 +474,15 @@ export function dispatchServerMessage(message: ServerMsg): void {
         state.setProjectInfo({ ...state.projectInfo, system: message.system });
       }
       break;
+    case "git_status":
+      if (state.projectInfo?.cwd === message.cwd) {
+        state.setProjectInfo({ ...state.projectInfo, git: message.git });
+      }
+      break;
     case "git_show":
-      state.setPendingCommit({ sha: message.sha, output: message.output });
+      if (state.pendingCommit?.sha === message.sha) {
+        state.setPendingCommit({ sha: message.sha, output: message.output });
+      }
       break;
     case "event": {
       const event = message.event;
@@ -559,6 +638,15 @@ export function dispatchServerMessage(message: ServerMsg): void {
       break;
     }
     case "error": {
+      if (message.operation === "git_show" && !message.run_id) {
+        if (state.pendingCommit) {
+          state.setPendingCommit({ sha: state.pendingCommit.sha, output: "无法读取该提交，请刷新 Git 面板后重试。" });
+        }
+        break;
+      }
+      // Another client switched projects. The server closes this stale
+      // connection and onclose reconnects to the new project.
+      if (message.operation === "project_context_changed" && !message.run_id) break;
       if (!acceptRunMessage(message, message.run_id !== undefined)) break;
       const safeMessage = sanitizeBrowserText(message.message || "operation failed");
       const setupFailed = !state.activeRunId && (
@@ -588,41 +676,6 @@ export function dispatchServerMessage(message: ServerMsg): void {
         role: "system",
         content: `Error: ${safeMessage}`,
       });
-      // A background run (AutoDream, REST, another tab) can gate a project
-      // switch even when this session looks idle. The server offers a force
-      // path that cancels those runs; confirm once and retry with force.
-      if (
-        message.operation === "switch_project"
-        && message.message === "cannot switch project while a run is active"
-      ) {
-        if (window.confirm("A background run is active. Cancel it and switch projects?")) {
-          if (lastSwitchProjectPath) {
-            useStore.getState().enqueueOutbound({
-              type: "switch_project",
-              path: lastSwitchProjectPath,
-              force: true,
-            });
-            flushOutboundQueue();
-          }
-        }
-      }
-      break;
-    }
-  }
-}
-
-/** Send every queued outbound message on the live socket. Called after
- * enqueueing mid-connection (the queue otherwise only drains on open). */
-function flushOutboundQueue(): void {
-  const runtime = socketRuntimeRef.current;
-  const socket = runtime?.socket;
-  if (!socket || socket.readyState !== WebSocket.OPEN) return;
-  for (const entry of [...useStore.getState().outboundQueue]) {
-    try {
-      socket.send(JSON.stringify(entry.message));
-      useStore.getState().acknowledgeOutbound(entry.id);
-    } catch {
-      try { socket.close(); } catch {}
       break;
     }
   }

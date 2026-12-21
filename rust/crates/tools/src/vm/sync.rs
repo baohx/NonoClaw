@@ -369,17 +369,48 @@ pub(super) async fn reconcile(cwd: &Path, inst: &VmInstance) -> nonoclaw_core::R
         })
 }
 
-pub async fn desktop_sync(cwd: &Path, flush: bool) {
-    if backend::load_vm_settings().workspace_mode.as_deref() != Some("isolated") {
-        return;
+// Callers hold TRANSFER then VM_LIFECYCLE_LOCK until the guest stops.
+pub(super) async fn flush(cwd: &Path, inst: &VmInstance, force: bool) -> Result<()> {
+    let dir = backend::instance_dir(cwd, &inst.name);
+    let pending = dir.join("sync-pending");
+    if !pending.try_exists()?
+        && (backend::load_vm_settings().workspace_mode.as_deref() != Some("isolated")
+            || (inst.name != "default" && !dir.join("sync-v2.json").try_exists()?))
+    {
+        return Ok(());
     }
-    let _guard = if flush {
-        workspace::TRANSFER.lock().await
-    } else {
-        let Ok(guard) = workspace::TRANSFER.try_lock() else {
-            return;
-        };
-        guard
+    if let Err(error) = fs::File::create(&pending).and_then(|f| f.sync_all()) {
+        if !force {
+            return Err(error.into());
+        }
+        tracing::error!(%error, "cannot persist pending VM sync");
+    }
+    if force {
+        return Ok(());
+    }
+    ensure!(
+        backend::guest_ready_for_project(cwd, inst),
+        "VM unavailable for final sync"
+    );
+    tokio::time::timeout(Duration::from_secs(120), async {
+        for delay in [1, 2] {
+            match timed(cwd, inst, false).await {
+                Ok(()) => return Ok(()),
+                Err(error) => tracing::warn!(%error, "retrying VM sync"),
+            }
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+        }
+        timed(cwd, inst, false).await
+    })
+    .await
+    .context("final VM sync timed out")??;
+    fs::remove_file(pending)?;
+    Ok(())
+}
+
+pub async fn desktop_sync(cwd: &Path) {
+    let Ok(_guard) = workspace::TRANSFER.try_lock() else {
+        return;
     };
     let _life = backend::VM_LIFECYCLE_LOCK.lock().await;
     let Some(inst) =
@@ -387,7 +418,17 @@ pub async fn desktop_sync(cwd: &Path, flush: bool) {
     else {
         return;
     };
-    if let Err(e) = timed(cwd, &inst, !flush).await {
+    let result = if backend::instance_dir(cwd, "default")
+        .join("sync-pending")
+        .exists()
+    {
+        flush(cwd, &inst, false).await
+    } else if backend::load_vm_settings().workspace_mode.as_deref() == Some("isolated") {
+        timed(cwd, &inst, true).await
+    } else {
+        return;
+    };
+    if let Err(e) = result {
         tracing::warn!(error=%format!("{e:#}"),"isolated desktop sync pending");
     }
 }

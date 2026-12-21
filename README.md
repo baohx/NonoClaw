@@ -91,6 +91,8 @@ In VM mode, selecting a project starts its default VM. Switching projects or exi
 
 In isolated mode, the project is copied to `/workspace/<project-name>` in the guest. File and command tools synchronize before use, and desktop changes are synchronized back. When both sides changed the same file, the host copy wins after available versions are saved in the instance's `conflicts/` directory. `.git`, `.nonoclaw`, `node_modules`, `target`, `release`, `.cache`, `coverage`, and `.next` are excluded. Guest-only files can sync back. Check the viewer or conflicts list when a transfer fails.
 
+In VM mode, the Git pane, commit patches and agent summaries query the active project's guest workspace. They never fall back to host Git. An unavailable guest, a missing repository and a branch with no commits have distinct states. Open Files & Git or refresh after a terminal commit. On a local client, use the isolated VM Git manager to import GitHub or bundle history, stage files, commit and push the confirmed SHA to the same branch on origin. Import keeps the current files and never replaces an existing repository. Only explicit host mode runs Git on the host for these queries.
+
 The VM image builder is [`scripts/vm/build-image.sh`](scripts/vm/build-image.sh). It expects a Debian 12 nocloud image and a Firecracker ELF kernel in `release/vm/`, then writes kernels, the base ext4 disk, initrd, and SSH keys to `~/.nonoclaw/vm/`. The source file header lists asset names and overrides such as `MIRROR` and `SIZE_GB`. Building the image is separate from installing the app.
 
 Existing Firecracker instances switch to QEMU on their next stopped start. The migration copies the cold disk and metadata into `.backend-backups/` before booting. If the destination cannot boot, NonoClaw restores the source disk and state. Switching back uses the current disk and keeps changes made after migration. Keep enough free disk space for backups. The VM disk is persistent and is not automatically pruned.
@@ -153,7 +155,7 @@ nonoclaw --serve-http 127.0.0.1:8765
 | Ultra | 未设置 | `ultra` |
 | Full | `full` | 未设置或 `standard` |
 
-提示词方案优先于预算方案的默认值。只改提示词不会切换上下文预算。若要复现实测的 Ultra，请在「工具与技能」将旧版 MCP 上限、工具筛选上限和常驻工具恢复为未设置。
+提示词方案优先于预算方案的默认值。只改提示词不会切换上下文预算。若要复现实测的 Ultra，请在「兼容设置」重置旧版 MCP 上限，在「工具与技能」重置工具筛选上限和常驻工具。
 
 聊天框选择会同时指定提示词和预算，优先于上表中的文件设置。跟随设置时，显式 `promptProfile` 只改变提示词，缺省时由预算决定。Lean 默认不自动增加工具，Ultra 默认使用搜索发现技能。显式 `toolAutoSelectTopK`、`coreTools` 和 `skillDisclosure` 仍生效。
 
@@ -164,6 +166,14 @@ nonoclaw --serve-http 127.0.0.1:8765
 | 文档识别 | `docModel` 名称或内联配置 → 未设置时使用首个 `doc` 角色 |
 | 技能索引预算 | `contextBudget.skillIndexTokens` → `skillIndexMaxTokens` → 预算方案默认值 |
 | 工具筛选上限 | `toolAutoSelectTopK` → 非 Lean 模式下的旧版 `autoSelectMcpTopK` → 方案默认值 |
+
+桌面版「兼容设置」只列出已经填写的旧字段，搜索仍可找到它们。新配置建议在模型列表中设置 `default`、`contextWindow` 和 `charsPerToken`。省略 `coreTools` 即可使用各模式的内置工具。空数组会替换内置列表。
+
+- `models[].profile` 填不带扩展名的文件名。例如 `reviewer` 优先查找项目的 `.nonoclaw/agents/reviewer.md`，其次查找用户目录的 `~/.nonoclaw/agents/reviewer.md`。在 YAML 文件头中写入 `name: reviewer` 和 `system_prompt_append: 先列出风险及对应位置`，用单独一行的 `---` 包围文件头。权限与工具列表也可由此文件覆盖，请只使用可信配置。
+- `thinking` 留空或填 `false` 表示不发送此参数。`true` 请求自适应思考，`{"type":"enabled","budget_tokens":4096}` 请求固定预算。各接口支持程度不同，混用时建议留空，按模型使用聊天框的推理强度菜单。
+- `promptProfile: "minimal"` 只精简基础指令，不改变上下文预算。分区预算留空时沿用内置值，在设置页展开 `contextBudget` 可查看标准和 Ultra 的默认值。
+- `skillDisclosure` 可选 `search` 按需搜索、`index` 列出名称或 `all` 加入技能说明。自动筛选 MCP 时，`mcpNoMatchPolicy: "safe"` 会在没有匹配项时展示 `mcpSafeTools` 中的完整工具名，例如 `["mcp__docs__search"]`。工具权限仍独立检查。
+- 语音识别使用 `ELEVENLABS_API_KEY`，可在系统环境或「运行环境 → env」中设置。旧的顶层 `elevenlabsApiKey` 不再读取。
 
 虚拟机策略由启动时的用户全局配置和显式 `--settings` 决定，后者按字段覆盖前者。项目文件和项目本地文件中的 `vm` 和 `env.NONOCLAW_VM_DIR` 配置会被忽略并提示，避免项目自行切回宿主机。切换项目沿用同一执行策略。QEMU 使用隔离工作区。
 
@@ -177,6 +187,10 @@ Lean 默认只带 ToolSearch、Read、Edit、Bash、Grep、Glob，额外工具�
 ![项目和 VM 的数据流](docs/assets/vm-workspace.svg)
 
 默认执行方式为 VM，Linux 默认后端为 QEMU + KVM。每个项目有独立磁盘，切换项目时启动新项目的 VM 并停止前一个，磁盘保留。隔离模式下，项目文件位于 VM 的 `/workspace/<项目名>`。运行文件或命令工具前会同步，图形桌面上的改动也会回传宿主机。双端冲突时先在实例的 `conflicts/` 目录备份，再以宿主机版本为准。`.git`、依赖和构建产物等目录不参与同步。
+
+桌面退出和切换项目会等待文件同步校验。同步失败时可重试、取消或强制操作。强制操作后，重新打开原项目时会尝试恢复，磁盘或清单损坏仍需先修复。文件同步不会提交或推送代码。
+
+VM 模式下，Git 面板、提交补丁和 Agent 的 Git 摘要均从当前项目绑定的 VM 工作目录读取。VM 不可用、目录没有仓库、仓库尚无提交会分别显示，读取失败不会回退到宿主机。终端提交后，可重新打开“文件与 Git”或点击刷新。上游差距基于 VM 已有的跟踪分支，刷新不会执行 fetch。本机客户端可在隔离 VM 的 Git 面板导入 GitHub 或 bundle 历史、按文件暂存、提交和确认推送。导入保留现有工作文件，已有仓库不会被覆盖。只有显式选择 host 模式才在宿主机执行这些 Git 查询。参见 [VM Git 工作流设计](VM-GIT.md)。
 
 从 Firecracker 切换到 QEMU 时，停机后会先备份磁盘；新后端启动失败会恢复原磁盘与状态。备份保留在实例旁的 `.backend-backups/`，不会自动删除。VM 基础镜像由 [`scripts/vm/build-image.sh`](scripts/vm/build-image.sh) 构建，所需原始文件见脚本开头说明。
 
