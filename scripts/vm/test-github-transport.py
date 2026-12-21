@@ -22,6 +22,11 @@ class GitHttp(BaseHTTPRequestHandler):
         path, _, query = self.path.partition("?")
         size = int(self.headers.get("Content-Length", "0"))
         self.server.requests.append((path, self.headers.get("Authorization")))
+        if "/nonoclaw-ancestor/" in path:
+            self.server.proof = self.rfile.read(size)
+            self.send_response(200)
+            self.end_headers()
+            return
         env = dict(self.server.env, GIT_PROJECT_ROOT=self.server.env["HOME"],
                    GIT_HTTP_EXPORT_ALL="1", PATH_INFO=path, QUERY_STRING=query,
                    REQUEST_METHOD=self.command, CONTENT_TYPE=self.headers.get("Content-Type", ""),
@@ -106,6 +111,20 @@ class Transport(unittest.TestCase):
             self.assertEqual(git("config", "--get", "branch.main.remote"), "origin")
             fetched = action("fetch", version=pushed["version"], remote=REMOTE)
             self.assertEqual(fetched["head"], head)
+            old = head
+            git("commit", "-qm", "second", "--allow-empty")
+            git("commit", "-qm", "third", "--allow-empty")
+            view = action("inspect")
+            head = view["head"]
+            action("push", version=view["version"], remote=REMOTE, branch="main", sha=head)
+            self.assertEqual(git("--git-dir", str(remote), "rev-parse", "main"), head)
+            self.assertTrue(server.proof.endswith(old.encode()))
+            self.assertIn(git("cat-file", "commit", head).encode(), server.proof)
+            git("reset", "--soft", old)
+            git("commit", "-qm", "diverged", "--allow-empty")
+            view = action("inspect")
+            action("push", ok=False, version=view["version"], remote=REMOTE, branch="main", sha=view["head"])
+            self.assertEqual(git("--git-dir", str(remote), "rev-parse", "main"), head)
             project = root / "import"
             project.mkdir()
             imported = action("import", source=REMOTE, branch="main")

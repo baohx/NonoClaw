@@ -192,6 +192,7 @@ mod unix {
         client: reqwest::Client,
         verified: AtomicBool,
         used: AtomicBool,
+        ancestor: std::sync::OnceLock<String>,
     }
     impl Broker {
         async fn forward(&self, request: Request<Incoming>) -> Result<Response<Body>, StatusCode> {
@@ -234,7 +235,22 @@ mod unix {
                             .body(Body::empty())
                             .unwrap());
                     }
-                    let service = github_wire::authorize(grant, method, suffix, &bytes)
+                    let mut grant = grant.clone();
+                    if let Grant::Push { sha, ancestor, .. } = &mut grant {
+                        if let ("POST", Some(old)) =
+                            (method, suffix.strip_prefix("/nonoclaw-ancestor/"))
+                        {
+                            if bytes.len() > 16 * 1024 * 1024
+                                || !github_wire::proves_ancestry(&bytes, sha, old)
+                            {
+                                return Err(S::FORBIDDEN);
+                            }
+                            self.ancestor.set(old.to_owned()).map_err(|_| S::CONFLICT)?;
+                            return Ok(Response::new(Body::empty()));
+                        }
+                        *ancestor = self.ancestor.get().cloned();
+                    }
+                    let service = github_wire::authorize(&grant, method, suffix, &bytes)
                         .ok_or(S::FORBIDDEN)?;
                     write = method == "POST" && service == "git-receive-pack";
                     (
@@ -446,6 +462,7 @@ mod unix {
                 .build()?,
             verified: false.into(),
             used: false.into(),
+            ancestor: Default::default(),
         };
         Ok(Bridge {
             port,
@@ -592,6 +609,7 @@ mod unix {
                 Access::Git(Grant::Push {
                     branch: branch.clone(),
                     sha: sha.clone(),
+                    ancestor: None,
                 }),
             ),
             Action::Advanced { op, args, .. } if op.starts_with("github_") => (
@@ -610,7 +628,14 @@ mod unix {
             )
         }
         let provider = provider();
-        provider.token(&name, &grant).await?;
+        if let Err(err) = provider.token(&name, &grant).await {
+            if matches!(grant, Access::Git(Grant::Read))
+                && remote.starts_with("https://github.com/")
+            {
+                return Ok(None);
+            }
+            return Err(err);
+        }
         open(cwd, inst, name, grant, None, provider).await.map(Some)
     }
 
@@ -654,7 +679,22 @@ mod unix {
                 return false;
             }
         }
-        ensure(cwd, inst).await
+        if ensure(cwd, inst).await {
+            return true;
+        }
+        if matches!(
+            action,
+            Action::Import { .. } | Action::Connect { .. } | Action::Init { .. }
+        ) && ACTIVE
+            .lock()
+            .await
+            .get(&key(cwd, inst))
+            .is_some_and(|b| b.name == name && !b.task.is_finished())
+        {
+            let command = setup(cwd, &name).await;
+            return matches!(ssh::exec(cwd, inst, &command, 15).await, Ok((0, _)));
+        }
+        false
     }
 }
 #[cfg(unix)]

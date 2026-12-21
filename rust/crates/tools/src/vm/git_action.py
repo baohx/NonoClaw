@@ -237,6 +237,49 @@ def publish_commit(action, view):
     return "已提交 " + sha
 
 
+def prove_fast_forward(via, ref, head):
+    remote = git("ls-remote", "--refs", via, ref, timeout=30)
+    if not remote:
+        return
+    old, _, target = remote.partition("\t")
+    require(target == ref and re.fullmatch("[0-9a-f]{40}", old), "请检查远端引用")
+    if old == head:
+        return
+    reason = "无法验证快进，请先获取远端并合并最新提交"
+    chain = git("rev-list", "--ancestry-path", "--topo-order", old + ".." + head, error=reason)
+    valid = set(chain.splitlines())
+    require(head in valid, reason)
+    valid.add(old)
+    proof = bytearray()
+    current = head
+    with subprocess.Popen(["git", "cat-file", "--batch"], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as batch:
+        try:
+            while current != old:
+                valid.remove(current)
+                batch.stdin.write(current.encode() + b"\n")
+                batch.stdin.flush()
+                info = batch.stdout.readline().split()
+                require(len(info) == 3 and info[1] == b"commit", reason)
+                size = int(info[2])
+                require(len(proof) + size + 44 <= 16 * 1024 * 1024, "提交历史过大，请分批推送")
+                raw = batch.stdout.read(size)
+                require(batch.stdout.read(1) == b"\n", reason)
+                parents = re.findall(rb"^parent ([0-9a-f]{40})$", raw.partition(b"\n\n")[0], re.M)
+                current = next((x.decode() for x in parents if x.decode() in valid), None)
+                require(current, reason)
+                proof.extend(size.to_bytes(4, "big") + raw + current.encode())
+        finally:
+            batch.stdin.close()
+    conn = http.client.HTTPConnection("127.0.0.1", int(os.environ["NONOCLAW_GITHUB_API"]), timeout=30)
+    try:
+        path = via.split("/", 3)[3]
+        conn.request("POST", "/" + path + "/nonoclaw-ancestor/" + old, body=proof)
+        require(conn.getresponse().status == 200, reason)
+    finally:
+        conn.close()
+
+
 def push(view):
     sha = view["head"]
     require(sha and view["remote"], "请先提交并配置 origin")
@@ -248,6 +291,8 @@ def push(view):
     via = transport_url(remote)
     os.environ["GIT_ALLOW_PROTOCOL"] = "http" if via != remote else ("file" if remote.startswith("/") else "https:ssh")
     target = via if via != remote else "origin"
+    if via != remote:
+        prove_fast_forward(via, ref, sha)
     git("-c", "push.followTags=false", "push", "--no-force", "--recurse-submodules=no",
         target, sha + ":" + ref, timeout=100,
         error="推送未确认，请检查宿主机 gh 登录、网络及远端分支是否领先。请勿重复提交")
