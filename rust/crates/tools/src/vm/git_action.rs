@@ -12,12 +12,43 @@ use tokio::{
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
     Inspect,
+    Advanced {
+        version: String,
+        op: String,
+        #[serde(default)]
+        args: serde_json::Value,
+    },
+    Fetch {
+        version: String,
+    },
+    Create {
+        version: String,
+        target: String,
+    },
+    Switch {
+        version: String,
+        target: String,
+    },
+    Advance {
+        version: String,
+        target: String,
+    },
+    Merge {
+        version: String,
+        target: String,
+        name: String,
+        email: String,
+    },
     Init {
         branch: String,
         remote: String,
     },
     Import {
         source: String,
+        #[serde(default)]
+        preview: bool,
+        #[serde(default)]
+        expected: String,
         branch: String,
         remote: String,
     },
@@ -36,6 +67,8 @@ pub enum Action {
     Commit {
         version: String,
         message: String,
+        #[serde(default)]
+        partial: bool,
         name: String,
         email: String,
     },
@@ -50,6 +83,9 @@ pub struct View {
     branch: String,
     head: String,
     remote: String,
+    extra: serde_json::Value,
+    refs: BTreeMap<String, String>,
+    distance: Option<[u64; 2]>,
     files: Vec<Change>,
     name: String,
     email: String,
@@ -66,6 +102,8 @@ pub struct Outcome {
     pub ok: bool,
     pub message: String,
     pub view: Option<View>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
 }
 
 impl Outcome {
@@ -74,6 +112,7 @@ impl Outcome {
             ok: false,
             message: message.into(),
             view: None,
+            preview: None,
         }
     }
 }
@@ -84,12 +123,15 @@ enum Reply {
     Verify {
         check: BTreeMap<String, Option<String>>,
     },
+    Checkout {
+        checkout: sync::Checkout,
+    },
     Done(Outcome),
 }
 
 fn verify(root: &Path, check: BTreeMap<String, Option<String>>) -> Result<()> {
     ensure!(!check.is_empty(), "请选择文件");
-    let (files, blocked) = sync_host::scan(root)?;
+    let sync_host::Scan { files, blocked, .. } = sync_host::scan(root)?;
     for (path, expected) in check {
         let valid = path.split('/').all(|p| {
             !matches!(p, "" | "." | "..")
@@ -111,7 +153,7 @@ fn verify(root: &Path, check: BTreeMap<String, Option<String>>) -> Result<()> {
     Ok(())
 }
 
-async fn execute(cwd: &Path, action: Action) -> Result<Outcome> {
+async fn execute(cwd: &Path, action: Action, request_id: Option<String>) -> Result<Outcome> {
     let settings = backend::load_vm_settings();
     ensure!(
         settings.vm_mode() && settings.workspace_mode.as_deref() == Some("isolated"),
@@ -122,12 +164,16 @@ async fn execute(cwd: &Path, action: Action) -> Result<Outcome> {
     let inst = backend::load_instance(cwd, "default")
         .filter(|i| backend::guest_ready_for_project(cwd, i))
         .context("当前项目的 VM 尚未就绪")?;
-    let mut data = serde_json::to_vec(&action)?;
+    let mut payload = serde_json::to_value(&action)?;
+    if let Some(id) = request_id {
+        payload["request_id"] = serde_json::Value::String(id);
+    }
+    let mut data = serde_json::to_vec(&payload)?;
     ensure!(data.len() <= 128 * 1024, "请求过长，请减少选中文件");
     data.push(b'\n');
     sync::reconcile(cwd, &inst)
         .await
-        .context("文件同步失败，已停止 Git 操作，请检查 VM 同步状态")?;
+        .map_err(|err| anyhow::anyhow!("同步尚未完成，已停止 Git 操作。{err}"))?;
     let bundle = if matches!(action,Action::Import{ref source,..} if source==".nonoclaw/import.bundle")
     {
         Some(tokio::fs::File::from_std(
@@ -140,6 +186,14 @@ async fn execute(cwd: &Path, action: Action) -> Result<Outcome> {
     let root = workspace::workspace_root(cwd);
     let script = concat!(
         include_str!("git_import.py"),
+        "\n",
+        include_str!("git_flow.py"),
+        "\n",
+        include_str!("git_diff.py"),
+        "\n",
+        include_str!("git_repo.py"),
+        "\n",
+        include_str!("git_github.py"),
         "\n",
         include_str!("git_action.py")
     )
@@ -165,11 +219,14 @@ async fn execute(cwd: &Path, action: Action) -> Result<Outcome> {
         Some(input)
     };
     let mut checked = false;
+    let mut checkout_lock = None;
     while let Some(line) = output.next_line().await? {
         match serde_json::from_str(&line)? {
             Reply::Verify { check } => {
                 ensure!(
-                    !checked && matches!(action, Action::Stage { .. } | Action::Commit { .. }),
+                    !checked
+                        && (matches!(action, Action::Stage { .. } | Action::Commit { .. })
+                            || matches!(&action, Action::Advanced { op, .. } if matches!(op.as_str(), "diff_preview" | "diff_stage" | "diff_unstage"))),
                     "VM 校验请求异常"
                 );
                 let dir = cwd.to_owned();
@@ -181,11 +238,65 @@ async fn execute(cwd: &Path, action: Action) -> Result<Outcome> {
                     .await?;
                 checked = true;
             }
-            Reply::Done(result) => {
+            Reply::Checkout { checkout } => {
+                ensure!(
+                    checkout_lock.is_none()
+                        && (matches!(
+                            action,
+                            Action::Create { .. }
+                                | Action::Switch { .. }
+                                | Action::Advance { .. }
+                                | Action::Merge { .. }
+                        ) || matches!(&action, Action::Advanced { op, .. } if matches!(op.as_str(),
+                           "flow_apply" | "stash_save" | "stash_apply" | "diff_restore" | "diff_recover"))),
+                    "无效的分支请求"
+                );
+                let lock = sync::lock_files(cwd, &inst, false)
+                    .await?
+                    .context("无法锁定同步目录")?;
+                if !checkout.is_empty() {
+                    let paths = checkout
+                        .iter()
+                        .map(|(path, (hash, _, _))| (path.clone(), hash.clone()))
+                        .collect();
+                    let dir = cwd.to_owned();
+                    tokio::task::spawn_blocking(move || verify(&dir, paths)).await??;
+                }
+                sync::begin_checkout(cwd, &inst, checkout)?;
+                checkout_lock = Some(lock);
+                writer
+                    .as_mut()
+                    .context("无效的分支确认")?
+                    .write_all(b"ok\n")
+                    .await?;
+            }
+            Reply::Done(mut result) => {
                 ensure!(
                     child.wait().await?.success(),
                     "VM 连接中断，请重新检查 Git 状态"
                 );
+                if let Some(lock) = checkout_lock.take() {
+                    drop(lock);
+                    sync::reconcile(cwd, &inst).await.map_err(|err| {
+                        anyhow::anyhow!(
+                            "VM 分支操作已执行，文件同步尚未完成，请核对后重新同步检查。{err}"
+                        )
+                    })?;
+                    if result.ok {
+                        result.message.push_str("，已同步宿主机");
+                    }
+                }
+                if let Some(flow) = result.view.as_mut().and_then(|v| v.extra.get_mut("flow")) {
+                    if let Some(path) = flow.get("path").and_then(|p| p.as_str()) {
+                        if !path.split('/').all(|p| {
+                            !matches!(p, "" | "." | "..")
+                                && !workspace::is_sync_excluded(p.as_ref())
+                        }) || crate::sensitive::is_sensitive_path(&cwd.join(path))
+                        {
+                            flow["texts"] = serde_json::Value::Null;
+                        }
+                    }
+                }
                 return Ok(result);
             }
         }
@@ -193,8 +304,8 @@ async fn execute(cwd: &Path, action: Action) -> Result<Outcome> {
     anyhow::bail!("VM 未返回结果，请刷新核对后再操作")
 }
 
-pub async fn apply(cwd: &Path, action: Action) -> Outcome {
-    match tokio::time::timeout(Duration::from_secs(300), execute(cwd, action)).await {
+pub async fn apply(cwd: &Path, action: Action, request_id: Option<String>) -> Outcome {
+    match tokio::time::timeout(Duration::from_secs(300), execute(cwd, action, request_id)).await {
         Ok(Ok(result)) => result,
         Ok(Err(error)) => Outcome::failed(&error.to_string()),
         Err(_) => Outcome::failed("操作超时，请先核对历史和远端状态，避免重复操作"),

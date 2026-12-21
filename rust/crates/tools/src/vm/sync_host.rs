@@ -2,7 +2,7 @@
 //! the preflight hash, so a save racing the commit doesn't vanish.
 use super::workspace::is_sync_excluded;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -122,13 +122,15 @@ fn hash(path: &Path) -> io::Result<String> {
     Ok(format!("{:x}", digest.finalize()))
 }
 
-pub(super) fn scan(root: &Path) -> io::Result<(BTreeMap<String, String>, Vec<String>)> {
-    fn walk(
-        dir: Directory,
-        prefix: &str,
-        files: &mut BTreeMap<String, String>,
-        blocked: &mut Vec<String>,
-    ) -> io::Result<()> {
+#[derive(Default)]
+pub(super) struct Scan {
+    pub files: BTreeMap<String, String>,
+    pub blocked: Vec<String>,
+    pub executable: BTreeSet<String>,
+}
+
+pub(super) fn scan(root: &Path) -> io::Result<Scan> {
+    fn walk(dir: Directory, prefix: &str, result: &mut Scan) -> io::Result<()> {
         for entry in fs::read_dir(&dir.path)? {
             let entry = entry?;
             if is_sync_excluded(&entry.file_name()) {
@@ -144,26 +146,42 @@ pub(super) fn scan(root: &Path) -> io::Result<(BTreeMap<String, String>, Vec<Str
             let path = format!("{prefix}{name}");
             let kind = entry.file_type()?;
             if name.contains(['\\', ':']) {
-                blocked.push(path);
+                result.blocked.push(path);
             } else if kind.is_dir() {
-                walk(
-                    Directory::open(&entry.path())?,
-                    &format!("{path}/"),
-                    files,
-                    blocked,
-                )?;
+                walk(Directory::open(&entry.path())?, &format!("{path}/"), result)?;
             } else if kind.is_file() {
-                files.insert(path, hash(&entry.path())?);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if entry.metadata()?.permissions().mode() & 0o100 != 0 {
+                        result.executable.insert(path.clone());
+                    }
+                }
+                result.files.insert(path, hash(&entry.path())?);
             } else {
-                blocked.push(path);
+                result.blocked.push(path);
             }
         }
         Ok(())
     }
-    let mut files = BTreeMap::new();
-    let mut blocked = Vec::new();
-    walk(Directory::open(root)?, "", &mut files, &mut blocked)?;
-    Ok((files, blocked))
+    let mut result = Scan::default();
+    walk(Directory::open(root)?, "", &mut result)?;
+    Ok(result)
+}
+
+pub(super) fn executable(root: &Path, path: &str) -> io::Result<bool> {
+    let (_parent, file) = target(root, path, false)?;
+    let meta = open_regular(&file)?.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Ok(meta.permissions().mode() & 0o100 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        Ok(false)
+    }
 }
 
 pub(super) fn get(root: &Path, path: &str, expected: &str) -> io::Result<(Vec<u8>, u32)> {
@@ -290,7 +308,7 @@ mod tests {
         let root = dir.path();
         let file = root.join("sub/a");
         apply(root, "sub/a", None, Some(b"base"), 0o644).unwrap();
-        let base = scan(root).unwrap().0["sub/a"].clone();
+        let base = scan(root).unwrap().files["sub/a"].clone();
         fs::write(&file, b"host").unwrap();
         assert!(get(root, "sub/a", &base).is_err());
         for expected in [None, Some(base.as_str())] {
@@ -318,7 +336,7 @@ mod tests {
         let root = dir.path();
         let outside = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink(outside.path(), root.join("link")).unwrap();
-        let (files, blocked) = scan(root).unwrap();
+        let Scan { files, blocked, .. } = scan(root).unwrap();
         assert!(files.is_empty());
         assert_eq!(blocked, vec!["link"]);
         for path in [

@@ -1,6 +1,14 @@
+import { VmGitFlow, GitHistory } from "./VmGitFlow";
+import { VmGitDiff } from "./VmGitDiff";
+import { VmGitGithub } from "./VmGitGithub";
+import { VmGitRepo } from "./VmGitRepo";
 import { useRef, useState } from "react";
 import type { GitAction, GitInfo, GitResult } from "../types";
 import { sanitizeBrowserText } from "../security";
+
+const actions = { create: "新建并切换", switch: "切换", advance: "快进", merge: "合并" };
+type Plan = { kind: keyof typeof actions; target: string };
+const label = (ref: string) => ref.replace(/^refs\/heads\//, "本地 · ").replace(/^refs\/remotes\//, "");
 
 type Props = {
   git: GitInfo;
@@ -19,18 +27,31 @@ export default function VmGitManager({ git, onAction }: Props) {
   const [name, setName] = useState<string>();
   const [email, setEmail] = useState<string>();
   const [message, setMessage] = useState("");
+  const [newBranch, setNewBranch] = useState("");
+  const [target, setTarget] = useState("");
+  const [plan, setPlan] = useState<Plan | null>(null);
+  const [partial, setPartial] = useState(false);
   const view = result?.view;
+  const clean = !!view?.head && view.files.length === 0;
   const staged = view?.files.filter(({ x }) => x !== " " && x !== "?") ?? [];
   const changed = staged.some(({ y }) => y !== " ");
   const setup = git.state === "no_repo" && !view;
+  const [previewKey, setPreviewKey] = useState("");
+  const importKey = JSON.stringify([source, branch, remote]);
+  const expected = previewKey === importKey ? result?.preview : undefined;
   const bundle = source.trim().endsWith(".bundle");
 
   async function run(action: GitAction) {
     if (busy) return;
     setConfirm(false);
+    setPlan(null);
+    setTarget("");
     setBusy(true);
+    setPartial(false);
     const next = await onAction(action);
     setResult(next);
+    if (next.preview) setPreviewKey(importKey);
+    if (next.ok && action.kind === "create") setNewBranch("");
     if (next.ok && action.kind === "commit") setMessage("");
     setBusy(false);
   }
@@ -39,6 +60,7 @@ export default function VmGitManager({ git, onAction }: Props) {
     <button className="git-manage" disabled={git.state === "unavailable"}
       onClick={() => {
         setResult(null);
+        setPlan(null);
         setConfirm(false);
         dialog.current?.showModal();
         if (git.state === "ready") void run({ kind: "inspect" });
@@ -80,10 +102,63 @@ export default function VmGitManager({ git, onAction }: Props) {
             <input name="remote" placeholder="git@github.com:owner/repo.git" value={remote} onChange={e => setRemote(e.target.value)} />
           </label>}
           {mode === "import"
-            ? <button className="primary" disabled={!source.trim()} onClick={() => run({ kind: "import", source: source.trim(), branch: branch.trim(), remote: bundle ? remote.trim() : "" })}>导入历史</button>
+            ? <button className="primary" disabled={!source.trim()} onClick={() => run({ kind: "import", preview: !expected, expected, source: source.trim(), branch: branch.trim(), remote: bundle ? remote.trim() : "" })}>{expected ? "确认导入历史" : "预览导入"}</button>
             : <button className="primary" onClick={() => run({ kind: "init", branch: branch.trim() || "main", remote: remote.trim() })}>初始化</button>}
         </>}
-        {view && !confirm && <>
+        {view && plan && <>
+          <strong>{actions[plan.kind]} · {plan.kind === "create" ? plan.target : label(plan.target)}</strong>
+          <code>{view.branch} · {view.head.slice(0, 12)} → {plan.kind === "create" ? plan.target : view.refs[plan.target].slice(0, 12)}</code>
+          <p>操作将在 VM 执行，变更的文件会同步到宿主机。{plan.kind === "merge" && "分叉时会创建合并提交，有冲突则停止。"}</p>
+          {plan.kind === "merge" && <>
+            <input aria-label="合并作者" placeholder="作者姓名" value={name ?? view.name} onChange={e => setName(e.target.value)} />
+            <input aria-label="合并邮箱" placeholder="作者邮箱" value={email ?? view.email} onChange={e => setEmail(e.target.value)} />
+          </>}
+          <footer>
+            <button onClick={() => setPlan(null)}>取消</button>
+            <button className="primary" onClick={() => run(plan.kind === "merge"
+              ? { kind: "merge", target: plan.target, version: view.version, name: name ?? view.name, email: email ?? view.email }
+              : { kind: plan.kind, target: plan.target, version: view.version })}>确认{actions[plan.kind]}</button>
+          </footer>
+        </>}
+        {view && !!view.extra?.flow && <VmGitFlow key={view.version} view={view} run={run} />}
+        {view && !Boolean(view.extra?.flow) && !confirm && !plan && <>
+          <details className="vm-branches">
+            <summary>分支与远端 · {view.branch}</summary>
+            <div className="vm-branch-row">
+              <span>{view.distance ? `相对 origin/${view.branch}　领先 ${view.distance[0]} · 落后 ${view.distance[1]}` : "尚无同名远端记录"}</span>
+              <button disabled={!view.remote || view.remote === "不支持的 origin 地址"}
+                onClick={() => run({ kind: "fetch", version: view.version })}>获取远端</button>
+            </div>
+            <p>获取只更新远端记录。快进使用上次获取的同名分支，不产生合并提交。</p>
+            {view.files.length > 0 && <p className="vm-git-error">请先提交全部变更，或使用下方储藏保存改动。</p>}
+            <div className="vm-branch-row">
+              <input name="newBranch" aria-label="新分支名" placeholder="新分支名" value={newBranch} onChange={e => setNewBranch(e.target.value)} />
+              <button disabled={!clean || !newBranch.trim()} onClick={() => setPlan({kind:"create",target:newBranch.trim()})}>新建并切换</button>
+            </div>
+            <div className="vm-branch-row">
+              <select aria-label="目标分支" value={target} onChange={e => setTarget(e.target.value)}>
+                <option value="">选择目标分支</option>
+                {Object.entries(view.refs).filter(([ref]) => ref !== "refs/heads/" + view.branch).map(([ref, sha]) =>
+                  <option key={ref} value={ref}>{label(ref)} · {sha.slice(0, 8)}</option>)}
+              </select>
+              <button disabled={!clean || !target || !!(target.startsWith("refs/remotes/origin/") && view.refs["refs/heads/" + target.slice("refs/remotes/origin/".length)])}
+                onClick={() => setPlan({kind:"switch",target})}>切换</button>
+              <button disabled={!clean || !target || view.refs[target] === view.head}
+                onClick={() => setPlan({kind:"merge",target})}>合并到当前</button>
+            </div>
+            <div className="vm-branch-row">
+              <button disabled={!clean || !target} onClick={() => run({kind:"advanced",op:"flow_merge",version:view.version,args:{target}})}>预演合并</button>
+              <button disabled={!clean || !target} onClick={() => run({kind:"advanced",op:"flow_rebase",version:view.version,args:{target}})}>预演变基</button>
+              {view.distance && view.distance[0] > 0 && view.distance[1] > 0 && <span>分支已分叉，请选择远端分支并合并。</span>}
+              <button disabled={!clean || !view.distance || view.distance[0] > 0 || !view.distance[1]}
+                onClick={() => setPlan({kind:"advance",target:"refs/remotes/origin/" + view.branch})}>快进当前分支</button>
+            </div>
+          </details>
+          <VmGitFlow key={view.version} view={view} run={run} />
+          <VmGitDiff view={view} run={run} />
+          <VmGitRepo view={view} run={run} />
+          <VmGitGithub key={view.version+"-pr"} view={view} run={run} />
+          <GitHistory view={view} />
           <strong>文件变更 · {view.files.length}　已暂存 · {staged.length}</strong>
           <div className="vm-git-files">
             {view.files.map(({ path, x, y }) => (
@@ -94,15 +169,15 @@ export default function VmGitManager({ git, onAction }: Props) {
               </div>
             ))}
           </div>
-          {changed && <span className="vm-git-error">暂存后文件发生变化，请重新暂存或取消暂存。</span>}
+          {changed && <label className="vm-partial"><input type="checkbox" checked={partial} onChange={e=>setPartial(e.target.checked)} />已核对暂存区差异，仅提交已暂存部分，保留其他改动</label>}
           <div>
             <input name="name" aria-label="提交者姓名" placeholder="提交者姓名" value={name ?? view.name} onChange={e => setName(e.target.value)} />
             <input name="email" aria-label="提交者邮箱" placeholder="提交者邮箱" value={email ?? view.email} onChange={e => setEmail(e.target.value)} />
           </div>
           <textarea name="message" aria-label="提交说明" rows={3} value={message} placeholder="提交说明" onChange={e => setMessage(e.target.value)} />
           <footer>
-            <button className="primary" disabled={!staged.length || changed || !message.trim() || !(name ?? view.name).trim() || !(email ?? view.email).trim()}
-              onClick={() => run({ kind: "commit", version: view.version, message: message.trim(), name: (name ?? view.name).trim(), email: (email ?? view.email).trim() })}>提交已暂存</button>
+            <button className="primary" disabled={!staged.length || (changed && !partial) || !message.trim() || !(name ?? view.name).trim() || !(email ?? view.email).trim()}
+              onClick={() => run({ kind: "commit", partial, version: view.version, message: message.trim(), name: (name ?? view.name).trim(), email: (email ?? view.email).trim() })}>提交已暂存</button>
             <button disabled={!view.head || !view.branch || !view.remote || view.remote === "不支持的 origin 地址"} onClick={() => setConfirm(true)}>推送</button>
           </footer>
           {view.remote === "不支持的 origin 地址" && <span>请在 VM 内检查 origin 地址，使用不带凭证的 GitHub HTTPS 或 SSH 地址。</span>}

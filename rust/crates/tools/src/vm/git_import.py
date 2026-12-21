@@ -111,6 +111,17 @@ def import_repo(action):
                 # A full, clean index preserves partial local edits as unstaged
                 # changes. No checkout/reset traverses the live workspace.
                 run("read-tree", head)
+                if action.get("preview") or action.get("expected"):
+                    refs = run("show-ref", "--heads", "--tags")
+                    changed = run("--work-tree=" + os.getcwd(), "diff", "--no-ext-diff", "--no-textconv",
+                                  "--name-only", "--no-renames", "-z", head, "--")
+                    stamp = hashlib.sha256(refs + branch.encode() + head.encode() + changed).hexdigest()
+                    if action.get("preview"):
+                        count = changed.count(b"\0")
+                        return (f"预览 {branch} · {head[:12]}，共 {len(refs.splitlines())} 个分支和标签，"
+                                f"{count} 个跟踪文件与工作区不同或缺失。确认后仅导入历史。", {"preview":stamp})
+                    if stamp != action["expected"]:
+                        raise ValueError("导入来源或变更清单有变化，请重新预览")
                 summary = f"已导入 {branch} · {head[:12]}，未改动工作文件。缺失文件会显示为未暂存删除，请先核对"
             if remote:
                 run("remote", "add", "origin", remote)

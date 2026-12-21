@@ -190,7 +190,7 @@
 .vm-git button.primary, .vm-git button[aria-pressed=true] { color: var(--bg); background: var(--accent); }
 .vm-git button:disabled, .git-manage:disabled { opacity: .46; cursor: default; }
 .vm-git {
-  margin: auto; width: min(560px, 94vw); max-height: 88vh; border: 1px solid var(--border);
+  margin: auto; width: min(760px, 94vw); max-height: 88vh; border: 1px solid var(--border);
   border-radius: 16px; box-shadow: var(--shadow-dialog); padding: 20px; text-align: left;
   color: var(--text); background: var(--bg); font: 13px/1.55 var(--font-sans); overflow-wrap: anywhere;
 }
@@ -213,3 +213,22 @@
 .vm-git-file { padding: 6px 0; border-top: 1px solid var(--border); }
 .vm-git-file bdi, .vm-git code { white-space: pre-wrap; font: 12px var(--font-mono); }
 .vm-git-file code { color: var(--sky); }
+
+.vm-branches { border-block: 1px solid var(--border); padding: 8px 0; }
+.vm-branches summary { font-weight: 600; }
+.vm-branches p { margin: 6px 0; font-size: 12px; }
+.vm-branch-row { display: flex; gap: 8px; align-items: center; margin-top: 9px; }
+.vm-branch-row :is(input, select, span) { flex: 1; min-width: 0; }
+.vm-branch-row select { padding: 7px; color: var(--text); background: var(--bg-deep); border: 1px solid var(--border); border-radius: 8px; }
+.vm-branch-row button { flex-shrink: 0; }
+
+.vm-git fieldset > details { border: 0; border-bottom: 1px solid var(--border); padding: 0 0 8px; }
+.vm-git fieldset > details > summary { font-weight: 600; }
+.vm-git fieldset > details[open] > summary { margin-bottom: 10px; }
+.vm-git fieldset > details > p { margin: 6px 0; }
+.vm-conflict { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(240px,100%),1fr)); gap: 12px; }
+.vm-conflict section { min-width: 0; }
+.vm-git section pre { max-height: 25vh; overflow: auto; background: var(--accent-soft); padding: 10px; border-radius: 8px; }
+.vm-git section textarea { font-family: var(--font-mono); }
+.vm-git .vm-partial { display: flex; align-items: center; }
+.vm-git input[type=checkbox] { width: auto; }

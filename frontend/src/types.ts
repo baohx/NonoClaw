@@ -453,15 +453,22 @@ export interface CommitInfo {
   subject: string;
 }
 export type GitAction =
+  | { kind: "advanced"; version: string; op: string; args?: Record<string, unknown> }
   | { kind: "inspect" }
+  | { kind: "fetch"; version: string }
+  | { kind: "switch" | "create" | "advance"; version: string; target: string }
+  | { kind: "merge"; version: string; target: string; name: string; email: string }
   | { kind: "connect"; version: string; remote: string }
   | { kind: "stage" | "unstage"; version: string; paths: string[] }
-  | { kind: "commit"; version: string; message: string; name: string; email: string }
+  | { kind: "commit"; partial?: boolean; version: string; message: string; name: string; email: string }
   | { kind: "push"; version: string }
-  | { kind: "import"; source: string; branch: string; remote: string }
+  | { kind: "import"; preview?: boolean; expected?: string; source: string; branch: string; remote: string }
   | { kind: "init"; branch: string; remote: string };
 
 export interface GitView {
+  extra?: Record<string, unknown>;
+  refs: Record<string, string>;
+  distance: [number, number] | null;
   version: string;
   branch: string;
   head: string;
@@ -473,6 +480,7 @@ export interface GitView {
 
 export interface GitResult {
   type: "git_result";
+  preview?: string;
   cwd: string;
   ok: boolean;
   message: string;
@@ -829,7 +837,7 @@ export interface ModelsHealthMsg {
 }
 
 export type ClientMsg =
-  | { type: "git_action"; cwd: string; action: GitAction }
+  | { type: "git_action"; cwd: string; request_id?: string; action: GitAction }
   | RunRequest
   | CancelRequest
   | ClearRequest
