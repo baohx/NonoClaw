@@ -476,7 +476,7 @@ function createWindow(url) {
   const configHome = env.NONOCLAW_HOME || path.join(env.HOME || app.getPath("home"), ".nonoclaw");
   mainWindow = win;
   win.once("closed", () => { mainWindow = null; });
-  if (process.platform !== "darwin") win.on("close", guardQuit);
+  if (process.platform !== "darwin") win.on("close", event => guardQuit(event, true));
   win.canCloseSettings = require("./preferences/window.cjs")(win, appOrigin, resolveNonoclawBin(), env, configHome);
   win.webContents.on("will-navigate", (event, target) => {
     try {
@@ -580,8 +580,9 @@ if (!gotLock) {
     }
   }
   app.on("second-instance", () => {
-    const [win] = BrowserWindow.getAllWindows();
+    const win = mainWindow;
     if (win) {
+      win.show();
       if (win.isMinimized()) win.restore();
       win.focus();
     }

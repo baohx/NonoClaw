@@ -43,8 +43,8 @@ use super::protocol::history_page;
 #[cfg(test)]
 use super::protocol::WS_PROTOCOL_VERSION;
 use super::protocol::{
-    event_message, messages_loaded, safe_error, send_msg, send_msg_ok, synthetic_event_message,
-    terminal_fields, ClientMsg, ModelInfo, ServerMsg, SessionInfoWire,
+    event_message, messages_loaded, safe_error, send_msg, synthetic_event_message, terminal_fields,
+    ClientMsg, ModelInfo, ServerMsg, SessionInfoWire,
 };
 use crate::attachments;
 #[cfg(test)]
@@ -1134,11 +1134,6 @@ async fn handle_ws(
     expose_remote_token: bool,
 ) {
     let (tx, mut rx) = super::protocol::split_socket(ws);
-    let active_controller: Arc<Mutex<Option<RunController>>> = Arc::new(Mutex::new(None));
-    // JoinHandle of the current controller supervisor adapter. Cancellation is
-    // cooperative through RunController; awaiting this handle guarantees the
-    // exactly-once terminal is sent before Clear or a replacement run.
-    let mut run_handle: Option<tokio::task::JoinHandle<()>> = None;
     let (initial_project, mut project_updates) = state.projects.snapshot_and_subscribe();
     let mut failed_sync_target = None;
     let mut socket = ProjectSocket {
@@ -1206,7 +1201,7 @@ async fn handle_ws(
             .await;
     }
 
-    let session: SharedHandle = if let Some(ref sid) = shared_sid {
+    let shared: SharedHandle = if let Some(ref sid) = shared_sid {
         state
             .session_hub
             .handle(sid)
@@ -1215,6 +1210,9 @@ async fn handle_ws(
     } else {
         Arc::new(Mutex::new(None))
     };
+    // Changing the selected session must not redirect other viewers.
+    let session = Arc::new(Mutex::new(shared.lock().await.clone()));
+    drop(shared);
 
     // Connect handshake.
     {
@@ -1245,6 +1243,7 @@ async fn handle_ws(
                 .await;
             return;
         };
+        let view = handle.session.clone();
         let snapshot = match handle.session.snapshot().await {
             Ok(snapshot) => snapshot,
             Err(_) => {
@@ -1277,32 +1276,45 @@ async fn handle_ws(
             })
             .await
         {
+            state.session_hub.disconnect(&sid, &tx).await;
             return;
         }
-        if !socket
-            .send_current(messages_loaded(
-                &sid,
-                snapshot,
-                cumulative_usage,
+        if !state
+            .session_hub
+            .feed(&sid)
+            .await
+            .attach(
+                &tx,
+                messages_loaded(
+                    &sid,
+                    snapshot,
+                    cumulative_usage,
+                    history_redaction_enabled(initial_project.config()),
+                ),
+                &view,
+                &state.session_hub,
                 history_redaction_enabled(initial_project.config()),
-            ))
+            )
             .await
         {
+            state.session_hub.disconnect(&sid, &tx).await;
             return;
         }
         if !socket
             .send_current(session_info(
                 initial_project.config(),
                 initial_model.clone(),
-                sid,
+                sid.clone(),
             ))
             .await
         {
+            state.session_hub.disconnect(&sid, &tx).await;
             return;
         }
 
         // Send the project file tree so the frontend can render the left rail.
         if !socket.ensure_current().await {
+            state.session_hub.disconnect(&sid, &tx).await;
             return;
         }
         let file_tree = state.project_service.file_tree_for(&initial_project);
@@ -1313,11 +1325,13 @@ async fn handle_ws(
             })
             .await
         {
+            state.session_hub.disconnect(&sid, &tx).await;
             return;
         }
 
         // Send the full project context for the Insight rail + Git pane.
         if !socket.ensure_current().await {
+            state.session_hub.disconnect(&sid, &tx).await;
             return;
         }
         let info = state
@@ -1325,6 +1339,7 @@ async fn handle_ws(
             .snapshot_for(Arc::clone(&initial_project), &initial_model)
             .await;
         if !socket.send_current(ServerMsg::ProjectInfo { info }).await {
+            state.session_hub.disconnect(&sid, &tx).await;
             return;
         }
     }
@@ -1371,57 +1386,6 @@ async fn handle_ws(
                 )
                 .await;
                 break;
-            }
-            // Dispatch the session's next queued prompt once its run slot is
-            // free. `notify_waiters()` stores nothing, so a finish that lands
-            // while this loop is processing another message would be lost if
-            // the branch only awaited the notify; checking the queue first on
-            // every poll closes that window.
-            Some(queued) = async {
-                let sid = shared_sid.clone()?;
-                let notify = state.session_hub.drain_notify_for(&sid).await;
-                loop {
-                    // Register the waiter before re-checking the queue: a
-                    // finish between the check and `notified()` would
-                    // otherwise leave this branch asleep with work pending.
-                    let notified = notify.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    if let Some(run) = state.session_hub.next_dispatchable(&sid).await {
-                        if run.project_generation == socket.generation {
-                            return Some(run);
-                        }
-                        // Queued against a project the sender no longer
-                        // sees; drop instead of executing in the wrong tree,
-                        // then keep draining — a stale head must not park the
-                        // valid entries behind it until a finish that never
-                        // comes.
-                        tracing::info!(
-                            prompt_chars = run.prompt.chars().count(),
-                            "dropped queued run from a stale project generation"
-                        );
-                        continue;
-                    }
-                    notified.await;
-                }
-            }, if shared_sid.is_some() => {
-                // Single consumption is guaranteed by pop_queued. ClientMsg is
-                // not Serialize, so the drain rebuilds the Run wire shape by
-                // hand and re-enters the normal Run path.
-                WsMessage::Text(
-                    serde_json::to_string(&serde_json::json!({
-                        "type": "run",
-                        "prompt": queued.prompt,
-                        "model": queued.model,
-                        "reasoning_effort": queued.reasoning_effort,
-                        "harness_mode": queued.harness_mode,
-                        "max_turns": queued.max_turns,
-                        "append_system_prompt": queued.append_system_prompt,
-                        "arguments": queued.arguments,
-                        "attachments": queued.attachments,
-                    }))
-                    .unwrap_or_default(),
-                )
             }
             message = rx.next() => {
                 let Some(Ok(message)) = message else {
@@ -1510,6 +1474,7 @@ async fn handle_ws(
                         continue;
                     }
                 };
+                let view = handle.session.clone();
                 let snapshot = match handle.session.snapshot().await {
                     Ok(snapshot) => snapshot,
                     Err(_) => {
@@ -1541,7 +1506,7 @@ async fn handle_ws(
                 let info = session_info(
                     project.config(),
                     state.active_model.lock().await.clone(),
-                    sid,
+                    sid.clone(),
                 );
                 let sessions = list_sessions_wire_for(
                     state.session_service.clone(),
@@ -1550,7 +1515,19 @@ async fn handle_ws(
                 .await;
                 drop(project_transition);
 
-                if !socket.send_current(loaded).await {
+                if !state
+                    .session_hub
+                    .feed(&sid)
+                    .await
+                    .attach(
+                        &tx,
+                        loaded,
+                        &view,
+                        &state.session_hub,
+                        history_redaction_enabled(project.config()),
+                    )
+                    .await
+                {
                     continue;
                 }
                 if !socket.send_current(info).await {
@@ -1737,7 +1714,7 @@ async fn handle_ws(
                     Outcome::failed("请在本机桌面或本机浏览器操作 VM Git")
                 } else if cwd != nonoclaw_core::display_path(project.cwd()) {
                     Outcome::failed("项目已切换，请刷新")
-                } else if state.session_hub.active_run_count().await != 0 {
+                } else if state.session_hub.outstanding_count().await != 0 {
                     Outcome::failed("请等待当前任务结束后再进行 Git 操作")
                 } else {
                     git_action::apply(project.cwd(), action, request_id).await
@@ -1950,760 +1927,64 @@ async fn handle_ws(
                 let Some((project_transition, project)) = socket.lock_project().await else {
                     continue;
                 };
-                // Bounded FIFO replaces the old supersede-cancel contract: a
-                // busy session keeps its active run and parks the new prompt
-                // as the next queued entry instead of cancelling current work.
-                let mut run_lease = match state.session_hub.try_acquire_run(&session_id, None).await
-                {
-                    Ok(lease) => lease,
-                    Err(()) => {
-                        drop(project_transition);
-                        if !socket.ensure_current().await {
-                            continue;
-                        }
-                        let queued = state
-                            .session_hub
-                            .queue_run(
-                                &session_id,
-                                QueuedRun {
-                                    prompt,
-                                    model,
-                                    reasoning_effort,
-                                    harness_mode,
-                                    max_turns,
-                                    append_system_prompt,
-                                    arguments,
-                                    attachments,
-                                    project_generation: socket.generation,
-                                },
-                            )
-                            .await;
-                        let msg = match queued {
-                            Ok(position) => ServerMsg::RunQueued {
-                                session_id: session_id.clone(),
-                                position,
-                            },
-                            Err(QueueError::Full) => safe_error(
-                                ErrorCode::InvalidRequest,
-                                "the run queue for this session is full",
-                                false,
-                                "queue_full",
-                            ),
-                        };
-                        socket.send(msg).await;
+
+                let request = QueuedRun {
+                    prompt,
+                    model,
+                    reasoning_effort,
+                    harness_mode,
+                    max_turns,
+                    append_system_prompt,
+                    arguments,
+                    attachments,
+                    project_generation: socket.generation,
+                };
+                let hub = &state.session_hub;
+                if hub.queue_len(&session_id).await.is_none() {
+                    if let Ok(lease) = hub.try_acquire_run(&session_id, None).await {
+                        tokio::spawn(launch_run(
+                            state.clone(),
+                            project,
+                            project_transition,
+                            lease,
+                            session_for_run,
+                            request,
+                            Some(tx.clone()),
+                        ));
                         continue;
                     }
-                };
-                let session_snapshot = match session_for_run.snapshot().await {
-                    Ok(snapshot) => snapshot,
-                    Err(_) => {
-                        run_lease.finish().await;
-                        drop(project_transition);
-                        socket
-                            .send_current(safe_error(
-                                ErrorCode::Storage,
-                                "session snapshot is unavailable",
-                                true,
-                                "run",
-                            ))
-                            .await;
-                        continue;
-                    }
-                };
-
-                let tx2 = tx.clone();
-                let s = state.clone();
-                let sync_sid = shared_sid.clone();
-                let model_used = if let Some(m) = model.clone() {
-                    m
-                } else {
-                    s.active_model.lock().await.clone()
-                };
-
-                // Fork context: if the user typed /skill-name and the skill
-                // has context: "fork", execute it as an isolated sub-agent
-                // instead of injecting inline.
-                let fork_body: Option<String> = {
-                    let mut mgr = project.skills_manager().write().unwrap();
-                    // Extract skill name from prompt: "/name args..." -> "name"
-                    let skill_name = prompt
-                        .strip_prefix('/')
-                        .and_then(|rest| rest.split_whitespace().next())
-                        .unwrap_or("");
-                    if !skill_name.is_empty() {
-                        if let Some(skill) = mgr.get_skill(skill_name) {
-                            if skill.context.as_deref() == Some("fork") {
-                                mgr.activate_slash_command(skill_name);
-                                let args = arguments.as_deref().unwrap_or("");
-                                let sid = &session_id;
-                                let body = substitute_arguments(
-                                    &skill.body,
-                                    args,
-                                    &skill.argument_names,
-                                    Some(&skill.source),
-                                    Some(sid),
-                                );
-                                tracing::info!(
-                                    name = skill_name,
-                                    "executing skill in fork context"
-                                );
-                                Some(body)
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                };
-
-                let active_for_run = Arc::clone(&active_controller);
-                let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-                let mut ready_tx = Some(ready_tx);
-                run_handle = Some(tokio::spawn(async move {
-                    let run_socket = ProjectSocket {
-                        state: &s,
-                        tx: &tx2,
-                        generation: project.generation(),
-                    };
-                    // If executing in fork context: run as a fresh sub-engine.
-                    if let Some(body) = fork_body {
-                        let qr: Arc<dyn QuestionResolver> = Arc::new(WsQuestionResolver {
-                            pending: Arc::clone(&s.pending_questions),
-                            meta: Arc::clone(&s.question_meta),
-                            tx: tx2.clone(),
-                            session_id: session_id.clone(),
-                        });
-                        let fork_opts = {
-                            let mut o = build_options(
-                                project.config(),
-                                model_used.clone(),
-                                None,
-                                Some(body.clone()),
-                                arguments.clone(),
-                                None,
-                                harness_mode,
-                                tx2.clone(),
-                                Arc::clone(&s.pending_permissions),
-                                *s.permission_mode.lock().await,
-                                Arc::clone(project.skills_manager()),
-                                Arc::clone(&s.background_registry),
-                                Arc::clone(&s.permission_meta),
-                                session_id.clone(),
-                            );
-                            o.max_turns = o.max_turns.min(20);
-                            o.is_non_interactive = true;
-                            o.question_resolver = Some(qr);
-                            o
-                        };
-                        let fork_client = match project
-                            .config()
-                            .client_for(ClientPurpose::Subagent, Some(&model_used))
-                        {
-                            Ok(client) => client,
-                            Err(err) => {
-                                tracing::warn!(model = %model_used, error = %err, "subagent client build failed");
-                                drop(project_transition);
-                                if let Some(ready) = ready_tx.take() {
-                                    let _ = ready.send(());
-                                }
-                                run_socket
-                                    .send_current(ServerMsg::Error {
-                                        error: model_client_error(
-                                            project.config(),
-                                            &model_used,
-                                            &err,
-                                            "build_subagent_client",
-                                        ),
-                                    })
-                                    .await;
-                                return;
-                            }
-                        };
-                        let fork_limits = RunLimits {
-                            max_turns: fork_opts.max_turns,
-                            max_budget_usd: fork_opts.max_budget_usd,
-                            context_window: None,
-                            wall_time_limit_seconds: fork_opts.wall_time_limit_seconds,
-                        };
-                        let fork_engine = QueryEngine::new(
-                            fork_client,
-                            s.registry.clone(),
-                            s.todos.clone(),
-                            fork_opts,
-                        );
-                        let controller = RunController::new(
-                            RunContext::new(
-                                session_for_run.id(),
-                                project.cwd().to_path_buf(),
-                                model_used.clone(),
-                                fork_limits,
-                            )
-                            .with_transport_redaction(history_redaction_enabled(project.config())),
-                        );
-                        if run_lease.set_controller(controller.clone()).await.is_err() {
-                            drop(project_transition);
-                            if let Some(ready) = ready_tx.take() {
-                                let _ = ready.send(());
-                            }
-                            run_socket
-                                .send_current(safe_error(
-                                    ErrorCode::Internal,
-                                    "the reserved run slot was lost",
-                                    true,
-                                    "run_lease",
-                                ))
-                                .await;
-                            return;
-                        }
-                        *active_for_run.lock().await = Some(controller.clone());
-                        drop(project_transition);
-                        if let Some(ready) = ready_tx.take() {
-                            let _ = ready.send(());
-                        }
-                        let tx_for_fork_events = tx2.clone();
-                        let session_for_fork_events = session_for_run.clone();
-                        let completion = controller
-                            .start(
-                                fork_engine,
-                                MessageContent::from_text(&body),
-                                move |sequenced| {
-                                    let tx_for_fork_events = tx_for_fork_events.clone();
-                                    let session_for_fork_events = session_for_fork_events.clone();
-                                    async move {
-                                        let message =
-                                            event_message(&session_for_fork_events, sequenced)
-                                                .await;
-                                        send_msg(&tx_for_fork_events, message).await;
-                                    }
-                                },
-                            )
-                            .wait()
-                            .await;
-                        let terminal = completion.terminal;
-                        let revision = session_for_run
-                            .snapshot()
-                            .await
-                            .map(|snapshot| snapshot.revision)
-                            .unwrap_or_default();
-                        let (
-                            protocol_version,
-                            run_id,
-                            session_id,
-                            session_revision,
-                            sequence,
-                            timestamp_ms,
-                        ) = terminal_fields(&terminal, revision);
-                        match terminal.status {
-                            RunTerminalStatus::Done => {
-                                if let Some(result) = terminal.result {
-                                    send_msg(
-                                        &tx2,
-                                        ServerMsg::Done {
-                                            protocol_version,
-                                            run_id,
-                                            session_id,
-                                            session_revision,
-                                            sequence,
-                                            timestamp_ms,
-                                            text: result.text,
-                                            usage: serde_json::to_value(
-                                                nonoclaw_api::normalize_usage_to_anthropic_shape(
-                                                    &result.usage,
-                                                    result.api_format,
-                                                ),
-                                            )
-                                            .unwrap_or_default(),
-                                            turns: result.turns,
-                                            stop_reason: result
-                                                .stop_reason
-                                                .as_ref()
-                                                .map(|s| s.as_str().to_string()),
-                                        },
-                                    )
-                                    .await;
-                                } else {
-                                    send_msg(
-                                        &tx2,
-                                        ServerMsg::RunError {
-                                            protocol_version,
-                                            run_id,
-                                            session_id,
-                                            session_revision,
-                                            sequence,
-                                            timestamp_ms,
-                                            error: AppError::new(
-                                                ErrorCode::Internal,
-                                                "fork run completed without a result",
-                                                false,
-                                                "fork_run",
-                                            )
-                                            .with_trace_id(Uuid::new_v4().to_string()),
-                                        },
-                                    )
-                                    .await;
-                                }
-                            }
-                            RunTerminalStatus::Cancelled => {
-                                send_msg(
-                                    &tx2,
-                                    ServerMsg::Done {
-                                        protocol_version,
-                                        run_id,
-                                        session_id,
-                                        session_revision,
-                                        sequence,
-                                        timestamp_ms,
-                                        text: "Run cancelled.".into(),
-                                        usage: serde_json::json!({}),
-                                        turns: 0,
-                                        stop_reason: Some("cancelled".into()),
-                                    },
-                                )
-                                .await;
-                            }
-                            RunTerminalStatus::Error => {
-                                send_msg(
-                                    &tx2,
-                                    ServerMsg::RunError {
-                                        protocol_version,
-                                        run_id,
-                                        session_id,
-                                        session_revision,
-                                        sequence,
-                                        timestamp_ms,
-                                        error: AppError::new(
-                                            ErrorCode::Internal,
-                                            "fork execution failed",
-                                            false,
-                                            "fork_run",
-                                        )
-                                        .with_trace_id(Uuid::new_v4().to_string()),
-                                    },
-                                )
-                                .await;
-                            }
-                        }
-                        *active_for_run.lock().await = None;
-                        run_lease.finish().await;
-                        return;
-                    }
-
-                    let mut options = build_options(
-                        project.config(),
-                        model_used.clone(),
-                        max_turns,
-                        append_system_prompt.clone(),
-                        arguments.clone(),
-                        reasoning_effort.clone(),
-                        harness_mode,
-                        tx2.clone(),
-                        Arc::clone(&s.pending_permissions),
-                        *s.permission_mode.lock().await,
-                        Arc::clone(project.skills_manager()),
-                        Arc::clone(&s.background_registry),
-                        Arc::clone(&s.permission_meta),
-                        session_id.clone(),
-                    );
-
-                    // Question resolver (per-run to avoid oneshot key clashes).
-                    let qr: Arc<dyn QuestionResolver> = Arc::new(WsQuestionResolver {
-                        pending: Arc::clone(&s.pending_questions),
-                        meta: Arc::clone(&s.question_meta),
-                        tx: tx2.clone(),
+                }
+                let queued = hub.queue_run(&session_id, request).await;
+                if matches!(queued, Ok(1)) {
+                    tokio::spawn(drain_queue(state.clone(), session_for_run));
+                }
+                drop(project_transition);
+                let msg = match queued {
+                    Ok(position) => ServerMsg::RunQueued {
                         session_id: session_id.clone(),
-                    });
-                    options.question_resolver = Some(qr);
-
-                    // Resolve credentials/format from the same immutable
-                    // snapshot. No process environment is changed when a Web
-                    // session selects a different model.
-                    let run_client = match project
-                        .config()
-                        .client_for(ClientPurpose::Conversation, Some(&model_used))
-                    {
-                        Ok(client) => client,
-                        Err(err) => {
-                            tracing::warn!(model = %model_used, error = %err, "resolved run client build failed");
-                            drop(project_transition);
-                            if let Some(ready) = ready_tx.take() {
-                                let _ = ready.send(());
-                            }
-                            run_socket
-                                .send_current(ServerMsg::Error {
-                                    error: model_client_error(
-                                        project.config(),
-                                        &model_used,
-                                        &err,
-                                        "build_model_client",
-                                    ),
-                                })
-                                .await;
-                            return;
-                        }
-                    };
-
-                    let include_attachment_images = run_client
-                        .capabilities_for_model(&model_used)
-                        .status(nonoclaw_api::ProviderFeature::Images)
-                        .is_supported();
-                    let session_for_wire = session_for_run.clone();
-                    let attachment_max_chars = nonoclaw_engine::ContextBudget::chars(
-                        options.context_budget.attachment_tokens,
-                        options.chars_per_token,
-                    );
-                    let engine = QueryEngine::with_session(
-                        run_client,
-                        s.registry.clone(),
-                        s.todos.clone(),
-                        options,
-                        session_for_run,
-                        session_snapshot,
-                    );
-
-                    // Text extraction/OCR is always included. Raw image blocks
-                    // are added only when the selected provider accepts them
-                    // and the real encoded payload fits the attachment budget.
-                    let enriched = enrich_prompt_with_attachments(
-                        &prompt,
-                        &attachments,
-                        project.upload_dir(),
-                        include_attachment_images,
-                        attachment_max_chars,
-                    );
-                    let controller = RunController::new(
-                        engine
-                            .run_context(project.cwd().to_path_buf())
-                            .with_transport_redaction(history_redaction_enabled(project.config())),
-                    );
-                    if run_lease.set_controller(controller.clone()).await.is_err() {
-                        drop(project_transition);
-                        if let Some(ready) = ready_tx.take() {
-                            let _ = ready.send(());
-                        }
-                        run_socket
-                            .send_current(safe_error(
-                                ErrorCode::Internal,
-                                "the reserved run slot was lost",
-                                true,
-                                "run_lease",
-                            ))
-                            .await;
-                        return;
-                    }
-                    *active_for_run.lock().await = Some(controller.clone());
-                    drop(project_transition);
-                    if let Some(ready) = ready_tx.take() {
-                        let _ = ready.send(());
-                    }
-
-                    tracing::debug!(
-                        "starting engine run (attachments: {})",
-                        attachments.as_ref().map(|a| a.len()).unwrap_or(0)
-                    );
-                    let tx_for_events = tx2.clone();
-                    let session_for_events = session_for_wire.clone();
-                    let completion = controller
-                        .start(engine, enriched, move |sequenced| {
-                            let tx_for_events = tx_for_events.clone();
-                            let session_for_events = session_for_events.clone();
-                            async move {
-                                tracing::debug!(
-                                    run_id = %sequenced.run_id,
-                                    sequence = sequenced.sequence,
-                                    "engine event emitted (payload omitted)"
-                                );
-                                let message = event_message(&session_for_events, sequenced).await;
-                                send_msg(&tx_for_events, message).await;
-                            }
-                        })
-                        .wait()
-                        .await;
-
-                    let terminal = completion.terminal;
-                    let revision = session_for_wire
-                        .snapshot()
-                        .await
-                        .map(|snapshot| snapshot.revision)
-                        .unwrap_or_default();
-                    // Level-1 RL label: persist the terminal outcome + heuristic reward.
-                    {
-                        let (status, detail, turns) = match (&terminal.status, &terminal.reason) {
-                            (RunTerminalStatus::Done, reason) => {
-                                let turns = terminal.result.as_ref().map(|r| r.turns).unwrap_or(0);
-                                let detail = match reason {
-                                    nonoclaw_engine::RunFinishReason::Completed { detail } => {
-                                        detail.clone()
-                                    }
-                                    other => format!("{other:?}"),
-                                };
-                                ("done", detail, turns)
-                            }
-                            (RunTerminalStatus::Cancelled, reason) => {
-                                let detail = match reason {
-                                    nonoclaw_engine::RunFinishReason::Cancelled { reason } => {
-                                        reason.clone()
-                                    }
-                                    other => format!("{other:?}"),
-                                };
-                                ("cancelled", detail, 0)
-                            }
-                            (RunTerminalStatus::Error, reason) => {
-                                let detail = match reason {
-                                    nonoclaw_engine::RunFinishReason::Error { message, .. } => {
-                                        nonoclaw_core::redact_text(message)
-                                    }
-                                    other => format!("{other:?}"),
-                                };
-                                ("error", detail, 0)
-                            }
-                        };
-                        let (reward, detail) = nonoclaw_engine::jev_reward::run_reward_with_jev(
-                            status,
-                            &detail,
-                            turns,
-                            &nonoclaw_engine::session::RewardSignals::default(),
-                        )
-                        .await;
-                        if let Err(e) = session_for_wire
-                            .write_run_outcome(
-                                &terminal.run_id,
-                                status,
-                                reward,
-                                turns,
-                                &detail,
-                                &terminal.usage(),
-                                terminal.api_format().label(),
-                            )
-                            .await
-                        {
-                            tracing::warn!(error = %e, "failed to persist run outcome");
-                        }
-                    }
-                    let (
-                        protocol_version,
-                        run_id,
-                        session_id,
-                        session_revision,
-                        sequence,
-                        timestamp_ms,
-                    ) = terminal_fields(&terminal, revision);
-                    match terminal.status {
-                        RunTerminalStatus::Done => {
-                            let Some(r) = terminal.result else {
-                                send_msg(
-                                    &tx2,
-                                    ServerMsg::RunError {
-                                        protocol_version,
-                                        run_id,
-                                        session_id,
-                                        session_revision,
-                                        sequence,
-                                        timestamp_ms,
-                                        error: AppError::new(
-                                            ErrorCode::Internal,
-                                            "run completed without a result",
-                                            false,
-                                            "run",
-                                        )
-                                        .with_trace_id(Uuid::new_v4().to_string()),
-                                    },
-                                )
-                                .await;
-                                *active_for_run.lock().await = None;
-                                run_lease.finish().await;
-                                return;
-                            };
-                            tracing::info!(
-                                turns = r.turns,
-                                text_len = r.text.len(),
-                                "engine run complete"
-                            );
-                            // Accumulate real API token usage for the session so
-                            // the frontend can restore it after a page refresh.
-                            s.session_hub
-                                .accumulate_usage(&session_id, &r.usage, r.api_format)
-                                .await;
-                            // Incrementally refresh the session vector index
-                            // (fingerprints make unchanged files a no-op).
-                            {
-                                let cwd = project.cwd().to_path_buf();
-                                tokio::task::spawn_blocking(move || {
-                                    let root = nonoclaw_engine::session::home_root();
-                                    let Some(dir) = root.map(|r| {
-                                        r.join("projects")
-                                            .join(
-                                                cwd.to_string_lossy()
-                                                    .trim_start_matches('/')
-                                                    .replace('/', "-"),
-                                            )
-                                            .join("sessions")
-                                    }) else {
-                                        return;
-                                    };
-                                    if dir.is_dir() {
-                                        nonoclaw_tools::session_index::build_index(&cwd, &dir);
-                                    }
-                                });
-                            }
-                            let msg = ServerMsg::Done {
-                                protocol_version,
-                                run_id,
-                                session_id,
-                                session_revision,
-                                sequence,
-                                timestamp_ms,
-                                text: r.text,
-                                usage: serde_json::to_value(
-                                    nonoclaw_api::normalize_usage_to_anthropic_shape(
-                                        &r.usage,
-                                        r.api_format,
-                                    ),
-                                )
-                                .unwrap_or_default(),
-                                turns: r.turns,
-                                stop_reason: r.stop_reason.as_ref().map(|s| s.as_str().to_string()),
-                            };
-                            send_msg(&tx2, msg).await;
-
-                            // Refresh project context: git status / files may
-                            // have changed after the run.
-                            let current_model = s.active_model.lock().await.clone();
-                            let info = s
-                                .project_service
-                                .snapshot_for(Arc::clone(&project), &current_model)
-                                .await;
-                            send_msg(&tx2, ServerMsg::ProjectInfo { info: info.clone() }).await;
-
-                            // Push a refreshed session list so newly-persisted
-                            // sessions appear in the picker immediately.
-                            send_msg(
-                                &tx2,
-                                ServerMsg::SessionList {
-                                    sessions: list_sessions_wire_for(
-                                        s.session_service.clone(),
-                                        project.cwd().to_path_buf(),
-                                    )
-                                    .await,
-                                },
-                            )
-                            .await;
-
-                            // Broadcast updated messages + project info to all
-                            // other peers sharing this session.
-                            if let Some(ref cid) = sync_sid {
-                                s.session_hub
-                                    .sync(
-                                        cid,
-                                        &tx2,
-                                        history_redaction_enabled(s.project().config()),
-                                    )
-                                    .await;
-                                // Also push ProjectInfo refresh.
-                                let pi = ServerMsg::ProjectInfo { info };
-                                let peers = s.session_hub.peers(cid).await;
-                                let mut dead = Vec::new();
-                                for peer in peers {
-                                    if Arc::ptr_eq(&peer, &tx2) {
-                                        continue;
-                                    }
-                                    if !send_msg_ok(&peer, &pi).await {
-                                        dead.push(peer);
-                                    }
-                                }
-                                if !dead.is_empty() {
-                                    s.session_hub.remove_dead(cid, &dead).await;
-                                }
-                            }
-                        }
-                        RunTerminalStatus::Cancelled => {
-                            send_msg(
-                                &tx2,
-                                ServerMsg::Done {
-                                    protocol_version,
-                                    run_id,
-                                    session_id,
-                                    session_revision,
-                                    sequence,
-                                    timestamp_ms,
-                                    text: "Run cancelled.".into(),
-                                    usage: serde_json::json!({}),
-                                    turns: 0,
-                                    stop_reason: Some("cancelled".into()),
-                                },
-                            )
-                            .await;
-                        }
-                        RunTerminalStatus::Error => {
-                            let (reason_text, retryable, status) = match &terminal.reason {
-                                nonoclaw_engine::RunFinishReason::Error {
-                                    message,
-                                    retryable,
-                                    status,
-                                } => (nonoclaw_core::redact_text(message), *retryable, *status),
-                                other => (format!("{other:?}"), false, None),
-                            };
-                            tracing::error!(
-                                run_id = %run_id,
-                                retryable,
-                                ?status,
-                                reason = %reason_text,
-                                "engine run failed"
-                            );
-                            let error_message = safe_provider_failure_message(&reason_text, status);
-                            let error_code = if retryable || status.is_some() {
-                                ErrorCode::ProviderUnavailable
-                            } else {
-                                ErrorCode::Internal
-                            };
-                            let mut app_error =
-                                AppError::new(error_code, error_message, retryable, "run");
-                            if let Some(code) = status {
-                                app_error = app_error
-                                    .with_safe_details(serde_json::json!({ "status": code }));
-                            }
-                            send_msg(
-                                &tx2,
-                                ServerMsg::RunError {
-                                    protocol_version,
-                                    run_id,
-                                    session_id,
-                                    session_revision,
-                                    sequence,
-                                    timestamp_ms,
-                                    error: app_error.with_trace_id(Uuid::new_v4().to_string()),
-                                },
-                            )
-                            .await;
-                        }
-                    }
-                    *active_for_run.lock().await = None;
-                    run_lease.finish().await;
-                }));
-                // Do not accept a follow-up Cancel/Clear until the shared
-                // controller has been registered (or setup has failed).
-                let _ = ready_rx.await;
+                        position,
+                    },
+                    Err(QueueError::Full) => safe_error(
+                        ErrorCode::InvalidRequest,
+                        "the run queue for this session is full",
+                        false,
+                        "queue_full",
+                    ),
+                };
+                socket.send(msg).await;
             }
 
             // ── Cancel ──────────────────────────────────────────────────────
             ClientMsg::Cancel => {
+                let Some((_guard, _)) = socket.lock_project().await else {
+                    continue;
+                };
                 if let Some(ref sid) = shared_sid {
                     let _ = state
                         .session_hub
                         .cancel_run(sid, "user requested cancellation")
                         .await;
                 }
-                // Keep the local handle only as a join point; SessionHub owns
-                // cancellation so REST and every WebSocket peer see one run.
-                if let Some(controller) = active_controller.lock().await.as_ref() {
-                    controller.cancel("user requested cancellation");
-                }
-                if let Some(handle) = run_handle.take() {
-                    let _ = handle.await;
-                }
-                *active_controller.lock().await = None;
             }
 
             // ── Switch permission mode at runtime ──────────────────────────
@@ -2822,7 +2103,7 @@ async fn handle_ws(
                     continue;
                 }
                 if !force {
-                    let active_runs = state.session_hub.active_run_count().await;
+                    let active_runs = state.session_hub.outstanding_count().await;
                     if active_runs > 0 {
                         drop(project_transition);
                         socket
@@ -2885,6 +2166,7 @@ async fn handle_ws(
                         .await;
                     continue;
                 };
+                let view = handle.session.clone();
                 let snapshot = match handle.session.snapshot().await {
                     Ok(snapshot) => snapshot,
                     Err(_) => {
@@ -2966,13 +2248,22 @@ async fn handle_ws(
                 tracing::info!(dir = %resolved.display(), "project switched");
 
                 let cumulative_usage = state.session_hub.cumulative_usage_json(&sid).await;
-                if !socket
-                    .send_current(messages_loaded(
-                        &sid,
-                        snapshot,
-                        cumulative_usage,
+                if !state
+                    .session_hub
+                    .feed(&sid)
+                    .await
+                    .attach(
+                        &tx,
+                        messages_loaded(
+                            &sid,
+                            snapshot,
+                            cumulative_usage,
+                            history_redaction_enabled(next.config()),
+                        ),
+                        &view,
+                        &state.session_hub,
                         history_redaction_enabled(next.config()),
-                    ))
+                    )
                     .await
                 {
                     continue;
@@ -3066,13 +2357,6 @@ async fn handle_ws(
                 }
                 // A locally owned run may belong to the previously selected
                 // session; cancel it as a defensive connection-local fallback.
-                if let Some(controller) = active_controller.lock().await.as_ref() {
-                    controller.cancel("session cleared");
-                }
-                if let Some(handle) = run_handle.take() {
-                    let _ = handle.await;
-                }
-                *active_controller.lock().await = None;
                 let clear_lease = match state
                     .session_hub
                     .try_acquire_run(&clear_session_id, None)
@@ -3201,13 +2485,6 @@ async fn handle_ws(
                     .await;
                     continue;
                 }
-                if let Some(controller) = active_controller.lock().await.as_ref() {
-                    controller.cancel("manual compaction requested");
-                }
-                if let Some(handle) = run_handle.take() {
-                    let _ = handle.await;
-                }
-                *active_controller.lock().await = None;
 
                 let Some((project_transition, project)) = socket.lock_project().await else {
                     continue;
@@ -3262,7 +2539,7 @@ async fn handle_ws(
                     None,
                     None,
                     None,
-                    tx.clone(),
+                    state.session_hub.feed(&compact_session_id).await,
                     Arc::clone(&state.pending_permissions),
                     *state.permission_mode.lock().await,
                     Arc::clone(project.skills_manager()),
@@ -3440,26 +2717,751 @@ async fn handle_ws(
             }
         }
     }
-    // The connection owns its active run. Disconnecting cancels the complete
-    // tree (provider stream, tools, child agents, and event consumer).
-    if let Some(controller) = active_controller.lock().await.as_ref() {
-        controller.cancel("websocket disconnected");
-    }
-    if let Some(handle) = run_handle.take() {
-        let _ = handle.await;
-    }
-    // Note on Factor 6: pending permission metadata remains in the shared
-    // `permission_meta` map after disconnection. The run itself is cancelled,
-    // so resolving it via REST returns 410 Gone. Stale entries are cleaned up
-    // lazily on next access. A future improvement would decouple run lifetime
-    // from WebSocket lifetime to enable true cross-connection pause/resume.
     // Loop exited — stop the keepalive pinger for this connection.
     ping_handle.abort();
+    // Flush the close handshake even if another sender still holds this sink.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        tx.lock().await.close().await
+    })
+    .await;
     // Connection closed — remove this Tx from the shared session's broadcast
     // list so we don't keep trying to send to a dead peer.
     if let Some(ref sid) = shared_sid {
         state.session_hub.disconnect(sid, &tx).await;
     }
+}
+
+async fn launch_run(
+    state: Arc<AppState>,
+    project: Arc<ProjectContext>,
+    project_transition: tokio::sync::OwnedMutexGuard<()>,
+    mut run_lease: super::session_hub::RunLease,
+    session_for_run: nonoclaw_engine::Session,
+    request: QueuedRun,
+    origin: Option<super::protocol::Tx>,
+) {
+    let session_id = session_for_run.id().to_string();
+    let feed = state.session_hub.feed(&session_id).await;
+    execute_run(
+        &state,
+        project,
+        project_transition,
+        &mut run_lease,
+        session_for_run,
+        request,
+        origin,
+        &feed,
+    )
+    .await;
+
+    feed.finish().await;
+    state
+        .pending_permissions
+        .lock()
+        .await
+        .retain(|(sid, _), _| sid != &session_id);
+    state
+        .permission_meta
+        .lock()
+        .await
+        .retain(|(sid, _), _| sid != &session_id);
+    state
+        .pending_questions
+        .lock()
+        .await
+        .retain(|(sid, _), _| sid != &session_id);
+    state
+        .question_meta
+        .lock()
+        .await
+        .retain(|(sid, _), _| sid != &session_id);
+    run_lease.finish().await;
+    state.session_hub.prune(&session_id).await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_run(
+    state: &AppState,
+    project: Arc<ProjectContext>,
+    project_transition: tokio::sync::OwnedMutexGuard<()>,
+    run_lease: &mut super::session_hub::RunLease,
+    session_for_run: nonoclaw_engine::Session,
+    request: QueuedRun,
+    origin: Option<super::protocol::Tx>,
+    feed: &super::live::RunFeed,
+) {
+    use super::live::send_msg;
+    let QueuedRun {
+        prompt,
+        model,
+        reasoning_effort,
+        harness_mode,
+        max_turns,
+        append_system_prompt,
+        arguments,
+        attachments,
+        ..
+    } = request;
+    let session_id = session_for_run.id().to_owned();
+    let session_snapshot = match session_for_run.snapshot().await {
+        Ok(snapshot) => snapshot,
+        Err(_) => {
+            drop(project_transition);
+            feed.send(safe_error(
+                ErrorCode::Storage,
+                "session snapshot is unavailable",
+                true,
+                "run",
+            ))
+            .await;
+            return;
+        }
+    };
+
+    let session_snapshot_wire = messages_loaded(
+        &session_id,
+        session_snapshot.clone(),
+        state.session_hub.cumulative_usage_json(&session_id).await,
+        history_redaction_enabled(project.config()),
+    );
+
+    let model_used = if let Some(m) = model.clone() {
+        m
+    } else {
+        state.active_model.lock().await.clone()
+    };
+
+    // Fork context: if the user typed /skill-name and the skill
+    // has context: "fork", execute it as an isolated sub-agent
+    // instead of injecting inline.
+    let fork_body: Option<String> = {
+        let mut mgr = project.skills_manager().write().unwrap();
+        // Extract skill name from prompt: "/name args..." -> "name"
+        let skill_name = prompt
+            .strip_prefix('/')
+            .and_then(|rest| rest.split_whitespace().next())
+            .unwrap_or("");
+        if !skill_name.is_empty() {
+            if let Some(skill) = mgr.get_skill(skill_name) {
+                if skill.context.as_deref() == Some("fork") {
+                    mgr.activate_slash_command(skill_name);
+                    let args = arguments.as_deref().unwrap_or("");
+                    let sid = &session_id;
+                    let body = substitute_arguments(
+                        &skill.body,
+                        args,
+                        &skill.argument_names,
+                        Some(&skill.source),
+                        Some(sid),
+                    );
+                    tracing::info!(name = skill_name, "executing skill in fork context");
+                    Some(body)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    // If executing in fork context: run as a fresh sub-engine.
+    if let Some(body) = fork_body {
+        let qr: Arc<dyn QuestionResolver> = Arc::new(WsQuestionResolver {
+            pending: Arc::clone(&state.pending_questions),
+            meta: Arc::clone(&state.question_meta),
+            tx: feed.clone(),
+            session_id: session_id.clone(),
+        });
+        let fork_opts = {
+            let mut o = build_options(
+                project.config(),
+                model_used.clone(),
+                None,
+                Some(body.clone()),
+                arguments.clone(),
+                None,
+                harness_mode,
+                feed.clone(),
+                Arc::clone(&state.pending_permissions),
+                *state.permission_mode.lock().await,
+                Arc::clone(project.skills_manager()),
+                Arc::clone(&state.background_registry),
+                Arc::clone(&state.permission_meta),
+                session_id.clone(),
+            );
+            o.max_turns = o.max_turns.min(20);
+            o.is_non_interactive = true;
+            o.question_resolver = Some(qr);
+            o
+        };
+        let fork_client = match project
+            .config()
+            .client_for(ClientPurpose::Subagent, Some(&model_used))
+        {
+            Ok(client) => client,
+            Err(err) => {
+                tracing::warn!(model = %model_used, error = %err, "subagent client build failed");
+                drop(project_transition);
+
+                feed.send(ServerMsg::Error {
+                    error: model_client_error(
+                        project.config(),
+                        &model_used,
+                        &err,
+                        "build_subagent_client",
+                    ),
+                })
+                .await;
+                return;
+            }
+        };
+        let fork_limits = RunLimits {
+            max_turns: fork_opts.max_turns,
+            max_budget_usd: fork_opts.max_budget_usd,
+            context_window: None,
+            wall_time_limit_seconds: fork_opts.wall_time_limit_seconds,
+        };
+        let fork_engine = QueryEngine::new(
+            fork_client,
+            state.registry.clone(),
+            state.todos.clone(),
+            fork_opts,
+        );
+        let controller = RunController::new(
+            RunContext::new(
+                session_for_run.id(),
+                project.cwd().to_path_buf(),
+                model_used.clone(),
+                fork_limits,
+            )
+            .with_transport_redaction(history_redaction_enabled(project.config())),
+        );
+        if run_lease.set_controller(controller.clone()).await.is_err() {
+            drop(project_transition);
+
+            feed.send(safe_error(
+                ErrorCode::Internal,
+                "the reserved run slot was lost",
+                true,
+                "run_lease",
+            ))
+            .await;
+            return;
+        }
+        feed.start(
+            controller.context().run_id.clone(),
+            &session_id,
+            &prompt,
+            &session_snapshot_wire,
+            origin,
+        )
+        .await;
+        drop(project_transition);
+
+        let tx_for_fork_events = feed.clone();
+        let session_for_fork_events = session_for_run.clone();
+        let completion = controller
+            .start(
+                fork_engine,
+                MessageContent::from_text(&body),
+                move |sequenced| {
+                    let tx_for_fork_events = tx_for_fork_events.clone();
+                    let session_for_fork_events = session_for_fork_events.clone();
+                    async move {
+                        let message = event_message(&session_for_fork_events, sequenced).await;
+                        send_msg(&tx_for_fork_events, message).await;
+                    }
+                },
+            )
+            .wait()
+            .await;
+        let terminal = completion.terminal;
+        let revision = session_for_run
+            .snapshot()
+            .await
+            .map(|snapshot| snapshot.revision)
+            .unwrap_or_default();
+        let (protocol_version, run_id, session_id, session_revision, sequence, timestamp_ms) =
+            terminal_fields(&terminal, revision);
+        match terminal.status {
+            RunTerminalStatus::Done => {
+                if let Some(result) = terminal.result {
+                    send_msg(
+                        feed,
+                        ServerMsg::Done {
+                            protocol_version,
+                            run_id,
+                            session_id,
+                            session_revision,
+                            sequence,
+                            timestamp_ms,
+                            text: result.text,
+                            usage: serde_json::to_value(
+                                nonoclaw_api::normalize_usage_to_anthropic_shape(
+                                    &result.usage,
+                                    result.api_format,
+                                ),
+                            )
+                            .unwrap_or_default(),
+                            turns: result.turns,
+                            stop_reason: result
+                                .stop_reason
+                                .as_ref()
+                                .map(|s| s.as_str().to_string()),
+                        },
+                    )
+                    .await;
+                } else {
+                    send_msg(
+                        feed,
+                        ServerMsg::RunError {
+                            protocol_version,
+                            run_id,
+                            session_id,
+                            session_revision,
+                            sequence,
+                            timestamp_ms,
+                            error: AppError::new(
+                                ErrorCode::Internal,
+                                "fork run completed without a result",
+                                false,
+                                "fork_run",
+                            )
+                            .with_trace_id(Uuid::new_v4().to_string()),
+                        },
+                    )
+                    .await;
+                }
+            }
+            RunTerminalStatus::Cancelled => {
+                send_msg(
+                    feed,
+                    ServerMsg::Done {
+                        protocol_version,
+                        run_id,
+                        session_id,
+                        session_revision,
+                        sequence,
+                        timestamp_ms,
+                        text: "Run cancelled.".into(),
+                        usage: serde_json::json!({}),
+                        turns: 0,
+                        stop_reason: Some("cancelled".into()),
+                    },
+                )
+                .await;
+            }
+            RunTerminalStatus::Error => {
+                send_msg(
+                    feed,
+                    ServerMsg::RunError {
+                        protocol_version,
+                        run_id,
+                        session_id,
+                        session_revision,
+                        sequence,
+                        timestamp_ms,
+                        error: AppError::new(
+                            ErrorCode::Internal,
+                            "fork execution failed",
+                            false,
+                            "fork_run",
+                        )
+                        .with_trace_id(Uuid::new_v4().to_string()),
+                    },
+                )
+                .await;
+            }
+        }
+
+        return;
+    }
+
+    let mut options = build_options(
+        project.config(),
+        model_used.clone(),
+        max_turns,
+        append_system_prompt.clone(),
+        arguments.clone(),
+        reasoning_effort.clone(),
+        harness_mode,
+        feed.clone(),
+        Arc::clone(&state.pending_permissions),
+        *state.permission_mode.lock().await,
+        Arc::clone(project.skills_manager()),
+        Arc::clone(&state.background_registry),
+        Arc::clone(&state.permission_meta),
+        session_id.clone(),
+    );
+
+    // Question resolver (per-run to avoid oneshot key clashes).
+    let qr: Arc<dyn QuestionResolver> = Arc::new(WsQuestionResolver {
+        pending: Arc::clone(&state.pending_questions),
+        meta: Arc::clone(&state.question_meta),
+        tx: feed.clone(),
+        session_id: session_id.clone(),
+    });
+    options.question_resolver = Some(qr);
+
+    // Resolve credentials/format from the same immutable
+    // snapshot. No process environment is changed when a Web
+    // session selects a different model.
+    let run_client = match project
+        .config()
+        .client_for(ClientPurpose::Conversation, Some(&model_used))
+    {
+        Ok(client) => client,
+        Err(err) => {
+            tracing::warn!(model = %model_used, error = %err, "resolved run client build failed");
+            drop(project_transition);
+
+            feed.send(ServerMsg::Error {
+                error: model_client_error(
+                    project.config(),
+                    &model_used,
+                    &err,
+                    "build_model_client",
+                ),
+            })
+            .await;
+            return;
+        }
+    };
+
+    let include_attachment_images = run_client
+        .capabilities_for_model(&model_used)
+        .status(nonoclaw_api::ProviderFeature::Images)
+        .is_supported();
+    let session_for_wire = session_for_run.clone();
+    let attachment_max_chars = nonoclaw_engine::ContextBudget::chars(
+        options.context_budget.attachment_tokens,
+        options.chars_per_token,
+    );
+    let engine = QueryEngine::with_session(
+        run_client,
+        state.registry.clone(),
+        state.todos.clone(),
+        options,
+        session_for_run,
+        session_snapshot,
+    );
+
+    // Text extraction/OCR is always included. Raw image blocks
+    // are added only when the selected provider accepts them
+    // and the real encoded payload fits the attachment budget.
+    let enriched = enrich_prompt_with_attachments(
+        &prompt,
+        &attachments,
+        project.upload_dir(),
+        include_attachment_images,
+        attachment_max_chars,
+    );
+    let controller = RunController::new(
+        engine
+            .run_context(project.cwd().to_path_buf())
+            .with_transport_redaction(history_redaction_enabled(project.config())),
+    );
+    if run_lease.set_controller(controller.clone()).await.is_err() {
+        drop(project_transition);
+
+        feed.send(safe_error(
+            ErrorCode::Internal,
+            "the reserved run slot was lost",
+            true,
+            "run_lease",
+        ))
+        .await;
+        return;
+    }
+    feed.start(
+        controller.context().run_id.clone(),
+        &session_id,
+        &prompt,
+        &session_snapshot_wire,
+        origin,
+    )
+    .await;
+    drop(project_transition);
+
+    tracing::debug!(
+        "starting engine run (attachments: {})",
+        attachments.as_ref().map(|a| a.len()).unwrap_or(0)
+    );
+    let tx_for_events = feed.clone();
+    let session_for_events = session_for_wire.clone();
+    let completion = controller
+        .start(engine, enriched, move |sequenced| {
+            let tx_for_events = tx_for_events.clone();
+            let session_for_events = session_for_events.clone();
+            async move {
+                tracing::debug!(
+                    run_id = %sequenced.run_id,
+                    sequence = sequenced.sequence,
+                    "engine event emitted (payload omitted)"
+                );
+                let message = event_message(&session_for_events, sequenced).await;
+                send_msg(&tx_for_events, message).await;
+            }
+        })
+        .wait()
+        .await;
+
+    let terminal = completion.terminal;
+    let revision = session_for_wire
+        .snapshot()
+        .await
+        .map(|snapshot| snapshot.revision)
+        .unwrap_or_default();
+    // Level-1 RL label: persist the terminal outcome + heuristic reward.
+    {
+        let (status, detail, turns) = match (&terminal.status, &terminal.reason) {
+            (RunTerminalStatus::Done, reason) => {
+                let turns = terminal.result.as_ref().map(|r| r.turns).unwrap_or(0);
+                let detail = match reason {
+                    nonoclaw_engine::RunFinishReason::Completed { detail } => detail.clone(),
+                    other => format!("{other:?}"),
+                };
+                ("done", detail, turns)
+            }
+            (RunTerminalStatus::Cancelled, reason) => {
+                let detail = match reason {
+                    nonoclaw_engine::RunFinishReason::Cancelled { reason } => reason.clone(),
+                    other => format!("{other:?}"),
+                };
+                ("cancelled", detail, 0)
+            }
+            (RunTerminalStatus::Error, reason) => {
+                let detail = match reason {
+                    nonoclaw_engine::RunFinishReason::Error { message, .. } => {
+                        nonoclaw_core::redact_text(message)
+                    }
+                    other => format!("{other:?}"),
+                };
+                ("error", detail, 0)
+            }
+        };
+        let (reward, detail) = nonoclaw_engine::jev_reward::run_reward_with_jev(
+            status,
+            &detail,
+            turns,
+            &nonoclaw_engine::session::RewardSignals::default(),
+        )
+        .await;
+        if let Err(e) = session_for_wire
+            .write_run_outcome(
+                &terminal.run_id,
+                status,
+                reward,
+                turns,
+                &detail,
+                &terminal.usage(),
+                terminal.api_format().label(),
+            )
+            .await
+        {
+            tracing::warn!(error = %e, "failed to persist run outcome");
+        }
+    }
+    let (protocol_version, run_id, session_id, session_revision, sequence, timestamp_ms) =
+        terminal_fields(&terminal, revision);
+    match terminal.status {
+        RunTerminalStatus::Done => {
+            let Some(r) = terminal.result else {
+                send_msg(
+                    feed,
+                    ServerMsg::RunError {
+                        protocol_version,
+                        run_id,
+                        session_id,
+                        session_revision,
+                        sequence,
+                        timestamp_ms,
+                        error: AppError::new(
+                            ErrorCode::Internal,
+                            "run completed without a result",
+                            false,
+                            "run",
+                        )
+                        .with_trace_id(Uuid::new_v4().to_string()),
+                    },
+                )
+                .await;
+
+                return;
+            };
+            tracing::info!(
+                turns = r.turns,
+                text_len = r.text.len(),
+                "engine run complete"
+            );
+            // Accumulate real API token usage for the session so
+            // the frontend can restore it after a page refresh.
+            state
+                .session_hub
+                .accumulate_usage(&session_id, &r.usage, r.api_format)
+                .await;
+            // Incrementally refresh the session vector index
+            // (fingerprints make unchanged files a no-op).
+            {
+                let cwd = project.cwd().to_path_buf();
+                tokio::task::spawn_blocking(move || {
+                    let root = nonoclaw_engine::session::home_root();
+                    let Some(dir) = root.map(|r| {
+                        r.join("projects")
+                            .join(
+                                cwd.to_string_lossy()
+                                    .trim_start_matches('/')
+                                    .replace('/', "-"),
+                            )
+                            .join("sessions")
+                    }) else {
+                        return;
+                    };
+                    if dir.is_dir() {
+                        nonoclaw_tools::session_index::build_index(&cwd, &dir);
+                    }
+                });
+            }
+            let msg = ServerMsg::Done {
+                protocol_version,
+                run_id,
+                session_id,
+                session_revision,
+                sequence,
+                timestamp_ms,
+                text: r.text,
+                usage: serde_json::to_value(nonoclaw_api::normalize_usage_to_anthropic_shape(
+                    &r.usage,
+                    r.api_format,
+                ))
+                .unwrap_or_default(),
+                turns: r.turns,
+                stop_reason: r.stop_reason.as_ref().map(|s| s.as_str().to_string()),
+            };
+            send_msg(feed, msg).await;
+
+            // Refresh project context: git status / files may
+            // have changed after the run.
+            let current_model = state.active_model.lock().await.clone();
+            let info = state
+                .project_service
+                .snapshot_for(Arc::clone(&project), &current_model)
+                .await;
+            send_msg(feed, ServerMsg::ProjectInfo { info }).await;
+
+            // Push a refreshed session list so newly-persisted
+            // sessions appear in the picker immediately.
+            send_msg(
+                feed,
+                ServerMsg::SessionList {
+                    sessions: list_sessions_wire_for(
+                        state.session_service.clone(),
+                        project.cwd().to_path_buf(),
+                    )
+                    .await,
+                },
+            )
+            .await;
+        }
+        RunTerminalStatus::Cancelled => {
+            send_msg(
+                feed,
+                ServerMsg::Done {
+                    protocol_version,
+                    run_id,
+                    session_id,
+                    session_revision,
+                    sequence,
+                    timestamp_ms,
+                    text: "Run cancelled.".into(),
+                    usage: serde_json::json!({}),
+                    turns: 0,
+                    stop_reason: Some("cancelled".into()),
+                },
+            )
+            .await;
+        }
+        RunTerminalStatus::Error => {
+            let (reason_text, retryable, status) = match &terminal.reason {
+                nonoclaw_engine::RunFinishReason::Error {
+                    message,
+                    retryable,
+                    status,
+                } => (nonoclaw_core::redact_text(message), *retryable, *status),
+                other => (format!("{other:?}"), false, None),
+            };
+            tracing::error!(
+                run_id = %run_id,
+                retryable,
+                ?status,
+                reason = %reason_text,
+                "engine run failed"
+            );
+            let error_message = safe_provider_failure_message(&reason_text, status);
+            let error_code = if retryable || status.is_some() {
+                ErrorCode::ProviderUnavailable
+            } else {
+                ErrorCode::Internal
+            };
+            let mut app_error = AppError::new(error_code, error_message, retryable, "run");
+            if let Some(code) = status {
+                app_error = app_error.with_safe_details(serde_json::json!({ "status": code }));
+            }
+            send_msg(
+                feed,
+                ServerMsg::RunError {
+                    protocol_version,
+                    run_id,
+                    session_id,
+                    session_revision,
+                    sequence,
+                    timestamp_ms,
+                    error: app_error.with_trace_id(Uuid::new_v4().to_string()),
+                },
+            )
+            .await;
+        }
+    }
+}
+
+// One worker per nonempty queue. Register before checking availability so a
+// completion between the check and the await cannot strand a prompt.
+async fn drain_queue(state: Arc<AppState>, session: nonoclaw_engine::Session) {
+    let sid = session.id().to_owned();
+    let hub = &state.session_hub;
+    let notify = hub.drain_notify_for(&sid).await;
+    loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let guard = state.projects.lock_transition().await;
+        if hub.queue_len(&sid).await.is_none() {
+            break;
+        }
+        let Some((lease, run)) = hub.next_dispatchable(&sid).await else {
+            drop(guard);
+            notified.await;
+            continue;
+        };
+        let project = state.project();
+        if project.generation() != run.project_generation {
+            lease.finish().await;
+            continue;
+        }
+        tokio::spawn(launch_run(
+            state.clone(),
+            project,
+            guard,
+            lease,
+            session.clone(),
+            run,
+            None,
+        ));
+    }
+    hub.prune(&sid).await;
 }
 
 #[cfg(test)]

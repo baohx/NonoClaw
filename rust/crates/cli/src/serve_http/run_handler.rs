@@ -19,7 +19,8 @@ use nonoclaw_tools::tool::{QuestionFormat, QuestionRequest, QuestionResolver, Qu
 use tokio::sync::{oneshot, Mutex};
 use uuid::Uuid;
 
-use super::protocol::{send_msg, AttachmentRef, ServerMsg, Tx};
+use super::live::{send_msg, RunFeed as Tx};
+use super::protocol::{AttachmentRef, ServerMsg};
 use crate::attachments;
 
 pub(super) type PermissionMap =
@@ -75,7 +76,7 @@ impl QuestionResolver for WsQuestionResolver {
             send_msg(
                 &tx,
                 ServerMsg::QuestionRequired {
-                    request_id,
+                    request_id: request_id.clone(),
                     prompt: redact_text(&req.prompt),
                     options: req
                         .options
@@ -98,7 +99,9 @@ impl QuestionResolver for WsQuestionResolver {
                 },
             )
             .await;
-            receiver.await.unwrap_or_default()
+            let answer = receiver.await.unwrap_or_default();
+            tx.resolved(&request_id).await;
+            answer
         })
     }
 }
@@ -299,16 +302,18 @@ fn make_permission_resolver(
             send_msg(
                 &tx,
                 ServerMsg::PermissionRequired {
-                    request_id,
+                    request_id: request_id.clone(),
                     tool_name: request.tool_name,
                     message,
                     input,
                 },
             )
             .await;
-            receiver
+            let answer = receiver
                 .await
-                .unwrap_or_else(|_| PermissionDecision::deny("request cancelled"))
+                .unwrap_or_else(|_| PermissionDecision::deny("request cancelled"));
+            tx.resolved(&request_id).await;
+            answer
         })
     })
 }

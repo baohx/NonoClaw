@@ -192,6 +192,15 @@ pub(super) enum SyncStatus {
 #[allow(clippy::large_enum_variant)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum ServerMsg {
+    RunAttached {
+        session_id: String,
+        run_id: String,
+        prompt: Option<String>,
+        truncated: bool,
+    },
+    PromptResolved {
+        request_id: String,
+    },
     Event {
         #[serde(flatten)]
         envelope: EventEnvelope,

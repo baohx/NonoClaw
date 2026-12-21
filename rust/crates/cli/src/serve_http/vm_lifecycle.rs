@@ -42,6 +42,16 @@ impl VmLifecycle {
         force: bool,
     ) -> anyhow::Result<tokio::sync::OwnedMutexGuard<()>> {
         let transition = state.projects.lock_transition().await;
+        self.shutdown_locked(state, stop, force, transition).await
+    }
+
+    async fn shutdown_locked(
+        &self,
+        state: &AppState,
+        stop: &CancellationToken,
+        force: bool,
+        transition: tokio::sync::OwnedMutexGuard<()>,
+    ) -> anyhow::Result<tokio::sync::OwnedMutexGuard<()>> {
         if let Err(count) = state
             .session_hub
             .cancel_all_runs_and_wait("server shutdown")
@@ -120,7 +130,9 @@ pub(super) async fn wait_for_shutdown(
         // A blocked stdin read must not keep Tokio alive after SIGTERM.
         std::thread::spawn(move || {
             for line in std::io::stdin().lines().map_while(Result::ok) {
-                if matches!(line.as_str(), "quit" | "force") && tx.blocking_send(line).is_err() {
+                if matches!(line.as_str(), "quit" | "force" | "close")
+                    && tx.blocking_send(line).is_err()
+                {
                     break;
                 }
             }
@@ -141,7 +153,16 @@ pub(super) async fn wait_for_shutdown(
             } => Some("quit".into()),
         };
         let force = failed && command.as_deref() == Some("force");
-        match state.vm_lifecycle.shutdown(state, stop, force).await {
+        let guard = state.projects.lock_transition().await;
+        if command.as_deref() == Some("close") && state.session_hub.outstanding_count().await > 0 {
+            println!("NONOCLAW_BACKGROUND");
+            continue;
+        }
+        match state
+            .vm_lifecycle
+            .shutdown_locked(state, stop, force, guard)
+            .await
+        {
             Ok(guard) => return Ok(guard),
             Err(error) => {
                 tracing::error!(%error, "VM sync failed, shutdown cancelled");
