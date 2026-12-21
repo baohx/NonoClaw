@@ -127,7 +127,7 @@ export default function VmGitManager({ git, onAction }: Props) {
             <div className="vm-branch-row">
               <span>{view.distance ? `相对 origin/${view.branch}　领先 ${view.distance[0]} · 落后 ${view.distance[1]}` : "尚无同名远端记录"}</span>
               <button disabled={!view.remote || view.remote === "不支持的 origin 地址"}
-                onClick={() => run({ kind: "fetch", version: view.version })}>获取远端</button>
+                onClick={() => run({ kind: "fetch", version: view.version, remote: view.remote })}>获取远端</button>
             </div>
             <p>获取只更新远端记录。快进使用上次获取的同名分支，不产生合并提交。</p>
             {view.files.length > 0 && <p className="vm-git-error">请先提交全部变更，或使用下方储藏保存改动。</p>}
@@ -193,7 +193,7 @@ export default function VmGitManager({ git, onAction }: Props) {
           <p>仅推送已提交的历史，未提交的工作文件不会上传。</p>
           <footer>
             <button onClick={() => setConfirm(false)}>取消</button>
-            <button className="primary" onClick={() => run({ kind: "push", version: view.version })}>确认推送</button>
+            <button className="primary" onClick={() => run({ kind: "push", version: view.version, remote: view.remote, branch: view.branch, sha: view.head })}>确认推送</button>
           </footer>
         </>}
       </fieldset>

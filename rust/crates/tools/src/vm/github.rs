@@ -1,0 +1,724 @@
+//! A private SSH reverse forward per guest (reads) or confirmed panel operation.
+//! Git runs in the guest. Only this process authenticates upstream requests.
+use super::{
+    backend::{self, VmInstance},
+    git_action::Action,
+    github_api,
+    github_wire::{self, Grant},
+    ssh,
+};
+use anyhow::{anyhow, ensure, Result};
+use regex::Regex;
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+fn repo(url: &str) -> Option<String> {
+    let path = url
+        .strip_prefix("https://github.com/")
+        .or_else(|| url.strip_prefix("git@github.com:"))?;
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let (owner, name) = path.split_once('/')?;
+    if !Regex::new(r"\A[A-Za-z0-9][A-Za-z0-9-]{0,38}\z")
+        .unwrap()
+        .is_match(owner)
+        || !Regex::new(r"\A[A-Za-z0-9_.-]{1,100}\z")
+            .unwrap()
+            .is_match(name)
+        || matches!(name, "." | "..")
+    {
+        return None;
+    }
+    Some(path.to_ascii_lowercase())
+}
+
+// Only read literal values. Do not run host Git, expand includes or follow
+// symlinks supplied by a workspace.
+fn config(path: &Path, section: &str, key: &str) -> Option<String> {
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.is_file() || meta.len() > 1024 * 1024 {
+        return None;
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut active = false;
+    let mut value = None;
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            active = line.eq_ignore_ascii_case(section);
+            continue;
+        }
+        if !active {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            if k.trim().eq_ignore_ascii_case(key) {
+                if value.is_some() {
+                    return None;
+                }
+                value = Some(v.trim().trim_matches('"').to_owned());
+            }
+        }
+    }
+    value
+}
+
+fn local(cwd: &Path, section: &str, key: &str) -> Option<String> {
+    let dir = cwd.join(".git");
+    if !dir.symlink_metadata().ok()?.is_dir() {
+        return None;
+    }
+    config(&dir.join("config"), section, key)
+}
+
+#[cfg(unix)]
+fn binding_path(cwd: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = cwd.metadata().ok()?;
+    let birth = meta
+        .created()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .unwrap_or_default();
+    Some(backend::vm_root(cwd).join("default").join(format!(
+        "github-{}-{}-{}",
+        meta.dev(),
+        meta.ino(),
+        birth.as_nanos()
+    )))
+}
+
+#[cfg(unix)]
+fn bound(cwd: &Path) -> Option<String> {
+    // A host repository always supersedes guest-only bindings, even when
+    // its origin was removed or became invalid.
+    if cwd.join(".git").symlink_metadata().is_ok() {
+        return repo(&local(cwd, "[remote \"origin\"]", "url")?);
+    }
+    repo(&std::fs::read_to_string(binding_path(cwd)?).ok()?)
+}
+
+#[cfg(unix)]
+mod unix {
+    use super::*;
+    use axum::{
+        body::{to_bytes, Body},
+        http::{Request, Response, StatusCode},
+    };
+    use hyper::body::Incoming;
+    use hyper_util::rt::TokioIo;
+    use std::{
+        collections::HashMap,
+        convert::Infallible,
+        process::Stdio,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, LazyLock,
+        },
+    };
+    use tokio::{
+        io::{AsyncBufReadExt, BufReader},
+        net::UnixListener,
+        process::{Child, Command},
+        sync::Mutex,
+        task::JoinSet,
+        time::timeout,
+    };
+
+    const READ_PORT: u16 = 39471;
+    const PANEL_PORT: u16 = 39472;
+    const LOGIN: &str = "请在宿主机使用 gh auth login 登录 github.com，再重试";
+    static ACTIVE: LazyLock<Mutex<HashMap<PathBuf, Bridge>>> = LazyLock::new(Default::default);
+
+    #[derive(Clone)]
+    enum Access {
+        Git(Grant),
+        Api(Action),
+    }
+
+    #[async_trait::async_trait]
+    trait Credentials: Send + Sync {
+        // A GitHub App provider can mint a repository-scoped installation token
+        // for exactly this grant, without changing the guest or its protocol.
+        async fn token(&self, repository: &str, access: &Access) -> Result<String>;
+    }
+    fn enabled() -> bool {
+        std::env::var("NONOCLAW_VM_GITHUB_AUTH").as_deref() != Ok("off")
+    }
+    fn provider() -> Box<dyn Credentials> {
+        Box::new(HostGh)
+    }
+    struct HostGh;
+    async fn gh(args: &[&str]) -> Result<String> {
+        let output = timeout(
+            Duration::from_secs(12),
+            Command::new("gh")
+                .args(args)
+                .current_dir("/")
+                .env("GH_PROMPT_DISABLED", "1")
+                .env_remove("GH_DEBUG")
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| anyhow!(LOGIN))?;
+        ensure!(output.status.success(), LOGIN);
+        Ok(String::from_utf8(output.stdout)
+            .map_err(|_| anyhow!(LOGIN))?
+            .trim()
+            .into())
+    }
+    #[async_trait::async_trait]
+    impl Credentials for HostGh {
+        async fn token(&self, _: &str, _: &Access) -> Result<String> {
+            let token = gh(&["auth", "token", "--hostname", "github.com"]).await?;
+            ensure!(
+                !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()),
+                LOGIN
+            );
+            Ok(token)
+        }
+    }
+
+    struct Broker {
+        project: Option<PathBuf>,
+        name: String,
+        access: Access,
+        provider: Box<dyn Credentials>,
+        client: reqwest::Client,
+        verified: AtomicBool,
+        used: AtomicBool,
+    }
+    impl Broker {
+        async fn forward(&self, request: Request<Incoming>) -> Result<Response<Body>, StatusCode> {
+            use StatusCode as S;
+            if self
+                .project
+                .as_ref()
+                .is_some_and(|cwd| bound(cwd).as_deref() != Some(&self.name))
+            {
+                return Err(S::FORBIDDEN);
+            }
+            let (parts, stream) = request.into_parts();
+            let method = parts.method.as_str();
+            let path = parts.uri.path_and_query().ok_or(S::BAD_REQUEST)?.as_str();
+            let is_api = matches!(self.access, Access::Api(_));
+            let limit = if is_api {
+                128 * 1024
+            } else if method == "GET" {
+                0
+            } else {
+                128 * 1024 * 1024
+            };
+            let bytes = to_bytes(Body::new(stream), limit)
+                .await
+                .map_err(|_| S::PAYLOAD_TOO_LARGE)?;
+            let mut write = false;
+            let (url, kind) = match &self.access {
+                Access::Git(grant) => {
+                    let suffix = path
+                        .strip_prefix(&format!("/{}", self.name))
+                        .map(|s| s.strip_prefix(".git").unwrap_or(s))
+                        .ok_or(S::FORBIDDEN)?;
+                    if method == "POST"
+                        && suffix == "/git-receive-pack"
+                        && matches!(grant, Grant::Push { .. })
+                        && bytes == b"0000"[..]
+                    {
+                        return Ok(Response::builder()
+                            .header("content-type", "application/x-git-receive-pack-result")
+                            .body(Body::empty())
+                            .unwrap());
+                    }
+                    let service = github_wire::authorize(grant, method, suffix, &bytes)
+                        .ok_or(S::FORBIDDEN)?;
+                    write = method == "POST" && service == "git-receive-pack";
+                    (
+                        format!("https://github.com/{}.git{suffix}", self.name),
+                        service,
+                    )
+                }
+                Access::Api(action) => {
+                    let prefix = format!("/repos/{}", self.name);
+                    let suffix = path
+                        .get(prefix.len()..)
+                        .filter(|_| path[..prefix.len()].eq_ignore_ascii_case(&prefix))
+                        .ok_or(S::FORBIDDEN)?;
+                    if !github_api::authorize(action, method, suffix, &bytes) {
+                        return Err(S::FORBIDDEN);
+                    }
+                    if method != "GET" {
+                        if !self.verified.load(Ordering::Acquire) {
+                            return Err(S::FORBIDDEN);
+                        }
+                        write = true;
+                    }
+                    (format!("https://api.github.com{prefix}{suffix}"), "api")
+                }
+            };
+            if write && self.used.swap(true, Ordering::AcqRel) {
+                return Err(S::FORBIDDEN);
+            }
+            let token = self
+                .provider
+                .token(&self.name, &self.access)
+                .await
+                .map_err(|_| S::UNAUTHORIZED)?;
+            let mut upstream = self.client.request(parts.method.clone(), url);
+            if is_api {
+                upstream = upstream
+                    .bearer_auth(token)
+                    .header("Accept", "application/vnd.github+json")
+                    .header("Content-Type", "application/json");
+            } else {
+                upstream = upstream.basic_auth("x-access-token", Some(token));
+                if parts
+                    .headers
+                    .get("git-protocol")
+                    .is_some_and(|v| v == "version=2")
+                {
+                    upstream = upstream.header("Git-Protocol", "version=2");
+                }
+                if method == "POST" {
+                    upstream =
+                        upstream.header("Content-Type", format!("application/x-{kind}-request"));
+                }
+            }
+            if let Some(enc) = parts.headers.get("content-encoding") {
+                if kind != "git-upload-pack" || enc != "gzip" {
+                    return Err(S::BAD_REQUEST);
+                }
+                upstream = upstream.header("Content-Encoding", "gzip");
+            }
+            if method != "GET" {
+                upstream = upstream.body(bytes);
+            }
+            let mut res = upstream.send().await.map_err(|_| S::BAD_GATEWAY)?;
+            if !res.status().is_success() {
+                return Err(if res.status().is_redirection() {
+                    S::BAD_GATEWAY
+                } else {
+                    res.status()
+                });
+            }
+            let mut response = Response::builder().status(res.status());
+            if is_api {
+                let mut data = Vec::new();
+                while let Some(chunk) = res.chunk().await.map_err(|_| S::BAD_GATEWAY)? {
+                    if data.len() + chunk.len() > 4 * 1024 * 1024 {
+                        return Err(S::BAD_GATEWAY);
+                    }
+                    data.extend_from_slice(&chunk);
+                }
+                if let Access::Api(action) = &self.access {
+                    if method == "GET" {
+                        self.verified.store(
+                            github_api::preflight_matches(action, &data),
+                            Ordering::Release,
+                        );
+                    }
+                }
+                return Ok(response
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(data))
+                    .unwrap());
+            }
+            let mime = format!(
+                "application/x-{kind}-{}",
+                if method == "GET" {
+                    "advertisement"
+                } else {
+                    "result"
+                }
+            );
+            if !res
+                .headers()
+                .get("content-type")
+                .is_some_and(|v| v == mime.as_str())
+            {
+                return Err(S::BAD_GATEWAY);
+            }
+            response = response.header("Content-Type", mime);
+            Ok(response
+                .body(Body::from_stream(res.bytes_stream()))
+                .unwrap())
+        }
+    }
+    async fn serve(listener: UnixListener, broker: Arc<Broker>, mut child: Child) {
+        let _keep_alive = child.stdin.take();
+        let mut jobs = JoinSet::new();
+        loop {
+            tokio::select! {
+                _=child.wait()=>break,
+                Some(_)=jobs.join_next()=>{},
+                stream=listener.accept(),if jobs.len()<4=>{
+                    let Ok((stream,_))=stream else {break};
+                    let b=broker.clone();
+                    jobs.spawn(async move{
+                        let svc=hyper::service::service_fn(move|req|{
+                            let b=b.clone();
+                            async move{Ok::<_,Infallible>(b.forward(req).await.unwrap_or_else(|s|Response::builder().status(s).body(Body::empty()).unwrap()))}
+                        });
+                        let _=timeout(Duration::from_secs(180),hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(stream),svc)).await;
+                    });
+                }
+            }
+        }
+    }
+
+    pub(crate) struct Bridge {
+        pub(crate) port: u16,
+        task: tokio::task::JoinHandle<()>,
+        _dir: tempfile::TempDir,
+        name: String,
+    }
+    impl Drop for Bridge {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn open(
+        cwd: &Path,
+        inst: &VmInstance,
+        name: String,
+        access: Access,
+        setup: Option<String>,
+        provider: Box<dyn Credentials>,
+    ) -> Result<Bridge> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::Builder::new()
+            .prefix("nc-gh-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")?;
+        let path = dir.path().join("git");
+        let listener = UnixListener::bind(&path)?;
+        let port = if setup.is_some() {
+            READ_PORT
+        } else {
+            PANEL_PORT
+        };
+        let mut child = Command::new("ssh")
+            .args([
+                "-F",
+                "/dev/null",
+                "-o",
+                "ExitOnForwardFailure=yes",
+                "-o",
+                "ServerAliveInterval=15",
+                "-o",
+                "ServerAliveCountMax=2",
+                "-o",
+                "ForwardAgent=no",
+                "-R",
+            ])
+            .arg(format!("127.0.0.1:{port}:{}", path.display()))
+            .args(ssh::base_ssh_args(cwd, inst))
+            .arg(format!(
+                "set -e; {} echo ready; exec cat >/dev/null",
+                setup.as_deref().unwrap_or_default()
+            ))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        let mut ready = String::new();
+        timeout(Duration::from_secs(15), reader.read_line(&mut ready)).await??;
+        ensure!(
+            ready.trim() == "ready",
+            "VM GitHub 通道未就绪，请检查 SSH 转发或重新启动 VM"
+        );
+        let broker = Broker {
+            name: name.clone(),
+            access,
+            project: setup.as_ref().map(|_| cwd.to_owned()),
+            provider,
+            client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .user_agent("NonoClaw-VM")
+                .timeout(Duration::from_secs(130))
+                .build()?,
+            verified: false.into(),
+            used: false.into(),
+        };
+        Ok(Bridge {
+            port,
+            task: tokio::spawn(serve(listener, Arc::new(broker), child)),
+            _dir: dir,
+            name,
+        })
+    }
+
+    async fn setup(cwd: &Path, name: &str) -> String {
+        let get = |key: &str| {
+            local(cwd, "[user]", key)
+                .or_else(|| {
+                    config(
+                        &nonoclaw_core::home_dir()?.join(".gitconfig"),
+                        "[user]",
+                        key,
+                    )
+                })
+                .filter(|v| {
+                    v.len() <= 256
+                        && !v.is_empty()
+                        && !v.contains(['<', '>'])
+                        && !v.chars().any(char::is_control)
+                })
+        };
+        let mut names = vec![name.to_owned()];
+        if let Some(raw) = local(cwd, "[remote \"origin\"]", "url")
+            .filter(|raw| repo(raw).as_deref() == Some(name))
+        {
+            let path = &raw.split_once("github.com").unwrap().1[1..];
+            names.push(path.strip_suffix(".git").unwrap_or(path).to_string());
+        }
+        let mut author = get("name");
+        let mut email = get("email");
+        if author.is_none() || email.is_none() {
+            if let Some(login) = gh(&["api", "--hostname", "github.com", "user", "--jq", ".login"])
+                .await
+                .ok()
+                .filter(|v| Regex::new("^[a-zA-Z0-9-]{1,39}$").unwrap().is_match(v))
+            {
+                email.get_or_insert_with(|| format!("{login}@users.noreply.github.com"));
+                author.get_or_insert(login);
+            }
+        }
+        let settings = serde_json::json!({
+            "name":author,
+            "email":email,
+            "repo":name,"names":names,"root":super::super::workspace::workspace_root(cwd),
+            "base":format!("http://127.0.0.1:{READ_PORT}/{name}")
+        });
+        let quote = |s: &str| s.replace('\'', "'\\''");
+        format!(
+            "python3 -I -c '{}' '{}'; ",
+            quote(include_str!("github_setup.py")),
+            quote(&settings.to_string())
+        )
+    }
+
+    fn key(cwd: &Path, inst: &VmInstance) -> PathBuf {
+        backend::instance_dir(cwd, &inst.name)
+    }
+
+    pub(crate) async fn ensure(cwd: &Path, inst: &VmInstance) -> bool {
+        if !enabled()
+            || !backend::vm_mode()
+            || backend::load_vm_settings().workspace_mode.as_deref() != Some("isolated")
+        {
+            stop(cwd, inst).await;
+            return false;
+        }
+        let Some(name) = bound(cwd) else {
+            stop(cwd, inst).await;
+            return false;
+        };
+        let mut active = ACTIVE.lock().await;
+        let key = key(cwd, inst);
+        if active
+            .get(&key)
+            .is_some_and(|b| b.name == name && !b.task.is_finished())
+        {
+            return false;
+        }
+        active.remove(&key);
+        let provider = provider();
+        if provider
+            .token(&name, &Access::Git(Grant::Read))
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        match open(
+            cwd,
+            inst,
+            name.clone(),
+            Access::Git(Grant::Read),
+            Some(setup(cwd, &name).await),
+            provider,
+        )
+        .await
+        {
+            Ok(bridge) => {
+                active.insert(key, bridge);
+                true
+            }
+            Err(_) => {
+                tracing::warn!("VM GitHub read bridge unavailable");
+                false
+            }
+        }
+    }
+    pub(crate) async fn stop(cwd: &Path, inst: &VmInstance) {
+        ACTIVE.lock().await.remove(&key(cwd, inst));
+    }
+
+    pub(crate) async fn for_action(
+        cwd: &Path,
+        inst: &VmInstance,
+        action: &Action,
+    ) -> Result<Option<Bridge>> {
+        if !enabled() {
+            return Ok(None);
+        }
+        let (remote, grant) = match action {
+            Action::Connect { remote, .. } | Action::Init { remote, .. } => {
+                if let (Some(current), Some(name)) = (bound(cwd), repo(remote)) {
+                    ensure!(
+                        current == name,
+                        "GitHub 仓库与本机项目绑定不一致，已拒绝授权"
+                    );
+                }
+                return Ok(None);
+            }
+            Action::Import { source, .. } => (source.as_str(), Access::Git(Grant::Read)),
+            Action::Fetch { remote, .. } => (remote.as_str(), Access::Git(Grant::Read)),
+            Action::Push {
+                remote,
+                branch,
+                sha,
+                ..
+            } => (
+                remote.as_str(),
+                Access::Git(Grant::Push {
+                    branch: branch.clone(),
+                    sha: sha.clone(),
+                }),
+            ),
+            Action::Advanced { op, args, .. } if op.starts_with("github_") => (
+                args["remote"].as_str().unwrap_or(""),
+                Access::Api(action.clone()),
+            ),
+            _ => return Ok(None),
+        };
+        let Some(name) = repo(remote) else {
+            return Ok(None);
+        };
+        if let Some(current) = bound(cwd) {
+            ensure!(
+                current == name,
+                "GitHub 仓库与本机项目绑定不一致，已拒绝授权"
+            )
+        }
+        let provider = provider();
+        provider.token(&name, &grant).await?;
+        open(cwd, inst, name, grant, None, provider).await.map(Some)
+    }
+
+    pub(crate) async fn remember(
+        cwd: &Path,
+        inst: &VmInstance,
+        action: &Action,
+        remote: &str,
+    ) -> bool {
+        if !enabled() {
+            return false;
+        }
+        let selected = match action {
+            Action::Init { remote, .. }
+            | Action::Connect { remote, .. }
+            | Action::Fetch { remote, .. }
+            | Action::Push { remote, .. } => remote,
+            Action::Import { source, remote, .. } => {
+                if remote.is_empty() {
+                    source
+                } else {
+                    remote
+                }
+            }
+            Action::Advanced { op, args, .. } if op.starts_with("github_") => {
+                args["remote"].as_str().unwrap_or("")
+            }
+            _ => return false,
+        };
+        let Some(name) = repo(selected) else {
+            return false;
+        };
+        if repo(remote).as_ref() != Some(&name) {
+            return false;
+        }
+        if bound(cwd).is_none() && !cwd.join(".git").exists() {
+            let Some(path) = binding_path(cwd) else {
+                return false;
+            };
+            if std::fs::write(path, selected).is_err() {
+                return false;
+            }
+        }
+        ensure(cwd, inst).await
+    }
+}
+#[cfg(unix)]
+pub(super) use unix::*;
+#[cfg(not(unix))]
+pub(super) struct Bridge {
+    pub port: u16,
+}
+#[cfg(not(unix))]
+pub(super) async fn ensure(_: &Path, _: &VmInstance) {}
+#[cfg(not(unix))]
+pub(super) async fn stop(_: &Path, _: &VmInstance) {}
+#[cfg(not(unix))]
+pub(super) async fn for_action(_: &Path, _: &VmInstance, _: &Action) -> Result<Option<Bridge>> {
+    Ok(None)
+}
+#[cfg(not(unix))]
+pub(super) async fn remember(_: &Path, _: &VmInstance, _: &Action, _: &str) -> bool {
+    false
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs::symlink};
+
+    #[test]
+    fn only_clean_github_urls_are_accepted() {
+        for url in ["git@github.com:Org/Repo.git", "https://github.com/org/repo"] {
+            assert_eq!(repo(url).as_deref(), Some("org/repo"));
+        }
+        for url in [
+            "https://token@github.com/org/repo",
+            "https://github.com/org/..",
+            "https://github.com/a/b?x",
+            "git@github.com.evil:a/b",
+            "https://github.com/org/repo/other",
+            "https://github.com/org/%2f",
+        ] {
+            assert!(repo(url).is_none());
+        }
+    }
+
+    #[test]
+    fn binding_follows_project_identity_and_origin_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        fs::create_dir(&root).unwrap();
+        let old = binding_path(&root).unwrap();
+        fs::rename(&root, dir.path().join("old")).unwrap();
+        fs::create_dir(&root).unwrap();
+        assert_ne!(old, binding_path(&root).unwrap());
+        let git = root.join(".git");
+        let config = git.join("config");
+        fs::create_dir(&git).unwrap();
+        let origin = "[remote \"origin\"]\n url = git@github.com:Org/Repo.git\n";
+        fs::write(&config, origin).unwrap();
+        assert_eq!(bound(&root).as_deref(), Some("org/repo"));
+        fs::write(&config, format!("{origin}{origin}")).unwrap();
+        assert!(bound(&root).is_none());
+        fs::rename(&config, dir.path().join("other")).unwrap();
+        assert!(bound(&root).is_none());
+        fs::write(dir.path().join("other"), origin).unwrap();
+        symlink(dir.path().join("other"), config).unwrap();
+        assert!(bound(&root).is_none());
+    }
+}

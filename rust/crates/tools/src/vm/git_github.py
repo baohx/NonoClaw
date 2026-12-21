@@ -17,15 +17,23 @@ def github_token():
 
 
 def github_request(token, path, method="GET", data=None):
-    conn = http.client.HTTPSConnection("api.github.com", timeout=20)
+    headers = {"Accept": "application/vnd.github+json", "Content-Type": "application/json",
+               "User-Agent": "NonoClaw-VM"}
+    if token is None:
+        port = os.environ["NONOCLAW_GITHUB_API"]
+        require(re.fullmatch(r"[0-9]{1,5}", port) and 0 < int(port) <= 65535,
+                "宿主机 GitHub 连接配置无效")
+        conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=30)
+    else:
+        headers["Authorization"] = "Bearer " + token
+        conn = http.client.HTTPSConnection("api.github.com", timeout=20)
     try:
-        conn.request(method, path, json.dumps(data) if data else None, {
-            "Authorization": "Bearer " + token, "Accept": "application/vnd.github+json",
-            "Content-Type": "application/json", "User-Agent": "NonoClaw-VM",
-        })
+        body = json.dumps(data, ensure_ascii=False, sort_keys=True,
+                          separators=(",", ":")).encode() if data is not None else None
+        conn.request(method, path, body, headers)
         response = conn.getresponse()
         if not 200 <= response.status < 300:
-            reason = {401: "请在 VM 重新登录", 403: "请检查权限、分支保护或速率限制",
+            reason = {401: "请在宿主机重新登录 GitHub" if token is None else "请在 VM 重新登录", 403: "请检查权限、分支保护或速率限制",
                       404: "请检查仓库、分支和访问权限", 405: "请检查合并条件与检查结果",
                       409: "提交已变更，请刷新", 422: "请检查参数、重复 PR 或自审限制"}
             raise ValueError(f"GitHub HTTP {response.status} · " +
@@ -45,10 +53,10 @@ def github_pr(pr):
 
 def github_action(op, args, view):
     remote = validate_remote(view["remote"])
-    require(not remote.startswith("/") and git("remote", "get-url", "--all", "origin") == remote,
+    require(not remote.startswith("/") and checked_origin() == remote,
             "请配置一致的 GitHub origin 地址")
     repo = re.split(r"github\.com[:/]", remote)[1].removesuffix(".git")
-    token = github_token()
+    token = None if "NONOCLAW_GITHUB_API" in os.environ else github_token()
 
     def api(path, method="GET", data=None):
         return github_request(token, "/repos/" + repo + path, method, data)
@@ -67,6 +75,9 @@ def github_action(op, args, view):
     if op == "github_create":
         base = text("base", 255)
         branch = view["branch"]
+        if token is None:
+            require(args.get("branch") == branch and args.get("sha") == view["head"],
+                    "源分支或提交已变更，请刷新确认")
         require(args.get("confirm") is True and branch and view["head"] and branch != base
                 and "refs/remotes/origin/" + base in view["refs"], "请确认源分支并获取目标分支")
         require(api("/git/ref/heads/" + quote(branch))["object"]["sha"] == view["head"],

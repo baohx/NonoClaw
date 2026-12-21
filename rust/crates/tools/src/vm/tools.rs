@@ -353,6 +353,7 @@ async fn start_instance(cwd: &Path, mut inst: VmInstance) -> Result<ToolResult> 
             inst.updated_at = chrono::Utc::now().timestamp();
             inst.state = VmState::Running;
             save_instance(cwd, &inst).map_err(|e| Error::Other(e.to_string()))?;
+            super::github::ensure(cwd, &inst).await;
             Ok(ToolResult::ok(format!(
                 "'{name}' started: ip={} ssh={}",
                 ssh::ssh_host_for(&inst),
@@ -419,6 +420,7 @@ pub async fn release_project_vms(cwd: &Path, force: bool) -> anyhow::Result<()> 
 }
 
 async fn retire_guest(cwd: &Path, inst: &VmInstance) -> Result<()> {
+    super::github::stop(cwd, inst).await;
     if supervisor_owned_by(cwd, &inst.name) {
         if super::backend::supervisor_process_up(cwd, inst) {
             if inst.state == VmState::Running {
@@ -446,6 +448,7 @@ async fn ensure_locked(cwd: &Path, name: &str, image: Option<String>) -> Result<
         }
     };
     if guest_ready_for_project(cwd, &inst) {
+        super::github::ensure(cwd, &inst).await;
         return Ok(inst);
     }
     retire_guest(cwd, &inst).await?;

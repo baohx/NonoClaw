@@ -29,13 +29,13 @@ export function VmGitGithub({ view, run }: Props) {
   function request(op: string, args: Record<string, unknown> = {}) {
     setPlan(undefined);
     setBody("");
-    void run({ kind: "advanced", version: view.version, op: "github_" + op, args });
+    void run({ kind: "advanced", version: view.version, op: "github_" + op, args: { ...args, remote: view.remote, branch: view.branch } });
   }
 
   if (!/^(https:\/\/github\.com\/|git@github\.com:)/.test(view.remote)) return null;
   return <details className="vm-branches">
     <summary>GitHub · 拉取请求</summary>
-    <p>{view.remote} · 使用 VM 内的 GitHub 身份</p>
+    <p>{view.remote} · 优先使用宿主机 GitHub 登录</p>
     {plan && (plan === "create" || pr) ? <>
       <strong>{plan === "create" ? `${draft ? "创建草稿" : "创建 PR"} · ${view.branch} → ${base}` :
         `#${pr?.number} · ${pr?.head} → ${pr?.base} · ${plan === "merge" ? method : event}`}</strong>
@@ -44,7 +44,7 @@ export function VmGitGithub({ view, run }: Props) {
       <footer>
         <button onClick={() => setPlan(undefined)}>取消</button>
         <button className="primary" onClick={() => request(plan, plan === "create" ?
-          { confirm: true, base, title, body: description, draft } :
+          { confirm: true, sha: view.head, base, title, body: description, draft } :
           { confirm: true, number: pr?.number, sha: pr?.sha, baseSha: pr?.baseSha, base: pr?.base,
             ...(plan === "merge" ? {method} : {body, event}) })}>
           {plan === "create" ? "确认创建" : plan === "merge" ? "确认合并 PR" : "确认发送审查"}

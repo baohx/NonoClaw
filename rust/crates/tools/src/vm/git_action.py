@@ -46,12 +46,14 @@ def branch_info():
 
 def fetch_origin(view):
     remote = validate_remote(view["remote"])
-    require(git("remote", "get-url", "--all", "origin") == remote, "请先核对 origin 获取和推送地址")
-    os.environ["GIT_ALLOW_PROTOCOL"] = "file" if remote.startswith("/") else "https:ssh"
+    require(checked_origin() == remote, "请先核对 origin 获取和推送地址")
+    via = transport_url(remote)
+    os.environ["GIT_ALLOW_PROTOCOL"] = "http" if via != remote else ("file" if remote.startswith("/") else "https:ssh")
+    target = via if via != remote else "origin"
     git("-c", "fetch.pruneTags=false", "fetch", "--atomic", "--no-tags", "--no-prune-tags",
         "--no-recurse-submodules", "--no-write-fetch-head", "--prune", "--refmap=",
-        "origin", "+refs/heads/*:refs/remotes/origin/*", timeout=100,
-        error="获取失败，请检查 VM 网络和 origin 权限")
+        target, "+refs/heads/*:refs/remotes/origin/*", timeout=100,
+        error="获取失败，请检查宿主机 gh 登录、网络和 origin 权限")
     return "已获取 origin 最新分支，工作文件未修改"
 
 
@@ -172,9 +174,8 @@ def inspect_repo():
             hashes[path] = fingerprint(path)
     remote = ""
     if "origin" in git("remote").splitlines():
-        remote = git("remote", "get-url", "--push", "--all", "origin")
         try:
-            validate_remote(remote)
+            remote = checked_origin(push=True)
         except ValueError:
             remote = "不支持的 origin 地址"
     view = dict(files=files, branch=branch[11:], head=head, remote=remote,
@@ -241,16 +242,20 @@ def push(view):
     require(sha and view["remote"], "请先提交并配置 origin")
     remote = validate_remote(view["remote"])
     ref = "refs/heads/" + view["branch"]
-    require(git("remote", "get-url", "--all", "origin") == remote
+    require(checked_origin() == remote
             and git("config", "--bool", "--get", "remote.origin.mirror", optional=True) != "true",
             "origin 地址不一致或启用了镜像推送，请在 VM 内检查")
-    os.environ["GIT_ALLOW_PROTOCOL"] = "file" if remote.startswith("/") else "https:ssh"
+    via = transport_url(remote)
+    os.environ["GIT_ALLOW_PROTOCOL"] = "http" if via != remote else ("file" if remote.startswith("/") else "https:ssh")
+    target = via if via != remote else "origin"
     git("-c", "push.followTags=false", "push", "--no-force", "--recurse-submodules=no",
-        "origin", sha + ":" + ref, timeout=100,
-        error="推送未确认，请检查 VM 凭证、网络及远端分支是否领先。请勿重复提交")
-    result = git("ls-remote", "--refs", "origin", ref, timeout=30,
+        target, sha + ":" + ref, timeout=100,
+        error="推送未确认，请检查宿主机 gh 登录、网络及远端分支是否领先。请勿重复提交")
+    result = git("ls-remote", "--refs", target, ref, timeout=30,
                  error="已执行推送，无法核实远端，请检查网络和远端历史")
     require(result == sha + "\t" + ref, "远端提交号未确认，请检查分支历史")
+    if target != "origin":
+        git("update-ref", "refs/remotes/origin/" + view["branch"], sha)
     if not git("config", "--get", "branch." + view["branch"] + ".remote", optional=True):
         git("branch", "--set-upstream-to=origin/" + view["branch"], "--", view["branch"],
             error="远端已核实，未能设置上游，请在 VM 里检查跟踪分支")
@@ -287,6 +292,9 @@ def execute(action):
         git("remote", "add", "origin", validate_remote(action["remote"]))
         return "已绑定 origin"
     if kind == "push":
+        if os.environ.get("NONOCLAW_GITHUB_API"):
+            require((action["branch"], action["sha"], action["remote"]) ==
+                    (view["branch"], view["head"], view["remote"]), "请刷新后重新确认推送目标")
         return push(view)
     staged = {f["path"] for f in view["files"] if f["x"] not in (" ", "?")}
     paths = sorted(staged) if kind == "commit" else action["paths"]

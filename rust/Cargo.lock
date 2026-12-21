@@ -1667,10 +1667,13 @@ version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "axum",
  "base64 0.22.1",
  "chrono",
  "futures",
  "glob",
+ "hyper",
+ "hyper-util",
  "landlock",
  "nonoclaw-api",
  "nonoclaw-core",

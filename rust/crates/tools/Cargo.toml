@@ -29,6 +29,9 @@ glob = { workspace = true }
 uuid = { workspace = true }
 serde_yaml = "0.9"
 reqwest = { workspace = true }
+axum = { workspace = true }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }

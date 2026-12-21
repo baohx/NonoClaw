@@ -455,13 +455,13 @@ export interface CommitInfo {
 export type GitAction =
   | { kind: "advanced"; version: string; op: string; args?: Record<string, unknown> }
   | { kind: "inspect" }
-  | { kind: "fetch"; version: string }
+  | { kind: "fetch"; version: string; remote: string }
   | { kind: "switch" | "create" | "advance"; version: string; target: string }
   | { kind: "merge"; version: string; target: string; name: string; email: string }
   | { kind: "connect"; version: string; remote: string }
   | { kind: "stage" | "unstage"; version: string; paths: string[] }
   | { kind: "commit"; partial?: boolean; version: string; message: string; name: string; email: string }
-  | { kind: "push"; version: string }
+  | { kind: "push"; version: string; remote: string; branch: string; sha: string }
   | { kind: "import"; preview?: boolean; expected?: string; source: string; branch: string; remote: string }
   | { kind: "init"; branch: string; remote: string };
 
