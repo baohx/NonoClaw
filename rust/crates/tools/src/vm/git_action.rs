@@ -20,6 +20,8 @@ pub enum Action {
     },
     Fetch {
         version: String,
+        #[serde(default)]
+        remote: String,
     },
     Create {
         version: String,
@@ -74,6 +76,12 @@ pub enum Action {
     },
     Push {
         version: String,
+        #[serde(default)]
+        remote: String,
+        #[serde(default)]
+        branch: String,
+        #[serde(default)]
+        sha: String,
     },
 }
 
@@ -164,16 +172,48 @@ async fn execute(cwd: &Path, action: Action, request_id: Option<String>) -> Resu
     let inst = backend::load_instance(cwd, "default")
         .filter(|i| backend::guest_ready_for_project(cwd, i))
         .context("当前项目的 VM 尚未就绪")?;
-    let mut payload = serde_json::to_value(&action)?;
+    sync::reconcile(cwd, &inst)
+        .await
+        .map_err(|err| anyhow::anyhow!("同步尚未完成，已停止 Git 操作。{err}"))?;
+    let mut result = run(cwd, &inst, &action, request_id).await?;
+    if result.ok && result.preview.is_none() {
+        if let Some(view) = &result.view {
+            if super::github::remember(cwd, &inst, &action, &view.remote).await {
+                // First-time setup can change the author fields in the version stamp.
+                let fresh = run(cwd, &inst, &Action::Inspect, None)
+                    .await
+                    .ok()
+                    .and_then(|r| r.view);
+                if let Some(mut fresh) = fresh {
+                    for key in ["github", "repo", "diff"] {
+                        if let Some(value) = view.extra.get(key) {
+                            fresh.extra[key] = value.clone();
+                        }
+                    }
+                    result.view = Some(fresh);
+                } else {
+                    result.view = None;
+                    result.message.push_str("，请刷新仓库状态");
+                }
+            }
+        }
+    }
+    Ok(result)
+}
+
+async fn run(
+    cwd: &Path,
+    inst: &backend::VmInstance,
+    action: &Action,
+    request_id: Option<String>,
+) -> Result<Outcome> {
+    let mut payload = serde_json::to_value(action)?;
     if let Some(id) = request_id {
         payload["request_id"] = serde_json::Value::String(id);
     }
     let mut data = serde_json::to_vec(&payload)?;
     ensure!(data.len() <= 128 * 1024, "请求过长，请减少选中文件");
     data.push(b'\n');
-    sync::reconcile(cwd, &inst)
-        .await
-        .map_err(|err| anyhow::anyhow!("同步尚未完成，已停止 Git 操作。{err}"))?;
     let bundle = if matches!(action,Action::Import{ref source,..} if source==".nonoclaw/import.bundle")
     {
         Some(tokio::fs::File::from_std(
@@ -198,10 +238,15 @@ async fn execute(cwd: &Path, action: Action, request_id: Option<String>) -> Resu
         include_str!("git_action.py")
     )
     .replace('\'', "'\\''");
+    let proxy = super::github::for_action(cwd, inst, action).await?;
+    let env = proxy
+        .as_ref()
+        .map(|bridge| format!("env NONOCLAW_GITHUB_API={} ", bridge.port))
+        .unwrap_or_default();
     let mut child = Command::new("ssh")
-        .args(ssh::base_ssh_args(cwd, &inst))
+        .args(ssh::base_ssh_args(cwd, inst))
         .arg(format!(
-            "cd '{root}' && test \"$(pwd -P)\" = '{root}' && exec python3 -I -c '{script}'"
+            "cd '{root}' && test \"$(pwd -P)\" = '{root}' && exec {env}python3 -I -c '{script}'"
         ))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -226,7 +271,7 @@ async fn execute(cwd: &Path, action: Action, request_id: Option<String>) -> Resu
                 ensure!(
                     !checked
                         && (matches!(action, Action::Stage { .. } | Action::Commit { .. })
-                            || matches!(&action, Action::Advanced { op, .. } if matches!(op.as_str(), "diff_preview" | "diff_stage" | "diff_unstage"))),
+                            || matches!(action, Action::Advanced { op, .. } if matches!(op.as_str(), "diff_preview" | "diff_stage" | "diff_unstage"))),
                     "VM 校验请求异常"
                 );
                 let dir = cwd.to_owned();
@@ -247,11 +292,11 @@ async fn execute(cwd: &Path, action: Action, request_id: Option<String>) -> Resu
                                 | Action::Switch { .. }
                                 | Action::Advance { .. }
                                 | Action::Merge { .. }
-                        ) || matches!(&action, Action::Advanced { op, .. } if matches!(op.as_str(),
+                        ) || matches!(action, Action::Advanced { op, .. } if matches!(op.as_str(),
                            "flow_apply" | "stash_save" | "stash_apply" | "diff_restore" | "diff_recover"))),
                     "无效的分支请求"
                 );
-                let lock = sync::lock_files(cwd, &inst, false)
+                let lock = sync::lock_files(cwd, inst, false)
                     .await?
                     .context("无法锁定同步目录")?;
                 if !checkout.is_empty() {
@@ -262,7 +307,7 @@ async fn execute(cwd: &Path, action: Action, request_id: Option<String>) -> Resu
                     let dir = cwd.to_owned();
                     tokio::task::spawn_blocking(move || verify(&dir, paths)).await??;
                 }
-                sync::begin_checkout(cwd, &inst, checkout)?;
+                sync::begin_checkout(cwd, inst, checkout)?;
                 checkout_lock = Some(lock);
                 writer
                     .as_mut()
@@ -277,7 +322,7 @@ async fn execute(cwd: &Path, action: Action, request_id: Option<String>) -> Resu
                 );
                 if let Some(lock) = checkout_lock.take() {
                     drop(lock);
-                    sync::reconcile(cwd, &inst).await.map_err(|err| {
+                    sync::reconcile(cwd, inst).await.map_err(|err| {
                         anyhow::anyhow!(
                             "VM 分支操作已执行，文件同步尚未完成，请核对后重新同步检查。{err}"
                         )

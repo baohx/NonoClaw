@@ -17,6 +17,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 schemars = { workspace = true }
 sha2 = "0.10"
+sha1 = "0.10"
 base64 = "0.22"
 tempfile = "3"
 thiserror = { workspace = true }
@@ -29,6 +30,9 @@ glob = { workspace = true }
 uuid = { workspace = true }
 serde_yaml = "0.9"
 reqwest = { workspace = true }
+axum = { workspace = true }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }

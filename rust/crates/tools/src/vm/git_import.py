@@ -31,6 +31,29 @@ def validate_remote(url):
     return url
 
 
+def transport_url(remote):
+    port = os.environ.get("NONOCLAW_GITHUB_API")
+    if not port or remote.startswith("/"):
+        return remote
+    validate_remote(remote)
+    repo = re.split(r"github\.com[:/]", remote)[1].removesuffix(".git").lower()
+    return f"http://127.0.0.1:{int(port)}/{repo}.git"
+
+
+def checked_origin(push=False):
+    key = "remote.origin.pushurl" if push else "remote.origin.url"
+    raw = git("config", "--get-all", key, optional=True) if push else git("config", "--get-all", key)
+    if push and not raw:
+        raw = git("config", "--get-all", "remote.origin.url")
+    validate_remote(raw)
+    actual = git("remote", "get-url", *(["--push"] if push else []), "--all", "origin")
+    if raw != actual:
+        repo = re.split(r"github\.com[:/]", raw)[-1].lower()
+        require(not raw.startswith("/") and actual == "http://127.0.0.1:39471/" + repo,
+                "VM Git 配置重写了远端地址")
+    return raw
+
+
 def _copy_bundle(source, dest):
     if not re.fullmatch(r"/(?:root|tmp)/[^/\x00\r\n]+\.bundle", source):
         raise ValueError("请指定 VM 的 /tmp/ 或 /root/ 下的 .bundle 文件")
@@ -96,10 +119,16 @@ def import_repo(action):
                     _copy_bundle(source, os.path.join(temp, "history.bundle"))
                     source = "./history.bundle"
                     run("bundle", "list-heads", source, error="无效的 Git bundle 文件")
+                elif os.environ.get("NONOCLAW_GITHUB_API"):
+                    source = transport_url(source)
+                    env["GIT_ALLOW_PROTOCOL"] = "http"
                 elif run("ls-remote", "--get-url", source).strip() != source.encode():
-                    raise ValueError("VM Git 配置重写了远端地址，已取消迁移")
+                    if source.startswith("https://github.com/"):
+                        env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+                    if run("ls-remote", "--get-url", source).strip() != source.encode():
+                        raise ValueError("VM Git 配置重写了远端地址，已取消迁移")
                 run("clone", "--no-local", "--template=", "--mirror" if bundle else "--bare", "--",
-                    source, metadata, error="无法导入，请检查完整 bundle 或 VM 的 GitHub 访问权限")
+                    source, metadata, error="无法导入，请检查完整 bundle 或宿主机 gh 登录及仓库权限")
                 run("config", "--remove-section", "remote.origin")
                 run("config", "core.bare", "false")
                 if branch:

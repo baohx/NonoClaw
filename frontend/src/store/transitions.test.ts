@@ -40,7 +40,7 @@ function connection(): ConnectionState {
   const state = connection();
   let refused = false;
   try {
-    enqueueClientMessage(state, { type: "git_action", cwd: "/one", action: { kind: "push", version: "old" } });
+    enqueueClientMessage(state, { type: "git_action", cwd: "/one", action: { kind: "push", version: "old", remote: "", branch: "main", sha: "old" } });
   } catch {
     refused = true;
   }
