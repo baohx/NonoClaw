@@ -7,7 +7,7 @@ interface Repo {
   modules: { path: string; sha: string; head: string }[];
 }
 
-export function VmGitRepo({ view, run }: { view: GitView; run: (action: GitAction) => Promise<void> }) {
+export function VmGitRepo({ view, native, run }: { view: GitView; native: boolean; run: (action: GitAction) => Promise<void> }) {
   const repo = view.extra?.repo as Repo | undefined;
   const [ref, setRef] = useState("");
   const [branch, setBranch] = useState("");
@@ -23,7 +23,7 @@ export function VmGitRepo({ view, run }: { view: GitView; run: (action: GitActio
   }
   return <details>
     <summary>工作树与子模块</summary>
-    <p>仅主工作树同步到宿主机。可在独立工作树中检出子模块，并在 VM 终端进入对应路径开发。</p>
+    <p>{!native && "仅主工作树同步到宿主机。"}可在独立工作树中检出子模块，并在 VM 终端进入对应路径开发。</p>
     <button onClick={() => send("repo_list")}>读取工作树</button>
     {repo && <>
       <div className="vm-git-file">

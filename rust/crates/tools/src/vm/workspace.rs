@@ -1,5 +1,5 @@
 //! Structured file operations executed inside the selected VM workspace.
-use crate::vm::{backend::load_vm_settings, ready_instance, ssh};
+use crate::vm::{backend, ready_instance, ssh};
 use nonoclaw_core::{Error, Result};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -24,7 +24,7 @@ pub(super) async fn prepare(
         None
     };
     let inst = ready_instance(cwd, name).await.map_err(unavailable)?;
-    if isolated {
+    if isolated && !backend::is_native(cwd) {
         super::sync::reconcile(cwd, &inst).await?;
     }
     Ok((inst, guard))
@@ -143,141 +143,137 @@ pub fn display_guest_search_output(cwd: &Path, output: &str, isolated: bool) -> 
         .collect::<Vec<_>>()
         .join("\n")
 }
-const PY: &str = r#"import binascii,fnmatch,hashlib,json,os,pathlib,re,subprocess,sys,time
-q=json.loads(bytes.fromhex(sys.argv[1]))
-def fail(s): print(json.dumps({'ok':False,'error':s})); sys.exit(0)
-if q.get('version') != 1: fail('unsupported VmWorkspace protocol version')
-def path(s):
- p=os.path.abspath(s); root=os.path.abspath('/workspace')
- if p != root and not p.startswith(root+os.sep): fail('path outside /workspace')
- return p
-def digest(b): return hashlib.sha256(b).hexdigest()
-def publish(p,data):
- if 'root' in q:
-  mode=os.stat(p,follow_symlinks=False).st_mode if os.path.exists(p) else 0o644
-  request(dict(op='apply',root=q['root'],exclude=q['exclude'],path=q['relative'],
-               expected=q['expected_hash'],data=base64.b64encode(data).decode(),mode=mode))
- else:
-  os.makedirs(os.path.dirname(p),exist_ok=True)
-  tmp=p+'.nonoclaw-tmp'; open(tmp,'wb').write(data); os.replace(tmp,p)
-def main():
- op=q.get('op'); p=path(q.get('path',''))
- if op=='read':
-  try: b=open(p,'rb').read()
-  except Exception as e: fail(str(e))
-  if b[:8000].find(b'\0')>=0: return {'ok':True,'binary':True,'path':p}
-  text=b.decode('utf-8','replace'); lines=text.splitlines(); start=max(0,int(q.get('offset',1))-1); limit=min(int(q.get('limit',2000)),2000)
-  out=[]
-  for i,line in list(enumerate(lines))[start:start+limit]: out.append(f'{i+1:>6}\t{line[:4000]}'+(f'…[{len(line)-4000} chars truncated]' if len(line)>4000 else ''))
-  return {'ok':True,'data':'\n'.join(out)+'\n' if out else ('<system-reminder>File exists but is empty: '+p+'</system-reminder>' if not text else ''),'hash':digest(b),'raw':text,'path':p}
- if op=='write':
-  data=bytes.fromhex(q.get('content',''))
-  try: publish(p,data)
-  except Exception as e: fail(f'write replace {p}: {e}')
-  return {'ok':True,'hash':digest(data),'bytes':len(data),'path':p}
- if op=='edit':
-  try: data=open(p,'rb').read(); text=data.decode('utf-8')
-  except Exception as e: fail(f'edit read {p}: {e}')
-  if q.get('expected_hash') and digest(data)!=q['expected_hash']: fail('file changed since it was read')
-  old=q.get('old_string',''); new=q.get('new_string','')
-  if q.get('line_index') is not None:
-   lines=text.splitlines(True); i=int(q['line_index'])
-   if i < 0 or i >= len(lines): fail('hash_line did not identify a current line')
-   lines[i]=new+('\\n' if lines[i].endswith('\\n') else ''); result=''.join(lines)
-  else:
-   n=text.count(old)
-   if n==0: fail('old_string not found')
-   if n>1 and not q.get('replace_all'): fail('old_string is not unique')
-   result=text.replace(old,new) if q.get('replace_all') else text.replace(old,new,1)
-  try:
-   out=result.encode(); publish(p,out)
-  except Exception as e: fail(f'edit replace {p}: {e}')
-  return {'ok':True,'hash':digest(out),'path':p}
- if op=='glob':
-  base=path(q.get('base','/workspace')); pattern=q.get('pattern','**/*'); rows=[]
-  for x in pathlib.Path(base).rglob('*'):
-   if x.is_file() and fnmatch.fnmatch(str(x.relative_to(base)),pattern): rows.append((x.stat().st_mtime,str(x)))
-  return {'ok':True,'paths':[x[1] for x in sorted(rows,reverse=True)]}
- if op=='grep':
-  args=['rg','--color','never','--no-heading']+q.get('args',[])+[q.get('pattern',''),path(q.get('base','/workspace'))]
-  r=subprocess.run(args,text=True,capture_output=True,timeout=120); return {'ok':True,'code':r.returncode,'data':r.stdout,'error':r.stderr}
- fail('unknown workspace operation')
-try: print(json.dumps(main() or {'ok':True}))
-except Exception as e: fail(str(e))
-"#;
 
-pub async fn run(cwd: &Path, request: Value, cancel: &CancellationToken) -> Result<Option<Value>> {
-    let settings = load_vm_settings();
-    if cfg!(test) {
-        return Ok(None);
+const PY: &str = include_str!("workspace.py");
+
+/// The host path is only an identity for native projects. Never resolve or
+/// probe relative paths there, even to remove a repeated project name.
+fn native_path(cwd: &Path, raw: &str) -> Result<String> {
+    use std::path::Component;
+    let root = workspace_root(cwd);
+    let path = Path::new(raw);
+    let relative = if path.is_absolute() {
+        path.strip_prefix(&root)
+            .or_else(|_| path.strip_prefix(cwd))
+            .map_err(|_| unavailable("path outside the current VM project"))?
+    } else {
+        path
+    };
+    let mut safe = PathBuf::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(p)
+                if p != ".git" && !p.to_string_lossy().starts_with(".nonoclaw-sync-") =>
+            {
+                safe.push(p)
+            }
+            Component::CurDir => (),
+            Component::ParentDir if safe.pop() => (),
+            _ => {
+                return Err(unavailable(
+                    "path outside the current VM project or reserved by Git",
+                ))
+            }
+        }
     }
-    if !settings.vm_mode() {
-        return Ok(None);
+    if crate::sensitive::sensitive_name(&safe) {
+        return Err(unavailable(
+            "VM file tools refuse paths that may contain credentials",
+        ));
     }
+    Ok(if safe.as_os_str().is_empty() {
+        root
+    } else {
+        Path::new(&root).join(safe).to_string_lossy().into_owned()
+    })
+}
+
+fn mapped_path(cwd: &Path, raw: &str, isolated_mode: bool, native: bool) -> Result<String> {
+    if native {
+        return native_path(cwd, raw);
+    }
+    let path = host_path_for_input(cwd, raw, isolated_mode);
+    let path = path.canonicalize().unwrap_or(path);
+    let relative = path
+        .strip_prefix(cwd)
+        .map_err(|_| unavailable("VM file tools only allow paths inside the current project"))?;
+    let root = if isolated_mode {
+        workspace_root(cwd)
+    } else {
+        WORKSPACE.to_string()
+    };
+    Ok(format!("{root}/{}", relative.display()))
+}
+
+pub fn project_path(cwd: &Path, raw: &str) -> Result<String> {
+    mapped_path(
+        cwd,
+        raw,
+        isolated(&backend::settings_for(cwd)),
+        backend::is_native(cwd),
+    )
+}
+
+pub async fn run(
+    cwd: &Path,
+    mut request: Value,
+    cancel: &CancellationToken,
+) -> Result<Option<Value>> {
+    let settings = backend::settings_for(cwd);
+    let native = backend::is_native(cwd);
     if cancel.is_cancelled() {
         return Err(Error::Cancelled);
     }
-    let mut request = request;
-    request["version"] = Value::from(1);
-    let root = workspace_root(cwd);
-    let relative = request["path"]
+    let isolated = native || isolated(&settings);
+    let key = match request["op"].as_str() {
+        Some("glob" | "grep") => "base",
+        Some("read" | "write" | "edit") => "path",
+        _ => return Err(unavailable("unknown workspace operation")),
+    };
+    let raw = request[key]
         .as_str()
-        .and_then(|path| path.strip_prefix(&format!("{root}/")))
+        .ok_or_else(|| unavailable("missing VM workspace path"))?;
+    // Validate the requested scope before either route, including local writes.
+    let path = mapped_path(cwd, raw, isolated, native)?;
+    if !native && (cfg!(test) || !settings.vm_mode()) {
+        return Ok(None);
+    }
+    let root = workspace_root(cwd);
+    let relative = path
+        .strip_prefix(&format!("{root}/"))
         .unwrap_or("")
         .to_owned();
-    let write =
-        isolated(&settings) && matches!(request["op"].as_str(), Some("write") | Some("edit"));
-    if write
+    request[key] = Value::String(path);
+    request["version"] = Value::from(1);
+    let sync_write =
+        isolated && !native && matches!(request["op"].as_str(), Some("write" | "edit"));
+    if sync_write
         && (relative.is_empty()
             || relative.split('/').any(|p| is_sync_excluded(p.as_ref()))
             || crate::sensitive::is_sensitive_path(&cwd.join(&relative)))
     {
         return Err(unavailable("file excluded from isolated workspace sync"));
     }
-    let (inst, _transfer) = prepare(cwd, "default", isolated(&settings)).await?;
-    if write {
+    let (inst, _transfer) = prepare(cwd, "default", isolated).await?;
+    if native || sync_write {
         request["root"] = Value::String(root);
         request["relative"] = Value::String(relative.clone());
-        request["exclude"] = serde_json::json!(SYNC_EXCLUDED_DIRS);
+        request["native"] = Value::Bool(native);
+        request["exclude"] = if native {
+            serde_json::json!([".git"])
+        } else {
+            serde_json::json!(SYNC_EXCLUDED_DIRS)
+        };
+    }
+    if sync_write {
         let expected = super::sync::expected(cwd, &inst, &relative)?;
         if !request["expected_hash"].is_null() && request["expected_hash"] != expected {
             return Err(unavailable("file changed since read"));
         }
         request["expected_hash"] = expected;
     }
-    let encoded = serde_json::to_vec(&request)
-        .map_err(|e| Error::Tool {
-            tool: "VmWorkspace".into(),
-            message: e.to_string(),
-        })?
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>();
-    let script = if request["root"].is_string() {
-        let helper = include_str!("sync_guest.py")
-            .split_once("if __name__ ==")
-            .unwrap()
-            .0;
-        format!("{helper}\n{PY}")
-    } else {
-        PY.to_owned()
-    };
-    let command = format!(
-        "python3 -I -c {} {}",
-        shell_quote(&script),
-        shell_quote(&encoded)
-    );
-    let (code, output) = ssh::exec(cwd, &inst, &command, 120)
-        .await
-        .map_err(unavailable)?;
-    if code != 0 {
-        return Err(unavailable(format!(
-            "VM workspace exited with code {code}: {output}"
-        )));
-    }
-    let value: Value = serde_json::from_str(output.trim())
-        .map_err(|e| unavailable(format!("invalid VM workspace response: {e}")))?;
-    if write {
+    let value = execute(cwd, &inst, &request, cancel).await?;
+    if sync_write {
         super::sync::reconcile(cwd, &inst).await?;
         if value["ok"] == true && value["hash"] != super::sync::expected(cwd, &inst, &relative)? {
             return Err(unavailable(
@@ -285,29 +281,64 @@ pub async fn run(cwd: &Path, request: Value, cancel: &CancellationToken) -> Resu
             ));
         }
     }
+    if value["ok"] != true {
+        return Err(unavailable(
+            value["error"]
+                .as_str()
+                .unwrap_or("VM file operation failed"),
+        ));
+    }
     Ok(Some(value))
 }
 
-pub fn project_path(cwd: &Path, raw: &str) -> Result<String> {
-    let isolated_mode = isolated(&load_vm_settings());
-    let path = host_path_for_input(cwd, raw, isolated_mode);
-    let path = path.canonicalize().unwrap_or(path);
-    if !path.starts_with(cwd) {
-        return Err(Error::Tool {
-            tool: "VmWorkspace".into(),
-            message: "VM file tools only allow paths inside the current project".into(),
-        });
-    }
-    let root = if isolated_mode {
-        workspace_root(cwd)
-    } else {
-        WORKSPACE.to_string()
+// Stream the request on stdin. File contents must never be part of the SSH
+// command line (visible in process listings and subject to argv size limits).
+async fn execute(
+    cwd: &Path,
+    inst: &super::VmInstance,
+    request: &Value,
+    cancel: &CancellationToken,
+) -> Result<Value> {
+    use std::{process::Stdio, time::Duration};
+    use tokio::{io::AsyncWriteExt, process::Command};
+    let helper = include_str!("sync_guest.py")
+        .split_once("if __name__ ==")
+        .unwrap()
+        .0;
+    let script = shell_quote(&format!("{helper}\n{PY}"));
+    let data = serde_json::to_vec(request).map_err(|e| unavailable(e.to_string()))?;
+    let run = async {
+        let mut child = Command::new("ssh")
+            .args(ssh::base_ssh_args(cwd, inst))
+            .arg(format!("python3 -I -c {script}"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut stdin = child.stdin.take().unwrap();
+        let (_, output) = tokio::try_join!(
+            async move { stdin.write_all(&data).await },
+            child.wait_with_output(),
+        )?;
+        Ok::<_, std::io::Error>(output)
     };
-    Ok(format!(
-        "{root}/{}",
-        path.strip_prefix(cwd).unwrap_or(Path::new(".")).display()
-    ))
+    let output = tokio::select! {
+        result = tokio::time::timeout(Duration::from_secs(120), run) =>
+            result.map_err(|_| unavailable("VM workspace timed out"))?.map_err(|e| unavailable(e.to_string()))?,
+        _ = cancel.cancelled() => return Err(Error::Cancelled),
+    };
+    if !output.status.success() {
+        return Err(unavailable(format!(
+            "VM workspace exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    serde_json::from_slice(&output.stdout)
+        .map_err(|e| unavailable(format!("invalid VM workspace response: {e}")))
 }
+
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
@@ -321,6 +352,39 @@ fn unavailable(message: impl Into<String>) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_paths_do_not_probe_the_host_or_strip_real_directory_names() {
+        let cwd = Path::new("/empty/anchor/sample");
+        for path in [
+            "./sample/src/main.rs",
+            "/workspace/sample/sample/src/main.rs",
+            "/empty/anchor/sample/sample/src/main.rs",
+            "sample/other/../src/main.rs",
+        ] {
+            assert_eq!(
+                native_path(cwd, path).unwrap(),
+                "/workspace/sample/sample/src/main.rs"
+            );
+        }
+        assert_eq!(native_path(cwd, ".").unwrap(), "/workspace/sample");
+        assert_eq!(
+            native_path(cwd, "node_modules/pkg/src").unwrap(),
+            "/workspace/sample/node_modules/pkg/src"
+        );
+        for path in [
+            "/etc/passwd",
+            "../file",
+            "/workspace/sample/../file",
+            ".git/config",
+            "sub/.ssh/authorized_keys",
+            "file.PEM",
+            "a/../.env.local",
+            "/workspace/sample2/README",
+        ] {
+            assert!(native_path(cwd, path).is_err(), "accepted {path}");
+        }
+    }
 
     #[test]
     fn isolated_guest_paths_are_project_relative_for_display() {

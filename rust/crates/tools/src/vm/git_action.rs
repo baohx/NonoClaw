@@ -177,32 +177,121 @@ enum Reply {
     Done(Outcome),
 }
 
-fn verify(root: &Path, check: BTreeMap<String, Option<String>>) -> Result<()> {
-    ensure!(!check.is_empty(), "请选择文件");
-    let sync_host::Scan { files, blocked, .. } = sync_host::scan(root)?;
-    for (path, expected) in check {
-        let valid = path.split('/').all(|p| {
-            !matches!(p, "" | "." | "..")
-                && !p.contains(['\\', ':', '\0'])
-                && !p.starts_with(".nonoclaw-sync-")
-                && !workspace::is_sync_excluded(p.as_ref())
+pub fn validate_native_source(source: &str, branch: &str) -> Result<()> {
+    if source.is_empty() {
+        ensure!(branch.is_empty(), "空工作区无需指定克隆分支");
+        return Ok(());
+    }
+    ensure!(
+        super::github::slug(source).is_some(),
+        "请使用不含凭证的 GitHub HTTPS 或 SSH 仓库地址"
+    );
+    ensure!(
+        branch.is_empty()
+            || (super::github_api::valid_branch(branch)
+                && !branch.starts_with('-')
+                && !branch.ends_with('.')
+                && !matches!(branch, "HEAD" | "@")),
+        "无效的 Git 分支名"
+    );
+    Ok(())
+}
+
+// Called under the instance lock before tools can see a newly created workspace.
+pub(super) async fn prepare_native(
+    cwd: &Path,
+    inst: &backend::VmInstance,
+    source: &str,
+    branch: &str,
+) -> Result<()> {
+    ensure!(backend::is_native(cwd), "需要 VM 原生工作区");
+    validate_native_source(source, branch)?;
+    let proxy = if let Some(slug) = super::github::slug(source) {
+        // Request a read-only transport. Never run the hybrid metadata import.
+        let read = Action::Fetch {
+            version: String::new(),
+            remote: format!("https://github.com/{slug}.git"),
+        };
+        super::github::for_action(cwd, inst, &read).await?
+    } else {
+        None
+    };
+    let script = concat!(
+        include_str!("git_import.py"),
+        "\n",
+        include_str!("native_git.py")
+    );
+    let args = serde_json::json!([workspace::workspace_root(cwd), source, branch]);
+    let command = format!(
+        "env NONOCLAW_GITHUB_API={} python3 -I -c '{}' '{}'",
+        proxy
+            .as_ref()
+            .map(|b| b.port.to_string())
+            .unwrap_or_default(),
+        script.replace('\'', "'\\''"),
+        args.to_string().replace('\'', "'\\''")
+    );
+    let (code, _) = ssh::exec(cwd, inst, &command, 210)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    if code != 0 {
+        #[cfg(unix)]
+        if let Some(reason) = proxy.as_ref().and_then(|bridge| bridge.remote_error()) {
+            anyhow::bail!("无法克隆 GitHub 仓库。{reason}");
+        }
+        anyhow::bail!(match code {
+            41 => "VM 工作区已存在或路径异常，已保留现有文件",
+            42 => "无法克隆 GitHub 仓库，请核对地址、分支、访问权限和 VM 网络",
+            43 => "克隆超时，请检查网络并重试",
+            _ => "无法准备 VM 工作区，请检查 VM 连接、磁盘和目录权限",
         });
+    }
+    #[cfg(unix)]
+    if !source.is_empty() {
+        super::github::save_publication(cwd, source)?;
+    }
+    Ok(())
+}
+
+// Native paths must never be resolved against the host's project record.
+fn allowed_path(host: Option<&Path>, path: &str) -> bool {
+    path.split('/').all(|p| {
+        !matches!(p, "" | "." | ".." | ".git")
+            && !p.contains(['\\', ':', '\0'])
+            && !p.starts_with(".nonoclaw-sync-")
+            && (host.is_none() || !workspace::is_sync_excluded(p.as_ref()))
+    }) && !match host {
+        Some(root) => crate::sensitive::is_sensitive_path(&root.join(path)),
+        None => crate::sensitive::sensitive_name(Path::new(path)),
+    }
+}
+
+fn verify(host: Option<&Path>, check: BTreeMap<String, Option<String>>) -> Result<()> {
+    ensure!(!check.is_empty(), "请选择文件");
+    let scan = host.map(sync_host::scan).transpose()?;
+    for (path, expected) in check {
         ensure!(
-            valid
-                && !crate::sensitive::is_sensitive_path(&root.join(&path))
-                && !blocked.iter().any(|b| Path::new(&path).starts_with(b)),
-            "所选文件包含敏感、排除或不支持的路径，无法安全同步"
+            allowed_path(host, &path),
+            "所选文件包含敏感、排除或不支持的路径"
         );
-        ensure!(
-            files.get(&path) == expected.as_ref(),
-            "宿主机文件与 VM 不一致，请重新同步检查"
-        );
+        if let Some(scan) = &scan {
+            ensure!(
+                !scan.blocked.iter().any(|b| Path::new(&path).starts_with(b))
+                    && scan.files.get(&path) == expected.as_ref(),
+                "宿主机文件与 VM 不一致，请重新同步检查"
+            );
+        }
     }
     Ok(())
 }
 
 async fn execute(cwd: &Path, action: Action, request_id: Option<String>) -> Result<Outcome> {
-    let settings = backend::load_vm_settings();
+    let settings = backend::settings_for(cwd);
+    let native = backend::is_native(cwd);
+    ensure!(
+        !native || !matches!(action, Action::Align | Action::Import { .. }),
+        "VM 原生工作区不支持宿主机对齐或导入历史，请在新建项目时克隆仓库"
+    );
     ensure!(
         settings.vm_mode() && settings.workspace_mode.as_deref() == Some("isolated"),
         "仅支持隔离 VM 工作区"
@@ -213,7 +302,11 @@ async fn execute(cwd: &Path, action: Action, request_id: Option<String>) -> Resu
         .filter(|i| backend::guest_ready_for_project(cwd, i))
         .context("当前项目的 VM 尚未就绪")?;
     if matches!(action, Action::AlignmentStatus) {
-        let last = super::align::last(cwd);
+        let last = if native {
+            None
+        } else {
+            super::align::last(cwd)
+        };
         return Ok(Outcome {
             ok: last.as_ref().is_none_or(|s| s.ok),
             message: last
@@ -224,6 +317,11 @@ async fn execute(cwd: &Path, action: Action, request_id: Option<String>) -> Resu
             github_missing: false,
         });
     }
+    let _lock = if native && !matches!(action, Action::PublishPreview { .. } | Action::Publish(_)) {
+        Some(super::migration::lock(cwd, &inst.name)?)
+    } else {
+        None
+    };
     let mut result = if matches!(action, Action::Align) {
         let status = super::align::run(cwd, &inst, true).await;
         let view = run(cwd, &inst, &Action::Inspect, None)
@@ -238,9 +336,11 @@ async fn execute(cwd: &Path, action: Action, request_id: Option<String>) -> Resu
             github_missing: false,
         }
     } else {
-        sync::reconcile(cwd, &inst)
-            .await
-            .map_err(|err| anyhow::anyhow!("同步尚未完成，已停止 Git 操作。{err}"))?;
+        if !native {
+            sync::reconcile(cwd, &inst)
+                .await
+                .map_err(|err| anyhow::anyhow!("同步尚未完成，已停止 Git 操作。{err}"))?;
+        }
         match &action {
             Action::PublishPreview { .. } | Action::Publish(_) => {
                 #[cfg(unix)]
@@ -302,8 +402,10 @@ async fn execute(cwd: &Path, action: Action, request_id: Option<String>) -> Resu
             if result.github_missing {
                 extra.insert("githubMissing".into(), true.into());
             }
-            if let Some(status) = super::align::last(cwd) {
-                extra.insert("hostAlignment".into(), serde_json::to_value(status)?);
+            if !native {
+                if let Some(status) = super::align::last(cwd) {
+                    extra.insert("hostAlignment".into(), serde_json::to_value(status)?);
+                }
             }
             #[cfg(unix)]
             {
@@ -325,6 +427,7 @@ async fn run(
     action: &Action,
     request_id: Option<String>,
 ) -> Result<Outcome> {
+    let host = (!backend::is_native(cwd)).then_some(cwd);
     let mut payload = serde_json::to_value(action)?;
     if let Some(id) = request_id {
         payload["request_id"] = serde_json::Value::String(id);
@@ -394,8 +497,8 @@ async fn run(
                             || matches!(action, Action::Advanced { op, .. } if matches!(op.as_str(), "diff_preview" | "diff_stage" | "diff_unstage"))),
                     "VM 校验请求异常"
                 );
-                let dir = cwd.to_owned();
-                tokio::task::spawn_blocking(move || verify(&dir, check)).await??;
+                let dir = host.map(Path::to_owned);
+                tokio::task::spawn_blocking(move || verify(dir.as_deref(), check)).await??;
                 writer
                     .as_mut()
                     .context("无效请求")?
@@ -405,7 +508,7 @@ async fn run(
             }
             Reply::Checkout { checkout } => {
                 ensure!(
-                    checkout_lock.is_none()
+                    !checked
                         && (matches!(
                             action,
                             Action::Create { .. }
@@ -416,19 +519,25 @@ async fn run(
                            "flow_apply" | "stash_save" | "stash_apply" | "diff_restore" | "diff_recover"))),
                     "无效的分支请求"
                 );
-                let lock = sync::lock_files(cwd, inst, false)
-                    .await?
-                    .context("无法锁定同步目录")?;
+                if host.is_some() {
+                    checkout_lock = Some(
+                        sync::lock_files(cwd, inst, false)
+                            .await?
+                            .context("无法锁定同步目录")?,
+                    );
+                }
                 if !checkout.is_empty() {
                     let paths = checkout
                         .iter()
                         .map(|(path, (hash, _, _))| (path.clone(), hash.clone()))
                         .collect();
-                    let dir = cwd.to_owned();
-                    tokio::task::spawn_blocking(move || verify(&dir, paths)).await??;
+                    let dir = host.map(Path::to_owned);
+                    tokio::task::spawn_blocking(move || verify(dir.as_deref(), paths)).await??;
                 }
-                sync::begin_checkout(cwd, inst, checkout)?;
-                checkout_lock = Some(lock);
+                if host.is_some() {
+                    sync::begin_checkout(cwd, inst, checkout)?;
+                }
+                checked = true;
                 writer
                     .as_mut()
                     .context("无效的分支确认")?
@@ -466,11 +575,7 @@ async fn run(
                 }
                 if let Some(flow) = result.view.as_mut().and_then(|v| v.extra.get_mut("flow")) {
                     if let Some(path) = flow.get("path").and_then(|p| p.as_str()) {
-                        if !path.split('/').all(|p| {
-                            !matches!(p, "" | "." | "..")
-                                && !workspace::is_sync_excluded(p.as_ref())
-                        }) || crate::sensitive::is_sensitive_path(&cwd.join(path))
-                        {
+                        if !allowed_path(host, path) {
                             flow["texts"] = serde_json::Value::Null;
                         }
                     }
@@ -509,11 +614,61 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     #[test]
+    fn native_sources_only_accept_github_and_optional_branches() {
+        assert!(validate_native_source("", "").is_ok());
+        assert!(validate_native_source("", "main").is_err());
+        let source = "https://github.com/Org/Repo";
+        assert!(validate_native_source(source, "").is_ok());
+        assert!(validate_native_source("git@github.com:Org/Repo.git", "feature/ui").is_ok());
+        for bad in [
+            "/root/host.git",
+            ".nonoclaw/import.bundle",
+            "https://token@github.com/Org/Repo",
+            "https://github.com/Org/Repo?token=test",
+            "git@github.com.evil:Org/Repo",
+        ] {
+            assert!(validate_native_source(bad, "").is_err(), "{bad}");
+        }
+        for bad in [
+            "--upload-pack",
+            "HEAD",
+            "main.",
+            "a..b",
+            "a\\b",
+            "a\nb",
+            "../other",
+            "a.lock",
+        ] {
+            assert!(validate_native_source(source, bad).is_err(), "{bad:?}");
+        }
+        assert!(serde_json::from_str::<Action>(
+            r#"{"kind":"stage","version":"v","paths":["file"],"native":true}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn native_checks_guest_paths_without_a_host_tree() {
+        let check = |p: &str| {
+            verify(
+                None,
+                BTreeMap::from([(p.to_string(), Some("guest".into()))]),
+            )
+        };
+        assert!(check("src/only-in-guest").is_ok());
+        assert!(check(".nonoclaw/artifacts/plan.md").is_ok());
+        for path in ["../unsafe", "/root", ".env", ".git/config", "a/.ssh/key"] {
+            assert!(check(path).is_err(), "{path}");
+        }
+    }
+
+    #[test]
     fn preflight_requires_matching_content_or_confirmed_deletion() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let check =
-            |p: &str, hash: Option<String>| verify(root, BTreeMap::from([(p.to_string(), hash)]));
+        let check = |p: &str, hash: Option<String>| {
+            verify(Some(root), BTreeMap::from([(p.to_string(), hash)]))
+        };
         let hash = Some(format!("{:x}", Sha256::digest(b"base")));
         std::fs::write(root.join("file"), "base").unwrap();
         assert!(check("file", hash.clone()).is_ok());

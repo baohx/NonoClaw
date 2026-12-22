@@ -30,6 +30,7 @@ mod github_cloud;
 mod github_publish;
 mod github_wire;
 mod migration;
+pub mod project;
 pub mod qemu;
 pub mod ssh;
 mod sync;
@@ -51,6 +52,7 @@ pub use tools::{
 pub use usage::ensure_user_vm_usage;
 
 pub fn validate_github_auth(cwd: &std::path::Path) -> anyhow::Result<()> {
+    project::validate_project_dir(cwd)?;
     #[cfg(unix)]
     github::validate(cwd)?;
     #[cfg(not(unix))]

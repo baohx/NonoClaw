@@ -14,15 +14,16 @@ const label = (ref: string) => ref.replace(/^refs\/heads\//, "本地 · ").repla
 
 type Props = {
   git: GitInfo;
+  native: boolean;
   onAction: (action: GitAction) => Promise<GitResult>;
 };
 
-export default function VmGitManager({ git, onAction }: Props) {
+export default function VmGitManager({ git, native, onAction }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [result, setResult] = useState<GitResult | null>(null);
   const [pending, setPending] = useState<GitAction["kind"] | null>(null);
   const busy = pending !== null;
-  const [mode, setMode] = useState<"init" | "import">("import");
+  const [mode, setMode] = useState<"init" | "import">(native ? "init" : "import");
   const [source, setSource] = useState("");
   const [branch, setBranch] = useState("");
   const [remote, setRemote] = useState("");
@@ -34,7 +35,7 @@ export default function VmGitManager({ git, onAction }: Props) {
   const [plan, setPlan] = useState<Plan | null>(null);
   const [partial, setPartial] = useState(false);
   const view = result?.view;
-  const alignment = view?.extra?.hostAlignment;
+  const alignment = !native && view?.extra?.hostAlignment;
   const cursorOrigin = view?.extra?.cursorOrigin;
   const app = cursorOrigin || view?.remote.startsWith("/") ? null : view?.extra?.githubApp;
   const github = /^(https:\/\/github\.com\/|git@github\.com:)/.test(view?.remote ?? "");
@@ -78,23 +79,24 @@ export default function VmGitManager({ git, onAction }: Props) {
         setPlan(null);
         setPreviewKey("");
         dialog.current?.showModal();
-        void run({ kind: git.state === "no_repo" ? "alignment_status" : "inspect" });
-      }}>{git.state === "no_repo" ? "导入 / 新建" : "管理"}</button>
+        if (git.state !== "no_repo") void run({ kind: "inspect" });
+        else if (!native) void run({ kind: "alignment_status" });
+      }}>{git.state === "no_repo" ? native ? "新建仓库" : "导入 / 新建" : "管理"}</button>
     <dialog ref={dialog} className="vm-git" aria-label="管理 VM Git"
       onKeyDown={e => e.stopPropagation()} onCancel={e => { if (busy) e.preventDefault(); }}>
       <header>
         <strong>VM Git</strong>
         <span>{view && `${view.branch || "分离 HEAD"} · ${view.head.slice(0, 10) || "尚无提交"}`}</span>
-        <button disabled={busy || !!plan || !!view?.extra?.flow}
-          onClick={() => { setPreviewKey(""); setPlan({ kind: "align" }); }}>与宿主机对齐</button>
-        {!setup && <button disabled={busy} onClick={() => run({ kind: "inspect" })}>同步检查</button>}
+        {!native && <button disabled={busy || !!plan || !!view?.extra?.flow}
+          onClick={() => { setPreviewKey(""); setPlan({ kind: "align" }); }}>与宿主机对齐</button>}
+        {!setup && <button disabled={busy} onClick={() => run({ kind: "inspect" })}>{native ? "检查仓库" : "同步检查"}</button>}
         <button disabled={busy} onClick={() => dialog.current?.close()}>关闭</button>
       </header>
       <p role="status" className={!busy && result?.ok === false ? "vm-git-error" : ""}>
         {pending === "align" ? "正在对齐 Git 历史并检查 VM 依赖，可能需要几分钟…"
           : pending === "publish_preview" ? "正在检查 GitHub 远端和当前分支的提交历史…"
           : pending === "publish" ? "正在发布并核对远端提交，请稍候…"
-          : busy ? "正在同步文件并处理请求…" : sanitizeBrowserText(result?.message ?? "")}
+          : busy ? native ? "正在处理 VM 仓库请求…" : "正在同步文件并处理请求…" : sanitizeBrowserText(result?.message ?? "")}
       </p>
       <fieldset disabled={busy}>
         {alignment && !busy && !plan && alignment.message !== result?.message && <details open={!alignment.ok}>
@@ -116,10 +118,10 @@ export default function VmGitManager({ git, onAction }: Props) {
           </footer>
         </>}
         {setup && !plan && <>
-          <div>
+          {!native && <div>
             <button aria-pressed={mode === "import"} onClick={() => setMode("import")}>已有仓库</button>
             <button aria-pressed={mode === "init"} onClick={() => setMode("init")}>新建仓库</button>
-          </div>
+          </div>}
           {mode === "import" && <>
             <p>导入历史会保留现有工作文件。宿主机当前分支有未推送的提交时，可直接选择「与宿主机对齐」。</p>
             <label>GitHub HTTPS / SSH 地址或 bundle 路径
@@ -146,7 +148,7 @@ export default function VmGitManager({ git, onAction }: Props) {
         {view && plan && "target" in plan && <>
           <strong>{actions[plan.kind]} · {plan.kind === "create" ? plan.target : label(plan.target)}</strong>
           <code>{view.branch} · {view.head.slice(0, 12)} → {plan.kind === "create" ? plan.target : view.refs[plan.target].slice(0, 12)}</code>
-          <p>操作将在 VM 执行，变更的文件会同步到宿主机。{plan.kind === "merge" && "分叉时会创建合并提交，有冲突则停止。"}</p>
+          <p>{native ? "操作只影响 VM 内的工作区。" : "操作将在 VM 执行，变更的文件会同步到宿主机。"}{plan.kind === "merge" && "分叉时会创建合并提交，有冲突则停止。"}</p>
           {plan.kind === "merge" && <>
             <input aria-label="合并作者" placeholder="作者姓名" value={name ?? view.name} onChange={e => setName(e.target.value)} />
             <input aria-label="合并邮箱" placeholder="作者邮箱" value={email ?? view.email} onChange={e => setEmail(e.target.value)} />
@@ -158,14 +160,14 @@ export default function VmGitManager({ git, onAction }: Props) {
               : { kind: plan.kind, target: plan.target, version: view.version })}>确认{actions[plan.kind]}</button>
           </footer>
         </>}
-        {view && !!view.extra?.flow && <VmGitFlow key={view.version} view={view} run={run} />}
+        {view && !!view.extra?.flow && <VmGitFlow key={view.version} native={native} view={view} run={run} />}
         {plan?.kind === "publish" && !busy && !view?.extra?.flow && <VmGitPublish
           view={view} preview={result?.ok ? view?.extra?.publish : undefined} requestedName={plan.name}
           cancel={() => setPlan(null)} run={run} />}
         {view && !view.extra?.flow && !plan && <>
           {publishButton && <footer>{publishButton}</footer>}
           {app && <p>GitHub App · {app.repository} · {app.pushBranch ? `仅允许推送到 ${app.pushBranch}` : "只读"}</p>}
-          {cursorOrigin && <p>Cursor Origin · 支持与宿主机对齐。面板暂不支持获取和推送，请在已登录 Cursor 的环境中操作。</p>}
+          {cursorOrigin && <p>Cursor Origin · {!native && "支持与宿主机对齐。"}面板暂不支持获取和推送，请在已登录 Cursor 的环境中操作。</p>}
           <details className="vm-branches">
             <summary>分支与远端 · {view.branch}</summary>
             <div className="vm-branch-row">
@@ -198,9 +200,9 @@ export default function VmGitManager({ git, onAction }: Props) {
                 onClick={() => setPlan({kind:"advance",target:"refs/remotes/origin/" + view.branch})}>快进当前分支</button>
             </div>
           </details>
-          <VmGitFlow key={view.version} view={view} run={run} />
-          <VmGitDiff view={view} run={run} />
-          <VmGitRepo view={view} run={run} />
+          <VmGitFlow key={view.version} native={native} view={view} run={run} />
+          <VmGitDiff native={native} view={view} run={run} />
+          <VmGitRepo native={native} view={view} run={run} />
           <VmGitGithub key={view.version+"-pr"} view={view} run={run} />
           <GitHistory view={view} />
           <strong>文件变更 · {view.files.length}　已暂存 · {staged.length}</strong>

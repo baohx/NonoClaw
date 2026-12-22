@@ -1,4 +1,16 @@
 {
+  "create_project": {
+    "type": "create_project",
+    "mode": "native",
+    "name": "demo",
+    "source": "https://github.com/octocat/demo.git",
+    "branch": "main"
+  },
+  "projects_list": {
+    "type": "projects_list",
+    "created_path": "/demo",
+    "projects": [{ "path": "/demo", "name": "demo", "mode": "native", "added_at": "" }]
+  },
   "event": {
     "type": "event",
     "protocol_version": 1,

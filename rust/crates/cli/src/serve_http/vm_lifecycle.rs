@@ -68,7 +68,7 @@ impl VmLifecycle {
             }
             tracing::error!(%error, "forced shutdown with incomplete VM cleanup");
             let dir = vm::backend::instance_dir(&state.cwd(), "default");
-            if dir.is_dir() {
+            if !vm::backend::is_native(&state.cwd()) && dir.is_dir() {
                 if let Err(err) = std::fs::File::options()
                     .create(true)
                     .append(true)
@@ -93,7 +93,7 @@ impl VmLifecycle {
                 if stop.is_cancelled() {
                     return;
                 }
-                match (active.as_ref(), vm::vm_mode()) {
+                match (active.as_ref(), vm::backend::vm_mode_for(&state.cwd())) {
                     (None, true) if !state.session_hub.has_active_runs().await => {
                         let cwd = state.projects.snapshot().cwd().to_owned();
                         vm::prewarm_default(&cwd).await;

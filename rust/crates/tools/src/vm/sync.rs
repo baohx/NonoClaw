@@ -457,6 +457,9 @@ async fn timed(cwd: &Path, inst: &VmInstance, background: bool) -> Result<()> {
 }
 
 pub(super) async fn reconcile(cwd: &Path, inst: &VmInstance) -> nonoclaw_core::Result<()> {
+    if backend::is_native(cwd) {
+        return Ok(());
+    }
     timed(cwd, inst, false)
         .await
         .map_err(|e| nonoclaw_core::Error::Tool {
@@ -467,10 +470,19 @@ pub(super) async fn reconcile(cwd: &Path, inst: &VmInstance) -> nonoclaw_core::R
 
 // Callers hold TRANSFER then VM_LIFECYCLE_LOCK until the guest stops.
 pub(super) async fn flush(cwd: &Path, inst: &VmInstance, force: bool) -> Result<()> {
+    if backend::is_native(cwd) {
+        if !force && backend::guest_running_for_project(cwd, inst) {
+            ensure!(
+                matches!(ssh::exec(cwd, inst, "sync", 15).await, Ok((0, _))),
+                "无法确认原生工作区已写入 VM 磁盘"
+            );
+        }
+        return Ok(());
+    }
     let dir = backend::instance_dir(cwd, &inst.name);
     let pending = dir.join("sync-pending");
     if !pending.try_exists()?
-        && (backend::load_vm_settings().workspace_mode.as_deref() != Some("isolated")
+        && (backend::settings_for(cwd).workspace_mode.as_deref() != Some("isolated")
             || (inst.name != "default" && !dir.join("sync-v2.json").try_exists()?))
     {
         return Ok(());
@@ -517,12 +529,15 @@ pub async fn desktop_sync(cwd: &Path) {
     if std::env::var("NONOCLAW_VM_GITHUB_AUTH").as_deref() == Ok("app") {
         super::github::ensure(cwd, &inst).await;
     }
+    if backend::is_native(cwd) {
+        return;
+    }
     let result = if backend::instance_dir(cwd, "default")
         .join("sync-pending")
         .exists()
     {
         flush(cwd, &inst, false).await
-    } else if backend::load_vm_settings().workspace_mode.as_deref() == Some("isolated") {
+    } else if backend::settings_for(cwd).workspace_mode.as_deref() == Some("isolated") {
         timed(cwd, &inst, true).await
     } else {
         return;
@@ -541,6 +556,9 @@ pub(super) fn expected(cwd: &Path, inst: &VmInstance, path: &str) -> nonoclaw_co
 }
 
 pub fn sync_conflicts(cwd: &Path) -> Option<Value> {
+    if backend::is_native(cwd) {
+        return None;
+    }
     let dir = backend::instance_dir(cwd, "default");
     let bytes = fs::read(dir.join("sync-v2.json")).ok()?;
     let state: State = serde_json::from_slice(&bytes).ok()?;

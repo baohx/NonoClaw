@@ -68,6 +68,9 @@ fn config(path: &Path, section: &str, key: &str) -> Option<String> {
 }
 
 pub(super) fn local(cwd: &Path, section: &str, key: &str) -> Option<String> {
+    if backend::is_native(cwd) {
+        return None;
+    }
     let dir = cwd.join(".git");
     if !dir.symlink_metadata().ok()?.is_dir() {
         return None;
@@ -121,7 +124,7 @@ pub(super) fn published_without_origin(cwd: &Path) -> Option<String> {
 #[cfg(unix)]
 pub(super) fn publication_origin(cwd: &Path) -> Result<Option<String>> {
     let dir = cwd.join(".git");
-    if !dir.try_exists()? && !dir.is_symlink() {
+    if backend::is_native(cwd) || (!dir.try_exists()? && !dir.is_symlink()) {
         return Ok(binding_path(cwd).and_then(|path| saved_url(&path)));
     }
     ensure!(
@@ -140,7 +143,7 @@ pub(super) fn save_publication(cwd: &Path, remote: &str) -> Result<()> {
         ensure!(repo(&current) == repo(remote), "项目绑定已变化，请重新检查");
         return Ok(());
     }
-    let path = if cwd.join(".git").try_exists()? {
+    let path = if !backend::is_native(cwd) && cwd.join(".git").try_exists()? {
         published_path(cwd)
     } else {
         binding_path(cwd)
@@ -154,7 +157,7 @@ pub(super) fn save_publication(cwd: &Path, remote: &str) -> Result<()> {
 
 #[cfg(unix)]
 pub(super) fn bound(cwd: &Path) -> Option<String> {
-    if cwd.join(".git").symlink_metadata().is_ok() {
+    if !backend::is_native(cwd) && cwd.join(".git").symlink_metadata().is_ok() {
         if let Some(url) = local(cwd, "[remote \"origin\"]", "url") {
             return repo(&url);
         }
@@ -229,9 +232,9 @@ mod unix {
 
     pub(crate) fn validate(cwd: &Path) -> Result<()> {
         if cloud(cwd)?.is_some() {
+            let settings = backend::settings_for(cwd);
             ensure!(
-                backend::vm_mode()
-                    && backend::load_vm_settings().workspace_mode.as_deref() == Some("isolated"),
+                settings.vm_mode() && settings.workspace_mode.as_deref() == Some("isolated"),
                 "GitHub App 需要隔离 VM 执行模式"
             );
         }
@@ -759,9 +762,10 @@ mod unix {
     }
 
     pub(crate) async fn ensure(cwd: &Path, inst: &VmInstance) -> bool {
+        let settings = backend::settings_for(cwd);
         if !enabled()
-            || !backend::vm_mode()
-            || backend::load_vm_settings().workspace_mode.as_deref() != Some("isolated")
+            || !settings.vm_mode()
+            || settings.workspace_mode.as_deref() != Some("isolated")
         {
             stop(cwd, inst).await;
             return false;
@@ -925,13 +929,12 @@ mod unix {
         if repo(remote).as_ref() != Some(&name) {
             return false;
         }
-        if matches!(cloud(cwd), Ok(None)) && bound(cwd).is_none() && !cwd.join(".git").exists() {
-            let Some(path) = binding_path(cwd) else {
-                return false;
-            };
-            if std::fs::write(path, selected).is_err() {
-                return false;
-            }
+        if matches!(cloud(cwd), Ok(None))
+            && bound(cwd).is_none()
+            && (backend::is_native(cwd) || !cwd.join(".git").exists())
+            && save_publication(cwd, selected).is_err()
+        {
+            return false;
         }
         if ensure(cwd, inst).await {
             return true;

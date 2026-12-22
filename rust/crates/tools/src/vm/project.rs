@@ -1,0 +1,336 @@
+//! Per-project execution policy. A native project's cwd is only an identity for
+//! sessions, permissions and the UI. Its default disk owns the only worktree.
+use super::{backend, git_action, VmInstance, VmSettings};
+use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+#[derive(Debug, Default, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProjectMode {
+    #[default]
+    Native,
+    Hybrid,
+    Local,
+    // Existing Firecracker/NFS projects only.
+    Shared,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "lowercase")]
+enum Workspace {
+    Initializing { source: String, branch: String },
+    Ready,
+}
+
+fn data_dir() -> Option<PathBuf> {
+    let root = nonoclaw_core::nonoclaw_data_dir()?;
+    let root = std::path::absolute(root).ok()?;
+    Some(root.canonicalize().unwrap_or(root))
+}
+
+fn canonical(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_owned())
+}
+
+fn valid_name(name: &str) -> bool {
+    name.len() <= 100
+        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
+}
+
+pub(super) fn native_root(cwd: &Path) -> Option<PathBuf> {
+    let base = data_dir()?;
+    let cwd = canonical(cwd);
+    let name = cwd
+        .strip_prefix(base.join("native-workspaces"))
+        .ok()?
+        .to_str()?;
+    valid_name(name).then(|| base.join("native-vms").join(name))
+}
+
+pub fn is_native(cwd: &Path) -> bool {
+    native_root(cwd).is_some()
+}
+
+fn state(root: &Path) -> Result<Workspace> {
+    Ok(serde_json::from_slice(
+        &fs::read(root.join("workspace.json"))
+            .context("native workspace metadata unavailable; refusing to create a replacement")?,
+    )?)
+}
+
+fn write_state(root: &Path, value: &Workspace) -> Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(root)?;
+    serde_json::to_writer(&mut file, value)?;
+    file.as_file().sync_all()?;
+    file.persist(root.join("workspace.json"))?;
+    #[cfg(unix)]
+    fs::File::open(root)?.sync_all()?;
+    Ok(())
+}
+
+// Store explicit host policy outside the project. A checkout must not be able
+// to opt into host execution by adding a settings file. Include directory
+// identity so replacing a directory doesn't silently transfer the policy.
+fn policy_path(base: &Path, cwd: &Path) -> PathBuf {
+    let mut hash = Sha256::new();
+    hash.update(cwd.as_os_str().as_encoded_bytes());
+    #[cfg(unix)]
+    if let Ok(meta) = cwd.metadata() {
+        use std::os::unix::fs::MetadataExt;
+        hash.update(meta.dev().to_le_bytes());
+        hash.update(meta.ino().to_le_bytes());
+        if let Ok(birth) = meta.created().and_then(|t| {
+            t.duration_since(std::time::UNIX_EPOCH)
+                .map_err(std::io::Error::other)
+        }) {
+            hash.update(birth.as_nanos().to_le_bytes());
+        }
+    }
+    base.join("project-modes")
+        .join(format!("{:x}.json", hash.finalize()))
+}
+
+pub fn settings_for(cwd: &Path) -> VmSettings {
+    let mut settings = backend::load_vm_settings();
+    let Some(base) = data_dir() else {
+        return settings;
+    };
+    let cwd = canonical(cwd);
+    let mode = if cwd.starts_with(base.join("native-workspaces")) {
+        ProjectMode::Native
+    } else {
+        match fs::read(policy_path(&base, &cwd)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return settings,
+            Ok(bytes) if matches!(serde_json::from_slice(&bytes), Ok(ProjectMode::Local)) => {
+                ProjectMode::Local
+            }
+            _ => ProjectMode::Hybrid,
+        }
+    };
+    settings.default_execution = Some(
+        if mode == ProjectMode::Local {
+            "host"
+        } else {
+            "vm"
+        }
+        .into(),
+    );
+    settings.workspace_mode = Some("isolated".into());
+    settings
+}
+
+pub fn vm_mode_for(cwd: &Path) -> bool {
+    settings_for(cwd).vm_mode()
+}
+
+pub fn project_mode(cwd: &Path) -> ProjectMode {
+    if is_native(cwd) {
+        return ProjectMode::Native;
+    }
+    let settings = settings_for(cwd);
+    if !settings.vm_mode() {
+        ProjectMode::Local
+    } else if settings.workspace_mode.as_deref() == Some("isolated") {
+        ProjectMode::Hybrid
+    } else {
+        ProjectMode::Shared
+    }
+}
+
+pub fn validate_project_dir(cwd: &Path) -> Result<()> {
+    if let Some(base) = data_dir() {
+        let cwd = canonical(cwd);
+        ensure!(
+            !cwd.starts_with(base.join("native-vms")),
+            "private VM storage is not a project"
+        );
+        if cwd.starts_with(base.join("native-workspaces")) {
+            let root = native_root(&cwd).context("invalid native workspace")?;
+            state(&root)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn create_project(
+    mode: ProjectMode,
+    name: &str,
+    path: &str,
+    source: &str,
+    branch: &str,
+) -> Result<PathBuf> {
+    let base = data_dir().context("NonoClaw data directory is unavailable")?;
+    fs::create_dir_all(&base)?;
+    if mode == ProjectMode::Native {
+        ensure!(
+            path.is_empty() && valid_name(name),
+            "请输入有效的项目名，首字符为字母或数字，可包含 . - _，最多 100 个字符"
+        );
+        git_action::validate_native_source(source, branch)?;
+        let parent = base.join("native-workspaces");
+        let vms = base.join("native-vms");
+        for dir in [&parent, &vms] {
+            fs::create_dir_all(dir)?;
+            ensure!(
+                dir.canonicalize()? == *dir,
+                "native workspace storage must not be a symbolic link"
+            );
+        }
+        let cwd = parent.join(name);
+        let root = vms.join(name);
+        fs::create_dir(&cwd).context("无法新建原生项目，请检查名称是否已经存在")?;
+        if let Err(e) = fs::create_dir(&root) {
+            let _ = fs::remove_dir(&cwd);
+            anyhow::bail!("无法创建 VM 存储，已有磁盘不会被覆盖: {e}");
+        }
+        if let Err(e) = write_state(
+            &root,
+            &Workspace::Initializing {
+                source: source.into(),
+                branch: branch.into(),
+            },
+        ) {
+            let _ = fs::remove_dir(&root);
+            let _ = fs::remove_dir(&cwd);
+            return Err(e);
+        }
+        return Ok(cwd);
+    }
+    ensure!(
+        mode != ProjectMode::Shared && source.is_empty() && branch.is_empty(),
+        "GitHub 克隆仅适用于 VM 原生项目"
+    );
+    let path = Path::new(path);
+    ensure!(path.is_absolute(), "请选择新目录的绝对路径");
+    let parent = path
+        .parent()
+        .context("missing project parent")?
+        .canonicalize()?;
+    let cwd = parent.join(path.file_name().context("missing project name")?);
+    ensure!(
+        !cwd.starts_with(&base),
+        "不能在 NonoClaw 管理目录下创建本地目录"
+    );
+    let dir = base.join("project-modes");
+    fs::create_dir_all(&dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer(&mut file, &mode)?;
+    file.as_file().sync_all()?;
+    fs::create_dir(&cwd).context("无法创建项目目录，请选择尚不存在的目录")?;
+    if let Err(e) = file.persist(policy_path(&base, &cwd)) {
+        let _ = fs::remove_dir(&cwd);
+        return Err(e.into());
+    }
+    Ok(cwd)
+}
+
+pub(super) fn allow_create(cwd: &Path) -> Result<()> {
+    if let Some(root) = native_root(cwd) {
+        ensure!(
+            matches!(state(&root)?, Workspace::Initializing { .. }),
+            "原生工作区磁盘或状态缺失，请从备份恢复，已阻止重新创建"
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn ready(cwd: &Path) -> bool {
+    native_root(cwd).is_none_or(|root| matches!(state(&root), Ok(Workspace::Ready)))
+}
+
+// Called under the lifecycle and on-disk VM locks. A failed clone remains
+// pending, never a usable (empty) workspace. A restart never resets HEAD.
+pub(super) async fn initialize(cwd: &Path, inst: &VmInstance) -> Result<()> {
+    let Some(root) = native_root(cwd) else {
+        return Ok(());
+    };
+    if let Workspace::Initializing { source, branch } = state(&root)? {
+        git_action::prepare_native(cwd, inst, &source, &branch).await?;
+        write_state(&root, &Workspace::Ready)?;
+    }
+    Ok(())
+}
+
+// Keep workspace operations and VM shutdown fenced through the SSH request.
+pub async fn native_files(
+    cwd: &Path,
+    target: Option<&str>,
+    skip: &[&str],
+    depth: u32,
+    limit: usize,
+) -> Result<String> {
+    ensure!(is_native(cwd), "requires a native workspace");
+    let (inst, _guard) = super::workspace::prepare(cwd, "default", true).await?;
+    let args = serde_json::to_string(&(
+        super::workspace::workspace_root(cwd),
+        target,
+        skip,
+        depth,
+        limit,
+    ))?;
+    let quote = |s: &str| s.replace('\'', "'\\''");
+    let cmd = format!(
+        "python3 -I -c '{}' '{}'",
+        quote(include_str!("native_tree.py")),
+        quote(&args)
+    );
+    let (status, out) = super::ssh::exec(cwd, &inst, &cmd, 20)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    ensure!(
+        status == 0,
+        "无法访问 VM 内的项目文件，请检查工作区和文件路径"
+    );
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_names_are_single_safe_components() {
+        for name in [
+            "",
+            ".",
+            "..",
+            "-opt",
+            "a/b",
+            "a\\b",
+            "x y",
+            &"a".repeat(101),
+        ] {
+            assert!(!valid_name(name));
+        }
+        assert!(valid_name("Hello.World-1_a"));
+    }
+
+    #[test]
+    fn initialization_state_is_durable_and_drops_the_source() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        assert!(state(root).is_err());
+        write_state(
+            root,
+            &Workspace::Initializing {
+                source: "repo".into(),
+                branch: "main".into(),
+            },
+        )
+        .unwrap();
+        assert!(matches!(state(root), Ok(Workspace::Initializing { .. })));
+        write_state(root, &Workspace::Ready).unwrap();
+        assert!(matches!(state(root), Ok(Workspace::Ready)));
+        assert!(!fs::read_to_string(root.join("workspace.json"))
+            .unwrap()
+            .contains("repo"));
+    }
+}

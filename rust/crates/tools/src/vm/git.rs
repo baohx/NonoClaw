@@ -226,7 +226,7 @@ async fn guest(cwd: &Path, patch: Option<&[&str]>) -> Option<(i32, String)> {
     let _life = backend::VM_LIFECYCLE_LOCK.lock().await;
     let inst = backend::load_instance(cwd, "default")
         .filter(|i| backend::guest_ready_for_project(cwd, i))?;
-    let isolated = backend::load_vm_settings().workspace_mode.as_deref() == Some("isolated");
+    let isolated = backend::settings_for(cwd).workspace_mode.as_deref() == Some("isolated");
     let root = if isolated {
         workspace::workspace_root(cwd)
     } else {
@@ -291,7 +291,11 @@ async fn read(cwd: &Path, source: &'static str) -> Option<Snapshot> {
 }
 
 pub async fn snapshot(cwd: &Path) -> Snapshot {
-    let source = if backend::vm_mode() { "vm" } else { "host" };
+    let source = if backend::vm_mode_for(cwd) {
+        "vm"
+    } else {
+        "host"
+    };
     timeout(Duration::from_secs(12), read(cwd, source))
         .await
         .ok()
@@ -316,7 +320,7 @@ pub async fn show(cwd: &Path, sha: &str) -> Option<String> {
         "--",
     ];
     let (code, output) = timeout(Duration::from_secs(12), async {
-        if backend::vm_mode() {
+        if backend::vm_mode_for(cwd) {
             guest(cwd, Some(&args)).await
         } else {
             run(local(cwd, &args), true).await

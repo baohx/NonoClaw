@@ -25,6 +25,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
+pub use super::project::{is_native, project_mode, settings_for, vm_mode_for, ProjectMode};
+
 /// Home of all VM instances for a project.
 ///
 /// Lives under the per-project NonoClaw data root, not `<cwd>/.nonoclaw/vm`:
@@ -32,7 +34,7 @@ use tokio::process::Command;
 /// state inside it would be readable/writable by every guest (conflict B).
 /// The key mirrors session storage so distinct cwd paths do not collide.
 pub fn vm_root(cwd: &Path) -> PathBuf {
-    project_key(cwd).join("vm")
+    super::project::native_root(cwd).unwrap_or_else(|| project_key(cwd).join("vm"))
 }
 
 /// Guest-visible files only (e.g. screenshots downloaded for the user).
@@ -164,6 +166,10 @@ pub fn workspace_bound_to(cwd: &Path, inst: &VmInstance) -> bool {
 }
 
 pub fn guest_ready_for_project(cwd: &Path, inst: &VmInstance) -> bool {
+    guest_running_for_project(cwd, inst) && super::project::ready(cwd)
+}
+
+pub fn guest_running_for_project(cwd: &Path, inst: &VmInstance) -> bool {
     inst.state == VmState::Running
         && workspace_bound_to(cwd, inst)
         && supervisor_owned_by(cwd, &inst.name)
@@ -179,7 +185,10 @@ pub fn instances_dir(cwd: &Path) -> PathBuf {
 pub fn instance_dir(cwd: &Path, name: &str) -> PathBuf {
     let private = vm_root(cwd).join(name);
     let legacy = legacy_instance_dir(cwd, name);
-    if !private.join("state.json").is_file() && legacy.join("state.json").is_file() {
+    if !is_native(cwd)
+        && !private.join("state.json").is_file()
+        && legacy.join("state.json").is_file()
+    {
         legacy
     } else {
         private
@@ -299,7 +308,7 @@ pub fn vm_mode() -> bool {
     load_vm_settings().vm_mode()
 }
 
-// All projects in one server share the operator's execution policy.
+// Legacy projects inherit operator defaults. Explicit policies use settings_for(cwd).
 static VM_SETTINGS: std::sync::OnceLock<VmSettings> = std::sync::OnceLock::new();
 
 pub fn configure_vm(mut settings: VmSettings) {
@@ -360,7 +369,10 @@ pub(super) fn supervisor_process_up(cwd: &Path, inst: &VmInstance) -> bool {
 /// Instance records as stored on disk, without liveness reconciliation.
 pub fn instances_on_disk(cwd: &Path) -> Vec<VmInstance> {
     let mut out = Vec::new();
-    let roots = [vm_root(cwd), vm_shared_root(cwd)];
+    let mut roots = vec![vm_root(cwd)];
+    if !is_native(cwd) {
+        roots.push(vm_shared_root(cwd));
+    }
     let mut seen = std::collections::HashSet::new();
     for root in roots {
         let Ok(entries) = fs::read_dir(&root) else {
@@ -412,6 +424,9 @@ pub fn save_instance(cwd: &Path, inst: &VmInstance) -> std::io::Result<()> {
 /// Move a stopped legacy instance out of the NFS-exported project tree.
 /// Running instances stay at their stable path so stop/SSH remain usable.
 pub fn migrate_legacy_instance(cwd: &Path, inst: &VmInstance) -> std::io::Result<()> {
+    if is_native(cwd) {
+        return Ok(());
+    }
     let legacy = legacy_instance_dir(cwd, &inst.name);
     let private = vm_root(cwd).join(&inst.name);
     if !legacy.join("state.json").is_file() {

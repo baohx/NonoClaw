@@ -15,10 +15,10 @@ use nonoclaw_core::{Error, PermissionDecision, Result};
 
 use super::backend::{
     backend_for, clear_supervisor_owner, foreign_guest_live, free_port, guest_ip_for,
-    guest_ready_for_project, instance_dir, instance_name_ok, instances_on_disk, load_instance,
-    load_vm_settings, migrate_legacy_instance, next_slot, save_instance, scan_instances,
-    supervisor_owned_by, vm_assets_dir, write_supervisor_owner, VmBackend, VmInstance, VmState,
-    VM_LIFECYCLE_LOCK,
+    guest_ready_for_project, guest_running_for_project, instance_dir, instance_name_ok,
+    instances_on_disk, is_native, load_instance, migrate_legacy_instance, next_slot, save_instance,
+    scan_instances, settings_for, supervisor_owned_by, vm_assets_dir, write_supervisor_owner,
+    VmBackend, VmInstance, VmState, VM_LIFECYCLE_LOCK,
 };
 use super::{migration, ssh};
 
@@ -99,7 +99,14 @@ across sessions. QEMU is the default (Linux KVM, macOS HVF). Firecracker is opti
         if !instance_name_ok(&name) {
             return Err(Error::Other("invalid VM name".into()));
         }
-        let _transfer = if action == "stop" {
+        if is_native(cwd)
+            && (name != "default" || action == "destroy" || input["image"].is_string())
+        {
+            return Err(Error::Other(
+                "原生项目仅使用持久化的 default VM，禁止销毁或替换其系统盘".into(),
+            ));
+        }
+        let _transfer = if action == "stop" || is_native(cwd) {
             Some(super::workspace::TRANSFER.lock().await)
         } else {
             None
@@ -179,7 +186,8 @@ across sessions. QEMU is the default (Linux KVM, macOS HVF). Firecracker is opti
             "start" => {
                 let inst = load_instance(cwd, &name)
                     .ok_or_else(|| Error::Other(format!("no VM instance named '{name}'")))?;
-                if guest_ready_for_project(cwd, &inst) {
+                if guest_running_for_project(cwd, &inst) {
+                    setup_workspace(cwd, &inst).await?;
                     return Ok(ToolResult::ok(format!("'{name}' already running")));
                 }
                 retire_guest(cwd, &inst).await?;
@@ -252,7 +260,8 @@ across sessions. QEMU is the default (Linux KVM, macOS HVF). Firecracker is opti
 /// the instance record and SSH key. Returns (instance dir, chosen backend).
 /// Shared by the `create` and `ensure` actions.
 fn create_instance(cwd: &Path, name: &str, image: Option<String>) -> Result<(PathBuf, VmBackend)> {
-    let settings = load_vm_settings();
+    super::project::allow_create(cwd).map_err(|e| Error::Other(e.to_string()))?;
+    let settings = settings_for(cwd);
     let backend = pick_backend(&settings);
     let slot = next_slot(cwd);
     let dir = instance_dir(cwd, name);
@@ -272,6 +281,12 @@ fn create_instance(cwd: &Path, name: &str, image: Option<String>) -> Result<(Pat
         std::fs::copy(&base, &staging).and_then(|_| std::fs::hard_link(&staging, &rootfs));
     let _ = std::fs::remove_file(&staging);
     publish.map_err(|e| {
+        if matches!(e.raw_os_error(), Some(28 | 122)) {
+            return Error::Other("创建 VM 磁盘失败，请检查宿主机存储空间及磁盘配额后重试".into());
+        }
+        if e.kind() == std::io::ErrorKind::NotFound {
+            return Error::Other("未找到 VM 基础镜像，请先构建镜像并检查 VM 资源目录".into());
+        }
         Error::Other(format!(
             "copy rootfs: {e} (expected at {}; run scripts/vm/build-image.sh)",
             base.display()
@@ -323,7 +338,7 @@ async fn start_instance(cwd: &Path, mut inst: VmInstance) -> Result<ToolResult> 
     inst.state = VmState::Stopped;
     migrate_legacy_instance(cwd, &inst)
         .map_err(|e| Error::Other(format!("migrate VM state: {e}")))?;
-    inst = migration::prepare(cwd, inst, pick_backend(&load_vm_settings())).await?;
+    inst = migration::prepare(cwd, inst, pick_backend(&settings_for(cwd))).await?;
     let bound = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
     inst.started_project = Some(bound.to_string_lossy().into_owned());
     inst.state = VmState::Starting;
@@ -353,7 +368,7 @@ async fn start_instance(cwd: &Path, mut inst: VmInstance) -> Result<ToolResult> 
             inst.updated_at = chrono::Utc::now().timestamp();
             inst.state = VmState::Running;
             save_instance(cwd, &inst).map_err(|e| Error::Other(e.to_string()))?;
-            super::github::ensure(cwd, &inst).await;
+            setup_workspace(cwd, &inst).await?;
             Ok(ToolResult::ok(format!(
                 "'{name}' started: ip={} ssh={}",
                 ssh::ssh_host_for(&inst),
@@ -379,13 +394,22 @@ async fn start_instance(cwd: &Path, mut inst: VmInstance) -> Result<ToolResult> 
     }
 }
 
+async fn setup_workspace(cwd: &Path, inst: &VmInstance) -> Result<()> {
+    super::project::initialize(cwd, inst)
+        .await
+        .map_err(|e| Error::Other(format!("{e:#}")))?;
+    super::github::ensure(cwd, inst).await;
+    Ok(())
+}
+
 pub async fn release_project_vms(cwd: &Path, force: bool) -> anyhow::Result<()> {
     let _transfer = super::workspace::TRANSFER.lock().await;
     let _guard = VM_LIFECYCLE_LOCK.lock().await;
     let mut guests = Vec::new();
     let records = instances_on_disk(cwd);
     if !force
-        && super::vm_mode()
+        && super::backend::vm_mode_for(cwd)
+        && !is_native(cwd)
         && instance_dir(cwd, "default")
             .join("sync-pending")
             .try_exists()?
@@ -447,8 +471,8 @@ async fn ensure_locked(cwd: &Path, name: &str, image: Option<String>) -> Result<
                 .ok_or_else(|| Error::Other(format!("VM {name:?} vanished after create")))?
         }
     };
-    if guest_ready_for_project(cwd, &inst) {
-        super::github::ensure(cwd, &inst).await;
+    if guest_running_for_project(cwd, &inst) {
+        setup_workspace(cwd, &inst).await?;
         return Ok(inst);
     }
     retire_guest(cwd, &inst).await?;
@@ -464,7 +488,7 @@ pub async fn ready_instance(cwd: &Path, name: &str) -> std::result::Result<VmIns
         return Err("invalid VM name".into());
     }
     let _guard = VM_LIFECYCLE_LOCK.lock().await;
-    if name == "default" && super::vm_mode() {
+    if name == "default" && super::backend::vm_mode_for(cwd) {
         return ensure_locked(cwd, name, None)
             .await
             .map_err(|e| e.to_string());
@@ -477,11 +501,11 @@ pub async fn ready_instance(cwd: &Path, name: &str) -> std::result::Result<VmIns
 pub async fn prewarm_default(cwd: &Path) {
     let _transfer = super::workspace::TRANSFER.lock().await;
     let _guard = VM_LIFECYCLE_LOCK.lock().await;
-    if super::vm_mode() {
+    if super::backend::vm_mode_for(cwd) {
         match ensure_locked(cwd, "default", None).await {
             Ok(inst)
-                if super::backend::load_vm_settings().workspace_mode.as_deref()
-                    == Some("isolated") =>
+                if !is_native(cwd)
+                    && settings_for(cwd).workspace_mode.as_deref() == Some("isolated") =>
             {
                 super::align::run(cwd, &inst, false).await;
             }
@@ -553,7 +577,7 @@ impl Tool for VmExecTool {
         let name = input["vm"].as_str().unwrap_or("default");
         let command = input["command"].as_str().unwrap_or_default().to_string();
         let timeout_ms = input["timeoutMs"].as_u64().unwrap_or(60_000);
-        let isolated = load_vm_settings().workspace_mode.as_deref() == Some("isolated");
+        let isolated = settings_for(ctx.cwd).workspace_mode.as_deref() == Some("isolated");
         let (inst, _transfer) = super::workspace::prepare(ctx.cwd, name, isolated).await?;
         let workdir = if isolated {
             super::workspace::workspace_root(ctx.cwd)
@@ -651,7 +675,12 @@ impl Tool for VmFsTool {
     ) -> Result<ToolResult> {
         let name = input["vm"].as_str().unwrap_or("default");
         let action = input["type"].as_str().unwrap_or_default();
-        let isolated = load_vm_settings().workspace_mode.as_deref() == Some("isolated");
+        if is_native(ctx.cwd) && matches!(action, "put" | "get") {
+            return Err(Error::Other(
+                "VM 原生项目没有宿主机工作副本，请直接使用项目文件工具".into(),
+            ));
+        }
+        let isolated = settings_for(ctx.cwd).workspace_mode.as_deref() == Some("isolated");
         let (inst, _transfer) = super::workspace::prepare(ctx.cwd, name, isolated).await?;
         match action {
             "put" => {
@@ -814,7 +843,7 @@ impl Tool for VmBrowserTool {
     ) -> Result<ToolResult> {
         let name = input["vm"].as_str().unwrap_or("default");
         let action = input["type"].as_str().unwrap_or_default();
-        let isolated = load_vm_settings().workspace_mode.as_deref() == Some("isolated");
+        let isolated = settings_for(ctx.cwd).workspace_mode.as_deref() == Some("isolated");
         let (inst, _transfer) = super::workspace::prepare(ctx.cwd, name, isolated).await?;
         match action {
             "navigate" => {

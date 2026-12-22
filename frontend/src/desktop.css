@@ -83,7 +83,40 @@
 .session-expand[aria-expanded=true] { transform: rotate(180deg); }
 .rail .sessionrail__empty--guide { border: 0; background: none; padding: 10px; text-align: left; }
 .desk-search { width: 100%; background: var(--bg); color: inherit; border: 1px solid var(--border); font-size: 15px; padding: 12px; margin-bottom: 12px; border-radius: 10px; }
-.dialog .projecttree__list { max-height: 55vh; overflow: auto; }
+.desk-project small, .projecttree__name small { flex: none; color: var(--faint); font: 11px var(--font-sans); }
+.dialog.projecttree { color: var(--text); margin: 11vh auto auto; max-width: 470px; font: 13px/1.55 var(--font-sans); }
+.dialog.projecttree::backdrop { background: rgb(0 0 0 / 28%); backdrop-filter: blur(14px); }
+.projecttree header, .projecttree__row, .projecttree__name, .projecttree .btn, .workspace-status {
+  display: flex; align-items: center; gap: 6px;
+}
+.projecttree header { justify-content: space-between; margin-bottom: 18px; }
+.projecttree .dialog__title { margin: 0; font-size: 20px; }
+.projecttree button:not(.btn) { border: 0; background: transparent; font: inherit; color: inherit; cursor: pointer; border-radius: 8px; }
+.projecttree__list { max-height: 52vh; overflow: auto; }
+.projecttree__row { border-radius: 10px; padding-right: 6px; }
+.projecttree__row:hover, .projecttree__row:has([aria-current=true]), .projecttree .projecttree__close:hover { background: var(--accent-soft); }
+.projecttree__name { flex: 1; min-width: 0; padding: 10px; gap: 10px; text-align: left; }
+.projecttree__name span { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.projecttree__name svg { color: var(--muted); flex: none; }
+.projecttree__current, .projecttree button:is(.projecttree__remove,.projecttree__close) {
+  display: grid; place-items: center; width: 28px; height: 28px; color: var(--muted); font-size: 18px;
+}
+.projecttree__current { color: var(--mint); font-size: 15px; }
+.projecttree button.projecttree__remove:hover { color: var(--rose); background: var(--accent-soft); }
+.projecttree fieldset { min-width: 0; border: 0; padding: 0; margin: 0; }
+.projecttree__modes { padding: 3px; border-radius: 10px; background: var(--accent-soft); display: grid; grid-template-columns: repeat(3, 1fr); }
+.projecttree__modes button { padding: 6px 2px; }
+.projecttree__modes button[aria-pressed=true] { background: var(--bg); box-shadow: var(--shadow-sm); font-weight: 600; }
+.projecttree p { color: var(--muted); margin: 10px 0 0; font-size: 12px; overflow-wrap: anywhere; }
+.projecttree label { display: block; margin-top: 15px; font-weight: 500; }
+.projecttree input { display: block; width: 100%; margin-top: 5px; border-radius: 9px; padding: 9px 11px;
+  border: 1px solid var(--border-strong); background: var(--bg); color: var(--text); font: 13px var(--font-sans); }
+.projecttree :is(button,input):focus-visible { outline: 2px solid var(--sky); outline-offset: 1px; }
+.projecttree .dialog__actions { flex-wrap: wrap; }
+.workspace-status { margin: 8px var(--gutter); color: var(--muted); font-size: 13px; overflow-wrap: anywhere; justify-content: space-between; }
+.projecttree [role=alert], .workspace-status[role=alert] { color: var(--rose); }
+.workspace-status button { flex: none; }
+.workspace-status span { overflow: auto; max-height: 18vh; }
 .stage .chat-scroll { padding: 18px var(--gutter) 12px; scrollbar-width: thin; scrollbar-color: light-dark(#c9cacf, #515151) transparent; }
 .stage.is-empty { justify-content: center; padding-bottom: min(9vh,90px); }
 .stage.is-empty .chat-scroll { flex: 0 1 auto; padding: 8px 0 24px; text-align: center; }

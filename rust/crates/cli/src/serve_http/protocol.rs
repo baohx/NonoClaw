@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::project_info::ProjectInfo;
+use nonoclaw_tools::vm::project::ProjectMode;
 
 pub(super) type Tx = std::sync::Arc<Mutex<futures::stream::SplitSink<WebSocket, WsMessage>>>;
 pub(super) const WS_PROTOCOL_VERSION: u16 = nonoclaw_core::EVENT_PROTOCOL_VERSION;
@@ -115,6 +116,18 @@ pub(super) enum ClientMsg {
     },
     /// List every project in the server-side project registry.
     ListProjects,
+    CreateProject {
+        #[serde(default)]
+        mode: ProjectMode,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        path: String,
+        #[serde(default)]
+        source: String,
+        #[serde(default)]
+        branch: String,
+    },
     /// Register a project directory in the registry. The path is canonicalized
     /// and must exist and be a directory. Idempotent by canonical path.
     AddProject {
@@ -356,6 +369,8 @@ pub(super) enum ServerMsg {
     /// The full project registry, returned for `list_projects` and after any
     /// add/remove so every client stays in sync.
     ProjectsList {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        created_path: Option<String>,
         projects: Vec<RegisteredProject>,
     },
 }
@@ -363,6 +378,9 @@ pub(super) enum ServerMsg {
 /// A project directory registered in the server-side project registry.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct RegisteredProject {
+    // Display only. The backend resolves the current policy independently.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<ProjectMode>,
     /// Canonical absolute path of the project root.
     pub path: PathBuf,
     /// Display name, derived from the path basename at registration time.
@@ -390,7 +408,7 @@ pub(super) struct SessionRunPrompt {
     pub timestamp_ms: Option<u64>,
 }
 
-#[derive(Debug, Serialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub(super) struct FileEntry {
     pub path: String,
     pub name: String,
@@ -1120,9 +1138,26 @@ mod tests {
             ClientMsg::SetModel { .. } => "set_model",
             ClientMsg::SwitchProject { .. } => "switch_project",
             ClientMsg::ListProjects => "list_projects",
+            ClientMsg::CreateProject { .. } => "create_project",
             ClientMsg::AddProject { .. } => "add_project",
             ClientMsg::RemoveProject { .. } => "remove_project",
         }
+    }
+
+    #[test]
+    fn new_projects_default_to_native_but_existing_registry_rows_do_not() {
+        let create: ClientMsg =
+            serde_json::from_str(r#"{"type":"create_project","name":"demo"}"#).unwrap();
+        assert!(matches!(
+            create,
+            ClientMsg::CreateProject {
+                mode: ProjectMode::Native,
+                ..
+            }
+        ));
+        let legacy: RegisteredProject =
+            serde_json::from_str(r#"{"name":"demo","path":"/demo","added_at":""}"#).unwrap();
+        assert_eq!(legacy.mode, None);
     }
 
     #[test]
@@ -1204,6 +1239,27 @@ mod tests {
             "../../../../../frontend/src/protocol-fixtures.json"
         ))
         .unwrap();
+        let create: ClientMsg = serde_json::from_value(fixtures["create_project"].clone()).unwrap();
+        assert!(matches!(
+            create,
+            ClientMsg::CreateProject {
+                mode: ProjectMode::Native,
+                ..
+            }
+        ));
+        let projects = ServerMsg::ProjectsList {
+            created_path: Some("/demo".into()),
+            projects: vec![RegisteredProject {
+                name: "demo".into(),
+                mode: Some(ProjectMode::Native),
+                path: "/demo".into(),
+                added_at: String::new(),
+            }],
+        };
+        assert_eq!(
+            serde_json::to_value(projects).unwrap(),
+            fixtures["projects_list"]
+        );
         let mut envelope = EventEnvelope::at(
             "run-fixture",
             None,

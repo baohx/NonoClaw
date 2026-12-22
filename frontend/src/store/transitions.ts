@@ -96,6 +96,8 @@ function outboundKey(message: ClientMsg): string {
   switch (message.type) {
     case "git_action":
       throw new Error("Git actions cannot be queued");
+    case "create_project":
+      throw new Error("Project creation cannot be queued");
     case "file_tree":
     case "git_refresh":
     case "project_info_refresh":

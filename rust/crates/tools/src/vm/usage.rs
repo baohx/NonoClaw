@@ -7,11 +7,13 @@ const END: &str = "<!-- /nonoclaw:vm-usage -->";
 const BODY: &str = "\
 ## MicroVM
 
-In VM mode the desktop/web backend starts the selected project's default guest automatically. Switching projects in the web UI stops the previous project's guest. Normal backend exit stops the guest and preserves its disk. Only explicit `vm.defaultExecution=host` selects local execution.
+In VM mode the desktop/web backend starts the selected project's default guest automatically. Switching projects in the web UI stops the previous project's guest. Normal backend exit stops the guest and preserves its disk. Explicit project modes take precedence over the global vm.defaultExecution default for legacy projects. Local projects execute on the host.
 
 Prefer VmBrowser for websites, VmDesktop for graphical applications, Bash or VmExec for commands and the file tools for project files. Never retry failures on the host. Package installation, Docker and remote Git commands also run in the guest and may lack credentials or services. Isolated guests can read the bound GitHub repository. Check `git config --get nonoclaw.githubAuth` in the guest. In `app` mode PRs are read-only and pushes are limited to the branch from `git config --get nonoclaw.pushBranch`. Without that branch, App access is read-only even in the Git panel. In `gh` mode use the Git panel to confirm pushes and PR changes. Never request or copy host credentials.
 
-With Firecracker shared mode the selected directory is mounted in the guest at `/workspace`. On macOS, QEMU does not mount the project. Use isolated mode for QEMU. In isolated mode file and command tools synchronize a filtered copy under `/workspace/<project>`. Desktop saves sync automatically for the active default guest. Before tools run, sync applies the host version on conflicts after backing up divergent guest data. Guest-only changes still sync back. No manual merge is required. Git metadata and credential files are excluded. Prefer relative paths.
+VM-native projects keep all source files and Git history on the persistent default VM disk. Never align, mirror, or import from the host. Prefer relative paths under the guest worktree.
+
+With Firecracker shared mode the selected directory is mounted in the guest at `/workspace`. On macOS, QEMU does not mount the project. Use isolated mode for QEMU. In hybrid mode file and command tools synchronize a filtered copy under `/workspace/<project>`. Desktop saves sync automatically for the active default guest. Before tools run, sync applies the host version on conflicts after backing up divergent guest data. Guest-only changes still sync back. No manual merge is required. Git metadata and credential files are excluded. Prefer relative paths.
 ";
 
 pub fn vm_usage_section() -> String {

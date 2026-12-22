@@ -55,7 +55,7 @@ const titles = {
   providerBilling: "服务商计费",
   env: "环境变量",
   executables: "工具链路径",
-  vm: "虚拟机（全局生效，命令行 --settings 可覆盖）",
+  vm: "虚拟机（未指定工作区模式的项目沿用默认执行方式）",
 };
 const choices = {
   tokenMode: ["standard", "ultra"],

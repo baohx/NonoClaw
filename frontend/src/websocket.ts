@@ -4,7 +4,7 @@ import { clearMobileAccessToken, getBrowserAccessToken, sanitizeBrowserText, set
 import { useStore } from "./store";
 import { acceptScopedEnvelope } from "./store/transitions";
 import { traceEntryFromEvent, traceTerminalEntry } from "./trace";
-import type { ClientMsg, GitResult, ProjectSwitchNotice, ScopedSubagentEvent, ServerMsg, SwitchProjectRequest } from "./types";
+import type { ClientMsg, CreateProjectRequest, GitResult, ProjectSwitchNotice, ScopedSubagentEvent, ServerMsg, SwitchProjectRequest } from "./types";
 
 const RECONNECT_DELAY_MS = 500;
 const MAX_RECONNECT_DELAY_MS = 10_000;
@@ -15,6 +15,8 @@ const SUPPORTED_PROTOCOL_VERSION = 1;
 interface SocketRuntime {
   socket: WebSocket | null;
   gitPending?: { cwd: string; finish: (result: GitResult) => void };
+  creating?: (error: string) => void;
+  awaitingTree?: boolean;
   reconnectTimer: ReturnType<typeof setTimeout> | null;
   reconnectDelay: number;
   mounted: boolean;
@@ -51,14 +53,18 @@ export function switchResponse(notice: ProjectSwitchNotice, action: SwitchAction
   return action === "force-sync" ? { ...request, force_sync: true } : null;
 }
 
-function interruptGit(runtime: SocketRuntime) {
+function interruptWrites(runtime: SocketRuntime) {
+  runtime.awaitingTree = false;
+  runtime.creating?.("连接中断，请先在项目列表中确认是否已创建。");
   const pending = runtime.gitPending;
   runtime.gitPending = undefined;
   if (pending) pending.finish({ type: "git_result", cwd: pending.cwd, ok: false, view: null,
-    message: "连接中断，操作结果未知。请先同步检查，确认状态后再操作。" });
+    message: "连接中断，操作结果未知。请先检查仓库状态后再操作。" });
 }
 
 export function useWebSocket(url: string) {
+  const [workspaceError, setWorkspaceError] = useState("");
+  const [retrying, setRetrying] = useState(false);
   const [blockedSwitch, setBlockedSwitch] = useState<(ProjectSwitchNotice & { socket: WebSocket }) | null>(null);
   const runtimeRef = useRef<SocketRuntime>({
     socket: null,
@@ -108,6 +114,7 @@ export function useWebSocket(url: string) {
         }
 
         let initialSnapshot = true;
+        let initialInfo = true;
         const socket = new WebSocket(websocketUrl(url, current.firstConnect));
         current.socket = socket;
         current.opening = false;
@@ -145,6 +152,25 @@ export function useWebSocket(url: string) {
           latest.lastMessageAt = Date.now();
           try {
             const message = JSON.parse(event.data as string) as ServerMsg;
+            if (message.type === "projects_list" && message.created_path) latest.creating?.("");
+            if (latest.creating && message.type === "error" && message.operation === "create_project") {
+              latest.creating(sanitizeBrowserText(message.message || "无法创建项目"));
+              return;
+            }
+            if (message.type === "info" && (initialInfo || message.project_root !== useStore.getState().fileTreeRoot)) {
+              initialInfo = false;
+              latest.awaitingTree = true;
+              setWorkspaceError("");
+            }
+            if (message.type === "file_tree") {
+              latest.awaitingTree = false;
+              setWorkspaceError("");
+              setRetrying(false);
+            }
+            if (message.type === "error" && message.operation === "native_workspace") {
+              setWorkspaceError(sanitizeBrowserText(message.message || "VM 工作区暂不可用"));
+              return;
+            }
             const pending = latest.gitPending;
             if (message.type === "git_result" || (message.type === "error" && message.operation === "git_action")) {
               if (!pending || (message.type === "git_result" && pending.cwd !== message.cwd)) return;
@@ -182,7 +208,8 @@ export function useWebSocket(url: string) {
           const latest = runtimeRef.current;
           if (!latest.mounted || latest.socket !== socket
             || !useStore.getState().markDisconnected(generation)) return;
-          interruptGit(latest);
+          interruptWrites(latest);
+          setRetrying(false);
           latest.socket = null;
           setBlockedSwitch(null);
           breathController.consumeConnection("disconnected");
@@ -228,7 +255,8 @@ export function useWebSocket(url: string) {
       runtime.reconnectTimer = null;
     }
     if (runtime.socket?.readyState === WebSocket.CONNECTING) return;
-    interruptGit(runtime);
+    interruptWrites(runtime);
+    setRetrying(false);
     const previous = runtime.socket;
     runtime.socket = null;
     try { previous?.close(); } catch {}
@@ -241,10 +269,10 @@ export function useWebSocket(url: string) {
     const runtime = runtimeRef.current;
     const socket = runtime.socket;
     const state = useStore.getState();
-    if (runtime.gitPending || socket?.readyState !== WebSocket.OPEN || state.fileTreeRoot !== request.cwd
+    if (runtime.gitPending || runtime.creating || socket?.readyState !== WebSocket.OPEN || state.fileTreeRoot !== request.cwd
       || state.projectInfo?.git?.source !== "vm") {
       return Promise.resolve({ type: "git_result", cwd: request.cwd, ok: false, view: null,
-        message: "项目已切换、连接不可用或操作进行中，请稍后同步检查。" });
+        message: "项目已切换、连接不可用或操作进行中，请稍后检查仓库。" });
     }
     return new Promise((finish) => {
       const waitsForAlignment = ["align", "inspect", "alignment_status"].includes(request.action.kind);
@@ -256,12 +284,31 @@ export function useWebSocket(url: string) {
         finish(result);
       } };
       runtime.gitPending = pending;
-      try { socket.send(encodeGitAction(request)); } catch { interruptGit(runtime); }
+      try { socket.send(encodeGitAction(request)); } catch { interruptWrites(runtime); }
+    });
+  }
+
+  function createProject(request: CreateProjectRequest): Promise<string> {
+    const runtime = runtimeRef.current;
+    const socket = runtime.socket;
+    if (runtime.creating || runtime.gitPending || socket?.readyState !== WebSocket.OPEN) {
+      return Promise.resolve("连接不可用或正在创建项目，请稍后重试。");
+    }
+    return new Promise(resolve => {
+      // Drop the transport on timeout so a late acknowledgement cannot
+      // complete a subsequent request on the same connection.
+      const timer = window.setTimeout(forceReconnect, 120_000);
+      runtime.creating = error => {
+        window.clearTimeout(timer);
+        runtime.creating = undefined;
+        resolve(error);
+      };
+      try { socket.send(JSON.stringify(request)); } catch { interruptWrites(runtime); }
     });
   }
 
   const send = useCallback((message: ClientMsg) => {
-    if (message.type === "git_action") return;
+    if (message.type === "git_action" || message.type === "create_project") return;
     if (message.type === "run") {
       const mode = useStore.getState().harnessMode;
       if (mode) message = { ...message, harness_mode: mode };
@@ -270,10 +317,12 @@ export function useWebSocket(url: string) {
     const socket = runtime.socket;
     const healthy = !!socket
       && socket.readyState === WebSocket.OPEN
-      && (runtime.gitPending || message.type === "git_show" || message.type === "git_refresh" || Date.now() - runtime.lastMessageAt < STALE_AFTER_MS);
+      && (runtime.gitPending || runtime.creating || runtime.awaitingTree || message.type === "file_tree" || message.type === "open_file"
+        || message.type === "git_show" || message.type === "git_refresh" || Date.now() - runtime.lastMessageAt < STALE_AFTER_MS);
     if (healthy) {
       try {
         socket.send(JSON.stringify(message));
+        if (message.type === "file_tree") runtime.awaitingTree = true;
         if (message.type === "git_show") {
           useStore.getState().setPendingCommit({ sha: message.sha, output: "正在读取提交…" });
         }
@@ -281,7 +330,9 @@ export function useWebSocket(url: string) {
       } catch {}
     }
     // Never replay a request for a different repository after reconnect.
-    if (message.type !== "git_show") useStore.getState().enqueueOutbound(message);
+    if (message.type === "open_file") {
+      dispatchServerMessage({ type: "error", operation: "open_file", message: "连接中断，请重新打开文件。" });
+    } else if (message.type !== "git_show" && message.type !== "file_tree") useStore.getState().enqueueOutbound(message);
     forceReconnect();
   }, [forceReconnect]);
 
@@ -296,13 +347,13 @@ export function useWebSocket(url: string) {
       const stale = !current.socket
         || current.socket.readyState !== WebSocket.OPEN
         || Date.now() - current.lastMessageAt > FOREGROUND_STALE_AFTER_MS;
-      if (stale && !current.gitPending) forceReconnect();
+      if (stale && !current.gitPending && !current.creating && !current.awaitingTree) forceReconnect();
     };
     document.addEventListener("visibilitychange", onVisibility);
 
     return () => {
       const current = runtimeRef.current;
-      interruptGit(current);
+      interruptWrites(current);
       current.mounted = false;
       current.opening = false;
       document.removeEventListener("visibilitychange", onVisibility);
@@ -332,7 +383,14 @@ export function useWebSocket(url: string) {
     socket.send(JSON.stringify(request));
   }
 
-  return { send, gitAction, forceReconnect, blockedSwitch, resolveSwitch };
+  function retryWorkspace() {
+    if (retrying) return;
+    setRetrying(true);
+    send({ type: "file_tree" });
+    send({ type: "git_refresh" });
+  }
+
+  return { send, gitAction, createProject, workspaceError, retrying, retryWorkspace, forceReconnect, blockedSwitch, resolveSwitch };
 }
 
 export function supportsProtocol(version: number | undefined): boolean {
@@ -679,7 +737,12 @@ export function dispatchServerMessage(message: ServerMsg): void {
       // connection and onclose reconnects to the new project.
       if (message.operation === "project_context_changed" && !message.run_id) break;
       if (!acceptRunMessage(message, message.run_id !== undefined)) break;
-      const safeMessage = sanitizeBrowserText(message.message || "operation failed");
+      const nativeOpenFailed = message.operation === "open_file" &&
+        state.projects.some(p => p.path === state.fileTreeRoot && p.mode === "native");
+      if (nativeOpenFailed) state.setShowVmScreen(false);
+      const safeMessage = nativeOpenFailed
+        ? "未能在 VM 桌面打开文件，请确认路径及桌面是否可用。"
+        : sanitizeBrowserText(message.message || "operation failed");
       const setupFailed = !state.activeRunId && (
         !message.operation || ["run", "run_lease", "queue_full", "build_model_client", "build_subagent_client"].includes(message.operation)
       );

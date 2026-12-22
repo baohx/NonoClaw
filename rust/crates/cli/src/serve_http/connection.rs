@@ -1113,6 +1113,36 @@ impl ProjectSocket<'_> {
         self.ensure_current().await && self.send(msg).await
     }
 
+    async fn send_file_tree(&self) -> bool {
+        let Some((guard, project)) = self.lock_project().await else {
+            return false;
+        };
+        let root = nonoclaw_core::display_path(project.cwd());
+        let result = self.state.project_service.file_tree_for(&project).await;
+        drop(guard);
+        let (entries, error) = match result {
+            Ok(entries) => (entries, None),
+            Err(reason) => (Vec::new(), Some(reason)),
+        };
+        if !self
+            .send_current(ServerMsg::FileTree { root, entries })
+            .await
+        {
+            return false;
+        }
+        if let Some(reason) = error {
+            return self
+                .send_current(safe_error(
+                    ErrorCode::Storage,
+                    reason,
+                    true,
+                    "native_workspace",
+                ))
+                .await;
+        }
+        true
+    }
+
     async fn lock_project(
         &self,
     ) -> Option<(tokio::sync::OwnedMutexGuard<()>, Arc<ProjectContext>)> {
@@ -1312,19 +1342,19 @@ async fn handle_ws(
             return;
         }
 
+        let projects = state.project_registry.list().await;
+        socket
+            .send_current(ServerMsg::ProjectsList {
+                projects,
+                created_path: None,
+            })
+            .await;
         // Send the project file tree so the frontend can render the left rail.
         if !socket.ensure_current().await {
             state.session_hub.disconnect(&sid, &tx).await;
             return;
         }
-        let file_tree = state.project_service.file_tree_for(&initial_project);
-        if !socket
-            .send_current(ServerMsg::FileTree {
-                root: nonoclaw_core::display_path(initial_project.cwd()),
-                entries: file_tree,
-            })
-            .await
-        {
+        if !socket.send_file_tree().await {
             state.session_hub.disconnect(&sid, &tx).await;
             return;
         }
@@ -1540,25 +1570,25 @@ async fn handle_ws(
 
             // ── File tree + open-file (frontend left rail) ──────────────────
             ClientMsg::FileTree => {
-                let Some((project_transition, project)) = socket.lock_project().await else {
-                    continue;
-                };
-                let root = nonoclaw_core::display_path(project.cwd());
-                let entries = state.project_service.file_tree_for(&project);
-                drop(project_transition);
-                socket
-                    .send_current(ServerMsg::FileTree { root, entries })
-                    .await;
+                socket.send_file_tree().await;
             }
 
             // ── Project registry (frontend project tree) ────────────────────
             ClientMsg::ListProjects => {
                 let projects = state.project_registry.list().await;
-                socket.send(ServerMsg::ProjectsList { projects }).await;
+                socket
+                    .send(ServerMsg::ProjectsList {
+                        projects,
+                        created_path: None,
+                    })
+                    .await;
             }
             ClientMsg::AddProject { path } => {
                 let response = match state.project_registry.add(&path).await {
-                    Ok(projects) => ServerMsg::ProjectsList { projects },
+                    Ok(projects) => ServerMsg::ProjectsList {
+                        projects,
+                        created_path: None,
+                    },
                     Err(reason) => {
                         safe_error(ErrorCode::InvalidRequest, reason, false, "add_project")
                     }
@@ -1568,7 +1598,10 @@ async fn handle_ws(
             ClientMsg::RemoveProject { path } => {
                 let active_cwd = state.project().cwd().to_path_buf();
                 let response = match state.project_registry.remove(&path, &active_cwd).await {
-                    Ok(projects) => ServerMsg::ProjectsList { projects },
+                    Ok(projects) => ServerMsg::ProjectsList {
+                        projects,
+                        created_path: None,
+                    },
                     Err(reason) => {
                         safe_error(ErrorCode::InvalidRequest, reason, false, "remove_project")
                     }
@@ -1862,7 +1895,10 @@ async fn handle_ws(
                 let Some((project_transition, project)) = socket.lock_project().await else {
                     continue;
                 };
-                let result = state.project_service.open_for(&project, &path, force_code);
+                let result = state
+                    .project_service
+                    .open_for(&project, &path, force_code)
+                    .await;
                 drop(project_transition);
                 if let Err(error) = result {
                     if !socket.ensure_current().await {
@@ -1870,6 +1906,9 @@ async fn handle_ws(
                     }
                     let kind = error.kind();
                     let message = match kind {
+                        _ if nonoclaw_tools::vm::backend::is_native(project.cwd()) => {
+                            "未能在 VM 桌面打开文件，请确认路径及桌面是否可用"
+                        }
                         std::io::ErrorKind::PermissionDenied => {
                             "file outside project or home directory"
                         }
@@ -2059,11 +2098,7 @@ async fn handle_ws(
             }
 
             // ── Switch project working directory ──────────────────────
-            ClientMsg::SwitchProject {
-                path,
-                force,
-                force_sync,
-            } => {
+            request @ (ClientMsg::SwitchProject { .. } | ClientMsg::CreateProject { .. }) => {
                 use super::protocol::SyncStatus;
                 let previous_failure = failed_sync_target.take();
                 // Run startup and project replacement share this gate. Once it
@@ -2072,6 +2107,64 @@ async fn handle_ws(
                 let Some((project_transition, current_project)) = socket.lock_project().await
                 else {
                     continue;
+                };
+                let (path, force, force_sync) = match request {
+                    ClientMsg::SwitchProject {
+                        path,
+                        force,
+                        force_sync,
+                    } => (path, force, force_sync),
+                    ClientMsg::CreateProject {
+                        mode,
+                        name,
+                        path,
+                        source,
+                        branch,
+                    } => {
+                        let create = async {
+                            if !expose_remote_token {
+                                return Err("仅本机界面可以创建项目".to_string());
+                            }
+                            if std::env::var("NONOCLAW_VM_GITHUB_AUTH").as_deref() == Ok("app") {
+                                return Err(
+                                    "GitHub App 服务绑定了指定项目，不能在此服务中新建项目"
+                                        .to_string(),
+                                );
+                            }
+                            let cwd = nonoclaw_tools::vm::project::create_project(
+                                mode, &name, &path, &source, &branch,
+                            )
+                            .map_err(|e| format!("{e:#}"))?;
+                            let path = nonoclaw_core::display_path(&cwd);
+                            let projects = state.project_registry.add(&path).await?;
+                            Ok((path, projects))
+                        }
+                        .await;
+                        match create {
+                            Ok((path, projects)) => {
+                                socket
+                                    .send(ServerMsg::ProjectsList {
+                                        projects,
+                                        created_path: Some(path.clone()),
+                                    })
+                                    .await;
+                                (path, false, false)
+                            }
+                            Err(reason) => {
+                                drop(project_transition);
+                                socket
+                                    .send_current(safe_error(
+                                        ErrorCode::InvalidRequest,
+                                        reason,
+                                        false,
+                                        "create_project",
+                                    ))
+                                    .await;
+                                continue;
+                            }
+                        }
+                    }
+                    _ => unreachable!(),
                 };
                 // Accept both slash styles without byte-slicing arbitrary
                 // UTF-8 input. Relative paths resolve against one cwd snapshot.
@@ -2289,14 +2382,15 @@ async fn handle_ws(
                 if !socket.ensure_current().await {
                     continue;
                 }
-                let file_tree = state.project_service.file_tree_for(&next);
-                if !socket
-                    .send_current(ServerMsg::FileTree {
-                        root: nonoclaw_core::display_path(next.cwd()),
-                        entries: file_tree,
+                state.project_registry.ensure(next.cwd()).await;
+                let projects = state.project_registry.list().await;
+                socket
+                    .send_current(ServerMsg::ProjectsList {
+                        projects,
+                        created_path: None,
                     })
-                    .await
-                {
+                    .await;
+                if !socket.send_file_tree().await {
                     continue;
                 }
                 let sessions =
@@ -3650,6 +3744,7 @@ mod characterization_tests {
             ClientMsg::SetModel { .. } => "set_model",
             ClientMsg::SwitchProject { .. } => "switch_project",
             ClientMsg::ListProjects => "list_projects",
+            ClientMsg::CreateProject { .. } => "create_project",
             ClientMsg::AddProject { .. } => "add_project",
             ClientMsg::RemoveProject { .. } => "remove_project",
         }

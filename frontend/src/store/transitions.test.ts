@@ -45,6 +45,13 @@ function connection(): ConnectionState {
     refused = true;
   }
   assert(refused && state.outboundQueue.length === 0, "never replay Git writes after reconnect");
+  refused = false;
+  try {
+    enqueueClientMessage(state, { type: "create_project", mode: "native", name: "demo" });
+  } catch {
+    refused = true;
+  }
+  assert(refused && state.outboundQueue.length === 0, "never replay project creation after reconnect");
   assert(enqueueClientMessage(state, { type: "file_tree" }).added, "file reads still queue");
 }
 

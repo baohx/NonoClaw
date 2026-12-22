@@ -1,7 +1,7 @@
 import { useState } from "react";
 import type { GitAction, GitView } from "../types";
 
-type Props = { view: GitView; run: (action: GitAction) => Promise<void> };
+type Props = { view: GitView; native: boolean; run: (action: GitAction) => Promise<void> };
 type Flow = {
   mode: "merge" | "rebase"; phase: "conflict" | "continue" | "ready" | "interrupted";
   ref: string; base: string; result?: string; path?: string; count?: number;
@@ -9,7 +9,7 @@ type Flow = {
 };
 type Receipt = {id: string; started: number; op: string; status: string; before_sha: string; after_sha?: string};
 
-export function VmGitFlow({view, run}: Props) {
+export function VmGitFlow({view, native, run}: Props) {
   const flow = view.extra?.flow as Flow | undefined;
   const stashes = view.extra?.stashes as string[] ?? [];
   const [text, edit] = useState(flow?.texts?.["2"] ?? "");
@@ -49,12 +49,12 @@ export function VmGitFlow({view, run}: Props) {
         <button onClick={() => resolve("manual")}>保存手动结果</button>
       </> : <p>该冲突涉及特殊文件、二进制或超过 30 KB 的文本，请取消预演并在 VM 处理。</p>}
     </>}
-    {flow.phase === "ready" && <p>{flow.base.slice(0,12)} → {flow.result?.slice(0,12)} · 将同步到宿主机，保留原提交备份。</p>}
+    {flow.phase === "ready" && <p>{flow.base.slice(0,12)} → {flow.result?.slice(0,12)} · {!native && "将同步到宿主机，"}保留原提交备份。</p>}
     {flow.phase === "interrupted" && <p>预演中断，请取消后重试。</p>}
     <footer>
       <button onClick={() => send("flow_abort")}>取消预演</button>
       {flow.phase === "continue" && <button onClick={() => send("flow_continue")}>继续预演</button>}
-      {flow.phase === "ready" && <button className="primary" onClick={() => send("flow_apply")}>应用并同步</button>}
+      {flow.phase === "ready" && <button className="primary" onClick={() => send("flow_apply")}>{native ? "应用到 VM" : "应用并同步"}</button>}
     </footer>
   </section>;
 }

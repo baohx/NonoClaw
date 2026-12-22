@@ -76,10 +76,10 @@ pub async fn list_vm_screens(
             backend: backend_label(&inst),
             state: state_label(&inst),
             vnc: vnc_address(&inst),
-            reachable: inst.state == VmState::Running,
+            reachable: screen_ready(&cwd, &inst),
         })
         .collect();
-    let conflicts = if nonoclaw_tools::vm::load_vm_settings()
+    let conflicts = if nonoclaw_tools::vm::backend::settings_for(&cwd)
         .workspace_mode
         .as_deref()
         == Some("isolated")
@@ -92,6 +92,12 @@ pub async fn list_vm_screens(
         instances,
         conflicts,
     })
+}
+
+fn screen_ready(cwd: &std::path::Path, inst: &nonoclaw_tools::vm::VmInstance) -> bool {
+    inst.state == VmState::Running
+        && (!nonoclaw_tools::vm::backend::is_native(cwd)
+            || nonoclaw_tools::vm::backend::guest_ready_for_project(cwd, inst))
 }
 
 /// `GET /api/vm/screen/ws?name=…` — upgrade to a byte-level RFB tunnel.
@@ -118,7 +124,7 @@ pub async fn vm_screen_ws(
     let Some(inst) = scan_instances(&cwd).into_iter().find(|i| i.name == name) else {
         return err_response(StatusCode::NOT_FOUND, "no vm instance with that name");
     };
-    if inst.state != VmState::Running {
+    if !screen_ready(&cwd, &inst) {
         return err_response(StatusCode::CONFLICT, "vm instance is not running");
     }
     let addr = vnc_address(&inst);
