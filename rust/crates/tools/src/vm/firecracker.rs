@@ -62,7 +62,7 @@ impl VmSupervisor for FirecrackerBackend {
         bridge_host_proxy(&tap_ip, proxy).await;
         // NFSv4 mounts the export's own root, so the guest must be handed the
         // full `<tap_ip>:<dir>` spec — not just the server.
-        let nfs_spec = if crate::vm::backend::load_vm_settings()
+        let nfs_spec = if crate::vm::backend::settings_for(cwd)
             .workspace_mode
             .as_deref()
             == Some("isolated")

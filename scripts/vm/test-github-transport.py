@@ -11,6 +11,7 @@ from pathlib import Path
 VM = Path(__file__).resolve().parents[2] / "rust/crates/tools/src/vm"
 SCRIPT = "\n".join((VM / f"git_{name}.py").read_text() for name in
                    ("import", "flow", "diff", "repo", "github", "proof", "action"))
+NATIVE = (VM / "git_import.py").read_text() + "\n" + (VM / "native_git.py").read_text()
 REMOTE = "git@github.com:Org/Example.git"
 
 
@@ -22,6 +23,9 @@ class GitHttp(BaseHTTPRequestHandler):
         path, _, query = self.path.partition("?")
         size = int(self.headers.get("Content-Length", "0"))
         self.server.requests.append((path, self.headers.get("Authorization")))
+        if getattr(self.server, "during_clone", None):
+            self.server.during_clone()
+            self.server.during_clone = None
         if "/nonoclaw-ancestor/" in path:
             self.server.proof = self.rfile.read(size)
             self.send_response(200)
@@ -43,6 +47,77 @@ class GitHttp(BaseHTTPRequestHandler):
 
 
 class Transport(unittest.TestCase):
+    def test_native_clone_checks_out_once_and_never_replaces_existing_files(self):
+        with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 0), GitHttp) as server:
+            root = Path(folder).resolve()
+            env = server.env = dict(HOME=folder, PATH=os.environ["PATH"], GIT_CONFIG_NOSYSTEM="1",
+                                    NONOCLAW_GITHUB_API=str(server.server_port))
+            server.requests = []
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.shutdown)
+
+            def git(*args, cwd=root):
+                return subprocess.check_output(["git", *args], cwd=cwd, env=env, text=True).strip()
+
+            def prepare(target, source=REMOTE, branch="", code=0):
+                result = subprocess.run(["python3", "-I", "-c", NATIVE,
+                                         json.dumps([str(target), source, branch])], env=env)
+                self.assertEqual(result.returncode, code)
+
+            project = root / "workspace" / "demo"
+            git("init", "-q", "-b", "main")
+            git("config", "user.name", "Existing")
+            git("config", "user.email", "test@example.invalid")
+            (root / "file").write_text("base")
+            git("add", "file")
+            git("commit", "-qm", "first")
+            git("tag", "release")
+            git("switch", "-qc", "feature/new")
+            (root / "file").write_text("feature")
+            git("commit", "-qam", "change")
+            git("switch", "-q", "main")
+            git("clone", "-q", "--bare", ".", str(root / "org/example.git"))
+            for invalid in ["missing", "release"]:
+                prepare(project, branch=invalid, code=42)
+                self.assertFalse(project.exists())
+                self.assertEqual(list(project.parent.iterdir()), [])
+            raced = root / "race"
+            server.during_clone = raced.mkdir
+            prepare(raced, code=41)
+            self.assertEqual(list(raced.iterdir()), [])
+            prepare(project, branch="feature/new")
+            self.assertEqual(git("branch", "--show-current", cwd=project), "feature/new")
+            self.assertEqual(git("rev-parse", "--abbrev-ref", "@{u}", cwd=project), "origin/feature/new")
+            self.assertEqual(git("rev-list", "--count", "HEAD", cwd=project), "2")
+            self.assertEqual(git("status", "--porcelain", cwd=project), "")
+            self.assertEqual(git("remote", "get-url", "origin", cwd=project), REMOTE)
+            self.assertNotIn("127.0.0.1", (project / ".git/config").read_text())
+            self.assertEqual((project / "file").read_text(), "feature")
+            (project / "file").write_text("unsaved")
+            requests = list(server.requests)
+            prepare(project, branch="feature/new")
+            prepare(project, code=41)
+            self.assertEqual(requests, server.requests)
+            self.assertEqual((project / "file").read_text(), "unsaved")
+            default = root / "default"
+            prepare(default, "https://github.com/Org/Example")
+            self.assertEqual((default / "file").read_text(), "base")
+            self.assertEqual(git("branch", "--show-current", cwd=default), "main")
+            self.assertTrue(all(p.startswith("/org/example.git/") and auth is None
+                                for p, auth in server.requests))
+            empty = root / "empty"
+            prepare(empty, "")
+            prepare(empty, "")
+            prepare(empty, code=41)
+            self.assertEqual(list(empty.iterdir()), [])
+            (empty / "local").write_text("preserve")
+            prepare(empty, code=41)
+            self.assertEqual((empty / "local").read_text(), "preserve")
+            link = root / "link"
+            link.symlink_to(default)
+            prepare(link, code=41)
+            prepare(root / "invalid", str(root / "org/example.git"), code=42)
+
     def test_setup_is_idempotent_and_preserves_other_repositories(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

@@ -51,21 +51,24 @@ impl ProjectRegistry {
 
     fn snapshot(doc: &RegistryDocument) -> Vec<RegisteredProject> {
         let mut projects = doc.projects.clone();
+        for entry in &mut projects {
+            entry.mode = Some(nonoclaw_tools::vm::project::project_mode(&entry.path));
+        }
         projects.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
         projects
     }
 
-    async fn persist(&self, doc: &RegistryDocument) {
+    fn persist(&self, doc: &RegistryDocument) -> std::io::Result<()> {
         if self.file.as_os_str().is_empty() {
-            return;
+            return Ok(());
         }
-        let tmp = self.file.with_extension("json.tmp");
-        let Ok(text) = serde_json::to_string_pretty(doc) else {
-            return;
-        };
-        if std::fs::write(&tmp, text).is_ok() {
-            let _ = std::fs::rename(&tmp, &self.file);
-        }
+        let parent = self.file.parent().unwrap();
+        std::fs::create_dir_all(parent)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        serde_json::to_writer_pretty(&mut tmp, doc)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(&self.file)?;
+        Ok(())
     }
 
     /// Current entries, sorted for stable display.
@@ -78,14 +81,19 @@ impl ProjectRegistry {
     /// must be a directory. Returns the up-to-date full list.
     pub(super) async fn add(&self, path: &str) -> Result<Vec<RegisteredProject>, String> {
         let canonical = canonical_project_dir(path)?;
+        nonoclaw_tools::vm::project::validate_project_dir(&canonical).map_err(|e| e.to_string())?;
         let mut doc = self.state.lock().await;
         if !doc.projects.iter().any(|p| p.path == canonical) {
             doc.projects.push(RegisteredProject {
+                mode: None,
                 name: project_name(&canonical),
                 path: canonical,
                 added_at: chrono::Utc::now().to_rfc3339(),
             });
-            self.persist(&doc).await;
+            if let Err(e) = self.persist(&doc) {
+                doc.projects.pop();
+                return Err(format!("无法保存项目列表，目录已保留，可重新添加: {e}"));
+            }
         }
         Ok(Self::snapshot(&doc))
     }
@@ -121,10 +129,12 @@ impl ProjectRegistry {
             return Err("cannot remove the active project".to_string());
         }
 
-        let registered_path = entry.path.clone();
-        doc.projects
-            .retain(|project| project.path != registered_path);
-        self.persist(&doc).await;
+        let removed = entry.clone();
+        doc.projects.retain(|project| project.path != removed.path);
+        if let Err(e) = self.persist(&doc) {
+            doc.projects.push(removed);
+            return Err(format!("无法保存项目列表: {e}"));
+        }
         Ok(Self::snapshot(&doc))
     }
 

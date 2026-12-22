@@ -18,7 +18,7 @@ The screenshot shows a local demo session with no conversations. It marks projec
 - **Model configuration.** Multiple model profiles, per-model limits, and optional document and video models. Configure these in `settings.json` or the desktop settings window.
 - **Sessions and memory.** Project-scoped conversations, facts and task memory, session search, and a global wiki knowledge base.
 - **Interfaces.** Local Web UI, Electron desktop, mobile access through an authenticated QR URL, a VM screen viewer, and a headless CLI. The top-right More menu shows the app version.
-- **Execution choices.** VM execution is the default. Explicit host mode is available. Linux uses QEMU + KVM by default, with Firecracker available as an alternative.
+- **Execution choices.** New projects default to a VM-native worktree. Hybrid projects synchronize files with the host. Local projects use host tools. Linux uses QEMU + KVM by default, with Firecracker available as an alternative.
 
 ## Install
 
@@ -73,7 +73,7 @@ Create `~/.nonoclaw/settings.json` or use the desktop settings window. For examp
 
 User settings live in `~/.nonoclaw/settings.json`. Project settings live in `.nonoclaw/settings.json`, and local project overrides in `.nonoclaw/settings.local.json`. `--settings PATH` supplies an explicit file. The actual field definitions and merge rules are in [`rust/crates/engine/src/settings.rs`](rust/crates/engine/src/settings.rs). Keep credentials out of committed project files.
 
-`vm.defaultExecution` accepts `vm` or `host`. `vm.backend` accepts `qemu` or `firecracker`. QEMU uses an isolated workspace automatically. Set `vm.workspaceMode` to `isolated` when using Firecracker if you want the same synchronization policy. The default context compaction threshold is 150,000 tokens when no context window is configured. With a configured window, the threshold is capped to leave output headroom. Set `contextWindow` per model to reflect the actual provider limit.
+Existing directories without a project mode inherit the global execution and workspace defaults. A mode chosen at creation takes priority over those defaults. `vm.defaultExecution` accepts `vm` or `host`. `vm.backend` accepts `qemu` or `firecracker`. QEMU uses an isolated workspace automatically. Set `vm.workspaceMode` to `isolated` when using Firecracker if you want the same synchronization policy. The default context compaction threshold is 150,000 tokens when no context window is configured. With a configured window, the threshold is capped to leave output headroom. Set `contextWindow` per model to reflect the actual provider limit.
 
 ### Lean coding profile
 
@@ -87,17 +87,27 @@ To compare prompt and tool sizes locally, run `cd rust && cargo test -p nonoclaw
 
 ## VM and project data
 
-![Project and VM data flow](docs/assets/vm-workspace.svg)
+Select the project at the bottom of the sidebar and choose **New project** (新建项目). Use a local browser or Electron. Adding an existing directory preserves its current settings.
 
-In VM mode, selecting a project starts its default VM. Switching projects or exiting the backend stops the previous guest while retaining its disk. Each project has its own instance under `~/.nonoclaw/projects/<project-key>/vm/default/`. The VM Screen Viewer shows the guest desktop, including browser, terminal, and file manager when those apps are open. Browser and desktop tools can operate in that guest.
+| Mode | Files and Git | When to use it |
+| --- | --- | --- |
+| VM-native (default) | One working tree and repository on the VM disk | Start empty or clone a GitHub HTTPS or SSH URL. Leave the branch blank for the default. |
+| Hybrid | Host files synchronized with an isolated guest. Git runs in the VM. | Keep editing with a host IDE. |
+| Local | Files, commands and Git run on the host | Work without a VM. |
 
-In isolated mode, the project is copied to `/workspace/<project-name>` in the guest. File and command tools synchronize before use, and desktop changes are synchronized back. When both sides changed the same file, the host copy wins after available versions are saved in the instance's `conflicts/` directory. `.git`, `.nonoclaw`, `node_modules`, `target`, `release`, `.cache`, `coverage`, and `.next` are excluded. Guest-only files can sync back. Check the viewer or conflicts list when a transfer fails.
+VM-native mode checks out the repository inside the guest. It skips host alignment, dependency synchronization and file mirroring. Click a file to open it in the VM desktop terminal editor. Removing a project from the list preserves its disk. To restore the entry, add the existing `~/.nonoclaw/native-workspaces/<name>` directory. Back up the stopped VM before deleting any private data. Push commits regularly to preserve them outside the VM.
+
+In VM mode, selecting a project starts its default VM. Switching projects or exiting the backend stops the previous guest while retaining its disk. Native instances live in `~/.nonoclaw/native-vms/<name>/default/`. Hybrid instances remain in `~/.nonoclaw/projects/<project-key>/vm/default/`. The VM Screen Viewer shows the guest desktop, including browser, terminal, and file manager when those apps are open. Browser and desktop tools can operate in that guest.
+
+![Hybrid workspace synchronization](docs/assets/vm-workspace.svg)
+
+In hybrid mode, the project is copied to `/workspace/<project-name>` in the guest. File and command tools synchronize before use, and desktop changes are synchronized back. When both sides changed the same file, the host copy wins after available versions are saved in the instance's `conflicts/` directory. `.git`, `.nonoclaw`, `node_modules`, `target`, `release`, `.cache`, `coverage`, and `.next` are excluded. Guest-only files can sync back. Check the viewer or conflicts list when a transfer fails.
 
 To keep Git access available while your laptop is off, run the backend and guest on an always-on Linux server with [GitHub App authentication](CLOUD-GITHUB.md).
 
 On Linux and macOS, isolated VMs can reuse the host’s GitHub CLI login. Run `gh auth login` once on the host. Git runs inside the VM, with read access to the bound repository. Confirm pushes and PR changes in the local Git pane. No host private key or token is copied into the guest.
 
-In VM mode, the Git pane, commit patches and agent summaries query the active project's guest workspace. They never fall back to host Git. An unavailable guest, a missing repository and a branch with no commits have distinct states. Open Files & Git or refresh after a terminal commit. On a local client, use the isolated VM Git manager to import GitHub or bundle history, stage files, commit and push the confirmed SHA to the same branch on origin. The branch menu can fetch origin, create and switch branches, fast-forward and merge after a clean-worktree check. Preview imports and diffs, stage or restore individual hunks, stash work, or resolve merge and rebase conflicts in a separate worktree. The manager also supports GitHub pull requests, operation history and VM-only worktrees with submodules. See [VM Git](VM-GIT.md). Import keeps the current files and never replaces an existing repository. Only explicit host mode runs Git on the host for these queries.
+In VM mode, the Git pane, commit patches and agent summaries query the active project's guest workspace. They never fall back to host Git. An unavailable guest, a missing repository and a branch with no commits have distinct states. Open Files & Git or refresh after a terminal commit. On a local client, use the VM Git manager to stage files, commit and push the confirmed SHA to the same branch on origin. The branch menu can fetch origin, create and switch branches, fast-forward and merge after a clean-worktree check. Preview imports and diffs, stage or restore individual hunks, stash work, or resolve merge and rebase conflicts in a separate worktree. The manager also supports GitHub pull requests, operation history and VM-only worktrees with submodules. See [VM Git](VM-GIT.md). Hybrid mode also supports GitHub and bundle history import. Import keeps the current files and never replaces an existing repository. Only explicit host mode runs Git on the host for these queries.
 
 The VM image builder is [`scripts/vm/build-image.sh`](scripts/vm/build-image.sh). It expects a Debian 12 nocloud image and a Firecracker ELF kernel in `release/vm/`, then writes kernels, the base ext4 disk, initrd, and SSH keys to `~/.nonoclaw/vm/`. The source file header lists asset names and overrides such as `MIRROR` and `SIZE_GB`. Building the image is separate from installing the app.
 
@@ -183,7 +193,7 @@ nonoclaw --serve-http 127.0.0.1:8765
 - `skillDisclosure` 可选 `search` 按需搜索、`index` 列出名称或 `all` 加入技能说明。自动筛选 MCP 时，`mcpNoMatchPolicy: "safe"` 会在没有匹配项时展示 `mcpSafeTools` 中的完整工具名，例如 `["mcp__docs__search"]`。工具权限仍独立检查。
 - 语音识别使用 `ELEVENLABS_API_KEY`，可在系统环境或「运行环境 → env」中设置。旧的顶层 `elevenlabsApiKey` 不再读取。
 
-虚拟机策略由启动时的用户全局配置和显式 `--settings` 决定，后者按字段覆盖前者。项目文件和项目本地文件中的 `vm` 和 `env.NONOCLAW_VM_DIR` 配置会被忽略并提示，避免项目自行切回宿主机。切换项目沿用同一执行策略。QEMU 使用隔离工作区。
+虚拟机默认配置由启动时的用户全局配置和显式 `--settings` 决定，后者按字段覆盖前者。项目文件和项目本地文件中的 `vm` 和 `env.NONOCLAW_VM_DIR` 配置会被忽略并提示，避免项目自行切回宿主机。新建项目时选定的工作区模式优先于全局默认值，已有目录没有单独设置时沿用原有策略。
 
 Windows 便携包只保留密钥变量引用。打包后应在目标机器配置对应环境变量。构建脚本已移除 `--include-current-secrets`。
 
@@ -192,11 +202,21 @@ Lean 默认只带 ToolSearch、Read、Edit、Bash、Grep、Glob，额外工具�
 
 ### 项目 VM 与同步
 
-![项目和 VM 的数据流](docs/assets/vm-workspace.svg)
+点击桌面版或本机网页左下角的项目名，选择 **新建项目**。已有目录继续使用「添加已有目录」，不会自动迁移。
 
-默认执行方式为 VM，Linux 默认后端为 QEMU + KVM。每个项目有独立磁盘，切换项目时启动新项目的 VM 并停止前一个，磁盘保留。隔离模式下，项目文件位于 VM 的 `/workspace/<项目名>`。运行文件或命令工具前会同步，图形桌面上的改动也会回传宿主机。双端冲突时先在实例的 `conflicts/` 目录备份，再以宿主机版本为准。`.git`、依赖和构建产物等目录不参与同步。
+| 模式 | 工作文件与 Git | 适用场景 |
+| --- | --- | --- |
+| VM 原生（默认） | 源码和 Git 仓库都在 VM 持久磁盘内 | 新建空项目，或填写 GitHub HTTPS / SSH 地址直接克隆，分支留空使用默认分支 |
+| 混合 | 宿主机工作文件与 VM 同步，Git 在 VM 中执行 | 使用本机 IDE 编辑，同时让 Agent 在 VM 内工作 |
+| 本地 | 文件、命令和 Git 均在宿主机 | 无需运行 VM |
 
-打开隔离 VM 项目时，NonoClaw 会按宿主机当前分支和提交对齐 VM，并在 VM 内检查 npm 和 Cargo 锁定依赖。也可以在「文件与 Git → 管理 → 与宿主机对齐」手动重试。VM 独有提交保留在备份分支，未提交的工作文件继续按上述规则同步。详见[对齐与恢复](VM-GIT.md#与宿主机对齐)。
+**VM 原生**只在 VM 内检出源码，不执行宿主机对齐、依赖同步或文件回传。点击文件可在 VM 桌面的终端编辑器中打开。原生项目默认存放在 `~/.nonoclaw/native-vms/<项目名>/default/`，请及时推送提交，并在停机后备份磁盘。从项目列表移除会保留磁盘，重新添加已有目录 `~/.nonoclaw/native-workspaces/<项目名>` 可恢复入口。
+
+![混合模式的数据流](docs/assets/vm-workspace.svg)
+
+Linux 默认后端为 QEMU + KVM。每个 VM 项目有独立磁盘，切换项目会停止前一个项目的 VM 并保留磁盘。**混合模式**下，项目文件位于 VM 的 `/workspace/<项目名>`。运行文件或命令工具前会同步，图形桌面上的改动也会回传宿主机。双端冲突时先在实例的 `conflicts/` 目录备份，再以宿主机版本为准。`.git`、依赖和构建产物等目录不参与同步。
+
+打开混合模式项目时，NonoClaw 会按宿主机当前分支和提交对齐 VM，并在 VM 内检查 npm 和 Cargo 锁定依赖。也可以在「文件与 Git → 管理 → 与宿主机对齐」手动重试。VM 独有提交保留在备份分支，未提交的工作文件继续按上述规则同步。详见[对齐与恢复](VM-GIT.md#与宿主机对齐)。
 
 桌面退出和切换项目会等待文件同步校验。同步失败时可重试、取消或强制操作。强制操作后，重新打开原项目时会尝试恢复，磁盘或清单损坏仍需先修复。文件同步不会提交或推送代码。
 
@@ -204,7 +224,7 @@ Lean 默认只带 ToolSearch、Read、Edit、Bash、Grep、Glob，额外工具�
 
 Linux 和 macOS 的隔离 VM 可复用宿主机 GitHub 登录。宿主机执行一次 `gh auth login`，新旧 VM 启动时自动为绑定仓库配置只读访问。推送和 PR 写操作由本机 Git 面板确认，宿主机私钥和令牌不会复制到 VM。
 
-VM 模式下，Git 面板、提交补丁和 Agent 的 Git 摘要均从当前项目绑定的 VM 工作目录读取。VM 不可用、目录没有仓库、仓库尚无提交会分别显示，读取失败不会回退到宿主机。终端提交后，可重新打开“文件与 Git”或点击刷新。上游差距基于 VM 已有的跟踪分支，刷新不会执行 fetch。本机客户端可在隔离 VM 的 Git 面板导入 GitHub 或 bundle 历史、按文件暂存、提交和确认推送。「分支与远端」支持获取 origin、新建与切换分支、快进和合并。支持迁移预览、按块暂存和还原、储藏、交互合并与变基、GitHub PR、操作记录、独立工作树及子模块。导入保留现有工作文件，已有仓库不会被覆盖。只有显式选择 host 模式才在宿主机执行这些 Git 查询。参见 [VM Git 工作流设计](VM-GIT.md)。
+VM 模式下，Git 面板、提交补丁和 Agent 的 Git 摘要均从当前项目绑定的 VM 工作目录读取。VM 不可用、目录没有仓库、仓库尚无提交会分别显示，读取失败不会回退到宿主机。终端提交后，可重新打开“文件与 Git”或点击刷新。上游差距基于 VM 已有的跟踪分支，刷新不会执行 fetch。本机客户端可在 VM 的 Git 面板按文件暂存、提交和确认推送。混合模式还可导入 GitHub 或 bundle 历史。「分支与远端」支持获取 origin、新建与切换分支、快进和合并。支持迁移预览、按块暂存和还原、储藏、交互合并与变基、GitHub PR、操作记录、独立工作树及子模块。导入保留现有工作文件，已有仓库不会被覆盖。只有显式选择 host 模式才在宿主机执行这些 Git 查询。参见 [VM Git 工作流设计](VM-GIT.md)。
 
 从 Firecracker 切换到 QEMU 时，停机后会先备份磁盘；新后端启动失败会恢复原磁盘与状态。备份保留在实例旁的 `.backend-backups/`，不会自动删除。VM 基础镜像由 [`scripts/vm/build-image.sh`](scripts/vm/build-image.sh) 构建，所需原始文件见脚本开头说明。
 

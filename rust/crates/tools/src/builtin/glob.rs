@@ -49,7 +49,7 @@ impl Tool for GlobTool {
         &self,
         input: Value,
         ctx: &ToolCtx<'_>,
-        _cancel: CancellationToken,
+        cancel: CancellationToken,
     ) -> Result<ToolResult> {
         let pattern = input["pattern"].as_str().ok_or_else(|| Error::Tool {
             tool: "Glob".into(),
@@ -60,14 +60,33 @@ impl Tool for GlobTool {
             .map(|p| ctx.environment.resolve_user_path(ctx.cwd, p))
             .unwrap_or_else(|| ctx.environment.effective_cwd(ctx.cwd));
 
-        if let Some(result) = crate::vm::workspace::run(ctx.cwd, json!({
-            "op": "glob", "base": crate::vm::workspace::project_path(ctx.cwd, input["path"].as_str().unwrap_or("."))?, "pattern": pattern
-        }), &CancellationToken::new()).await? {
-            let isolated = crate::vm::backend::load_vm_settings().workspace_mode.as_deref() == Some("isolated");
-            let body = result["paths"].as_array().into_iter().flatten().filter_map(Value::as_str)
+        if let Some(result) = crate::vm::workspace::run(
+            ctx.cwd,
+            json!({
+                "op": "glob", "base": input["path"].as_str().unwrap_or("."), "pattern": pattern
+            }),
+            &cancel,
+        )
+        .await?
+        {
+            let isolated = crate::vm::backend::settings_for(ctx.cwd)
+                .workspace_mode
+                .as_deref()
+                == Some("isolated");
+            let body = result["paths"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
                 .map(|p| crate::vm::workspace::display_guest_path(ctx.cwd, p, isolated))
-                .collect::<Vec<_>>().join("\n");
-            return Ok(ToolResult::ok(if body.is_empty() { "No files matched.".into() } else { body }).in_vm());
+                .collect::<Vec<_>>()
+                .join("\n");
+            return Ok(ToolResult::ok(if body.is_empty() {
+                "No files matched.".into()
+            } else {
+                body
+            })
+            .in_vm());
         }
 
         let mut found = ctx.environment.glob(&base, pattern).await?;

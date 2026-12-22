@@ -5,6 +5,7 @@ import { getBrowserAccessToken, getMobileAccessToken } from "../security";
 
 interface Props {
   root: string;
+  native: boolean;
   entries: FileEntry[];
   onOpen: (path: string, forceCode: boolean) => void;
   onRefresh: () => void;
@@ -49,7 +50,7 @@ function fileGlyph(name: string): string {
   }
 }
 
-export default function FileTree({ root, entries, onOpen, onRefresh, collapsed, onToggleCollapsed, onSwitchProject }: Props) {
+export default function FileTree({ root, native, entries, onOpen, onRefresh, collapsed, onToggleCollapsed, onSwitchProject }: Props) {
   // ALL directories collapsed by default — user expands what they need.
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set<string>());
   const [switcher, setSwitcher] = useState(false);
@@ -77,9 +78,11 @@ export default function FileTree({ root, entries, onOpen, onRefresh, collapsed, 
   }, [menu, closeMenu]);
 
   const openMenu = useCallback((entry: FileEntry, element: HTMLButtonElement, x: number, y: number) => {
+    // The HTTP download endpoint serves host files only.
+    if (native) return;
     menuOrigin.current = element;
     setMenu({ entry, x, y });
-  }, []);
+  }, [native]);
 
   const download = useCallback((entry: FileEntry) => {
     if (entry.is_dir) return;
@@ -264,7 +267,7 @@ export default function FileTree({ root, entries, onOpen, onRefresh, collapsed, 
                 openMenu(e, event.currentTarget, event.clientX, event.clientY);
               }}
               onKeyDown={(event) => contextKey(event, e)}
-              title={`${e.path} — click to open · shift+click for VS Code`}
+              title={native ? `${e.path} · 在 VM 桌面打开` : `${e.path} — click to open · shift+click for VS Code`}
             >
               <span className="tree-row__glyph">{fileGlyph(e.name)}</span>
               <span className="tree-row__name">{e.name}</span>
@@ -274,7 +277,7 @@ export default function FileTree({ root, entries, onOpen, onRefresh, collapsed, 
       </div>
       )}
       <iframe name="nonoclaw-download-target" className="download-target" title="Download target" />
-      {menu && createPortal(
+      {!native && menu && createPortal(
         <div
           className="filetree-menu"
           role="menu"

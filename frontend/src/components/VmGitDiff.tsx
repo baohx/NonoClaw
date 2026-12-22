@@ -11,7 +11,7 @@ type Preview = {
 };
 type Backups = { backups: { id: string; path: string; time: number }[] };
 
-export function VmGitDiff({ view, run }: { view: GitView; run: (a: GitAction) => Promise<void> }) {
+export function VmGitDiff({ view, native, run }: { view: GitView; native: boolean; run: (a: GitAction) => Promise<void> }) {
   const [selected, setSelected] = useState("");
   const [confirm, setConfirm] = useState("");
   const result = view.extra?.diff as Preview | Backups | undefined;
@@ -46,7 +46,7 @@ export function VmGitDiff({ view, run }: { view: GitView; run: (a: GitAction) =>
     </div>}
     {diff && <>
       <p>{diff.staged ? "HEAD → 暂存区" : "暂存区 → 工作区"} · {diff.editable
-        ? diff.staged ? "撤销暂存会保留工作文件" : "还原会先在 VM 备份原文件，再修改工作区并同步到宿主机"
+        ? diff.staged ? "撤销暂存会保留工作文件" : "还原会先在 VM 备份原文件，再修改工作区" + (native ? "" : "并同步到宿主机")
         : "仅普通文本修改支持分块，请按文件操作"}</p>
       <code>{sanitizeBrowserText(diff.header)}</code>
       <section style={{ maxHeight: "38vh", overflow: "auto" }}>

@@ -38,7 +38,8 @@ class WorkspaceTest(unittest.TestCase):
         self.assertTrue(self.call("scan", init=True)["fresh"])
         name = "nested/换 行\nfile"
         self.put(name, None)
-        self.assertEqual(self.call("scan"), dict(files={name:digest(b"data")}, fresh=False, blocked=[]))
+        self.assertEqual(self.call("scan"), dict(files={name:digest(b"data")}, fresh=False,
+                                                blocked=[], executable=[name]))
         result = self.call("get", path=name, expected=digest(b"data"))
         self.assertEqual(base64.b64decode(result["data"]), b"data")
         self.assertEqual(result["mode"], 0o755)
@@ -89,7 +90,9 @@ class WorkspaceTest(unittest.TestCase):
         items = [dict(op="apply", path=name, expected=None, mode=0o644, data="YQ==")
                  for name in ("foo", "nested/file")]
         self.assertEqual(self.call("batch", items=items), {})
-        self.assertEqual(self.call("scan")["files"], {"foo":digest(b"a"), "nested/file":digest(b"a")})
+        scan = self.call("scan")
+        self.assertEqual(scan["files"], {"foo":digest(b"a"), "nested/file":digest(b"a")})
+        self.assertEqual(scan["executable"], [])
 
 
 if __name__ == "__main__":

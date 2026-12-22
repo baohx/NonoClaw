@@ -573,6 +573,7 @@ fn foreign_git_snapshot(message: &Message) -> bool {
 }
 
 fn prepare_messages_for_request(
+    vm_mode: bool,
     messages: &[Message],
     supports_images: bool,
     history_max_chars: usize,
@@ -592,7 +593,7 @@ fn prepare_messages_for_request(
     // A resumed session can contain host snapshots from older builds. Keep
     // the transcript intact, but never present those as VM observations.
     let original_len = canonical.len();
-    if nonoclaw_tools::vm::vm_mode() {
+    if vm_mode {
         canonical.retain(|message| !foreign_git_snapshot(message));
     }
     let frozen_idx = if original_len == canonical.len() {
@@ -1006,6 +1007,7 @@ fn tool_payload_priority(
 }
 
 fn build_tool_payload(
+    vm_mode: bool,
     registry: &ToolRegistry,
     visible: &std::collections::HashSet<String>,
     allow_filter: Option<&[String]>,
@@ -1013,7 +1015,7 @@ fn build_tool_payload(
     max_schema_chars: usize,
 ) -> (Vec<ToolSchema>, Vec<crate::prompt::ToolPromptEntry>) {
     let mut definitions = registry.definitions_for_names(visible, allow_filter);
-    if nonoclaw_tools::vm::vm_mode() {
+    if vm_mode {
         definitions.retain(|d| !nonoclaw_tools::mcp::external_ui_tool(&d.name));
     } else {
         definitions.retain(|d| d.name != "VmDesktop");
@@ -2024,7 +2026,13 @@ impl QueryEngine {
         drop(texts);
         let mut run_prompt = self.options.append_system_prompt.clone();
         let mut core_tools = self.options.core_tools.clone();
-        if nonoclaw_tools::vm::vm_mode() {
+        let vm_mode = nonoclaw_tools::vm::backend::vm_mode_for(cwd);
+        if vm_mode {
+            if nonoclaw_tools::vm::backend::is_native(cwd) {
+                run_prompt.get_or_insert_with(String::new).push_str(&format!(
+                    "\nVM-native project: the only worktree and Git repository live in {} on the persistent default VM. Use relative paths. The host project path is a session identifier only. Do not sync or align with the host.",
+                    nonoclaw_tools::vm::workspace::workspace_root(cwd)));
+            }
             for name in ["VmBrowser", "VmDesktop"] {
                 visible_tools.insert(name.into());
                 if !core_tools.iter().any(|t| t == name) {
@@ -2044,6 +2052,7 @@ impl QueryEngine {
         let tool_schema_max_chars =
             crate::budget::ContextBudget::chars(context_budget.tool_schema_tokens, chars_per_token);
         let (mut tool_defs, tool_prompts) = build_tool_payload(
+            vm_mode,
             &self.registry,
             &visible_tools,
             allow_filter,
@@ -2345,6 +2354,7 @@ impl QueryEngine {
                 };
                 let priority = tool_payload_priority(&core_tools, &next_activated, &extras_order);
                 let (next_defs, next_prompts) = build_tool_payload(
+                    vm_mode,
                     &self.registry,
                     &visible_tools,
                     refreshed_allow_filter,
@@ -2802,6 +2812,7 @@ impl QueryEngine {
                 .status(ProviderFeature::Images)
                 .is_supported();
             let mut request_messages = prepare_messages_for_request(
+                vm_mode,
                 &self.messages,
                 supports_images,
                 crate::budget::ContextBudget::chars(history_budget, chars_per_token),
@@ -3020,6 +3031,7 @@ impl QueryEngine {
                                 });
                                 let params2 = RequestParams {
                                     messages: prepare_messages_for_request(
+                                        vm_mode,
                                         &self.messages,
                                         supports_images,
                                         crate::budget::ContextBudget::chars(
@@ -5090,7 +5102,7 @@ mod tests {
                 false,
             )])),
         ];
-        let prepared = prepare_messages_for_request(&messages, true, 1_000_000, 10_000, 0);
+        let prepared = prepare_messages_for_request(true, &messages, true, 1_000_000, 10_000, 0);
         let serialized = serde_json::to_string(&prepared).unwrap();
         assert!(!serialized.contains("hunter2"), "kv secret leaked");
         assert!(!serialized.contains("MIIEow"), "private key body leaked");
@@ -5130,12 +5142,13 @@ mod tests {
             image(&"a".repeat(100)),
             image(&"b".repeat(100)),
         ]))];
-        let projected = prepare_messages_for_request(&messages, true, 10_000, 120, 0);
+        let projected = prepare_messages_for_request(true, &messages, true, 10_000, 120, 0);
         assert_eq!(count_images(&projected), 0);
 
         // A budget covering two image estimates keeps both — image count is
         // the budget dimension now, not base64 size.
         let projected = prepare_messages_for_request(
+            true,
             &messages,
             true,
             10_000,
@@ -5387,8 +5400,14 @@ mod tests {
             .unwrap()
             .chars()
             .count();
-        let (schemas, _) =
-            build_tool_payload(&registry, &visible, None, &["ToolSearch".into()], max_chars);
+        let (schemas, _) = build_tool_payload(
+            true,
+            &registry,
+            &visible,
+            None,
+            &["ToolSearch".into()],
+            max_chars,
+        );
         let actual_chars: usize = schemas
             .iter()
             .map(|schema| serde_json::to_string(schema).unwrap().chars().count())
@@ -5422,7 +5441,7 @@ mod tests {
             let allow =
                 (!options.allowed_tools.is_empty()).then_some(options.allowed_tools.as_slice());
             let (schemas, prompts) =
-                build_tool_payload(&registry, &visible, allow, &priority, usize::MAX);
+                build_tool_payload(true, &registry, &visible, allow, &priority, usize::MAX);
             let (blocks, _) = crate::prompt::build_system_blocks_with_profile_measured_and_limits(
                 Path::new("/__lean_fixture__"),
                 &Default::default(),
@@ -5500,6 +5519,7 @@ mod tests {
         let visible = selected_tool_names(&registry, &options, "hello", &activated);
         let priority = tool_payload_priority(&options.core_tools, &[], &[]);
         let (schemas, tool_prompts) = build_tool_payload(
+            true,
             &registry,
             &visible,
             None,
@@ -5716,6 +5736,7 @@ mod tests {
         let visible = selected_tool_names(&registry, &options, "hello", &activated);
         let priority = tool_payload_priority(&options.core_tools, &activated_order, &[]);
         let (schemas, _) = build_tool_payload(
+            true,
             &registry,
             &visible,
             None,

@@ -76,7 +76,7 @@ def authorize_checkout(view, plan):
     lock = os.open(".", os.O_DIRECTORY)
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     print(json.dumps(dict(checkout=plan)), flush=True)
-    require(sys.stdin.buffer.readline() == b"ok\n", "宿主机未确认文件基线")
+    require(sys.stdin.buffer.readline() == b"ok\n", "文件校验未通过")
     require(inspect_repo()[0]["version"] == view["version"], "仓库已变化，请刷新")
 
 
@@ -447,8 +447,8 @@ def execute(action):
         return import_repo(action)
     view, hashes = inspect_repo()
     if kind == "inspect":
-        return "同步检查完成"
-    require(view["version"] == action["version"], "文件、暂存区或分支已变化，请重新同步检查")
+        return "VM 仓库检查完成"
+    require(view["version"] == action["version"], "文件、暂存区或分支已变化，请刷新仓库状态")
     require(not view["extra"].get("flow") or
             (kind == "advanced" and action["op"].startswith("flow_")), "请先完成或取消冲突处理")
     if any(f.get("gitlink") for f in view["files"]):
@@ -484,9 +484,9 @@ def execute(action):
         require(all(f["y"] == " " for f in view["files"] if f["path"] in staged),
                 "暂存后文件又有变化，请重新暂存后提交")
     if kind != "unstage":
-        # Host verifies only these literal paths against a fresh scan, including deletions.
+        # Validate the selected paths. Hybrid workspaces also compare the host hashes.
         print(json.dumps(dict(check={p: hashes[p] for p in paths})), flush=True)
-        require(sys.stdin.buffer.readline() == b"ok\n", "同步校验失败")
+        require(sys.stdin.buffer.readline() == b"ok\n", "文件校验未通过")
     require(inspect_repo()[0]["version"] == view["version"], "校验期间仓库发生变化，请刷新")
     if kind == "commit":
         verify_index(paths, action.get("partial"))

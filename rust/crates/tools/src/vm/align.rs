@@ -381,6 +381,10 @@ pub(super) async fn run(cwd: &Path, inst: &VmInstance, manual: bool) -> Status {
         ok: false,
         message: String::new(),
     };
+    if backend::is_native(cwd) {
+        status.message = "VM 原生工作区不与宿主机对齐".into();
+        return status;
+    }
     let result = tokio::time::timeout(
         Duration::from_secs(540),
         perform(cwd, inst, &mut status, manual),

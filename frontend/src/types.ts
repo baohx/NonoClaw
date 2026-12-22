@@ -698,14 +698,18 @@ export interface ModelsHealthMsg {
   results: ModelHealthEntry[];
 }
 
+export type ProjectMode = "native" | "hybrid" | "local";
+
 export interface RegisteredProject {
   path: string;
   name: string;
   added_at: string;
+  mode?: ProjectMode | "shared";
 }
 
 export interface ProjectsListMsg {
   type: "projects_list";
+  created_path?: string;
   projects: RegisteredProject[];
 }
 
@@ -829,6 +833,10 @@ export interface AddProjectRequest {
   path: string;
 }
 
+export type CreateProjectRequest =
+  | { type: "create_project"; mode: "native"; name: string; source?: string; branch?: string }
+  | { type: "create_project"; mode: "hybrid" | "local"; name: ""; path: string };
+
 export interface RemoveProjectRequest {
   type: "remove_project";
   path: string;
@@ -875,6 +883,7 @@ export type ClientMsg =
   | SwitchProjectRequest
   | ListProjectsRequest
   | AddProjectRequest
+  | CreateProjectRequest
   | RemoveProjectRequest
   | ProjectInfoRefreshRequest
   | ModelsHealthCheckRequest

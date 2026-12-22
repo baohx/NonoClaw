@@ -52,8 +52,24 @@ impl ProjectService {
         }
     }
 
-    pub(super) fn file_tree_for(&self, project: &ProjectContext) -> Vec<FileEntry> {
-        build_file_tree(project.cwd())
+    pub(super) async fn file_tree_for(
+        &self,
+        project: &ProjectContext,
+    ) -> Result<Vec<FileEntry>, String> {
+        let cwd = project.cwd();
+        if !nonoclaw_tools::vm::project::is_native(cwd) {
+            return Ok(build_file_tree(cwd));
+        }
+        let tree = nonoclaw_tools::vm::project::native_files(
+            cwd,
+            None,
+            FILE_TREE_SKIP_DIRS,
+            FILE_TREE_MAX_DEPTH,
+            FILE_TREE_MAX_ENTRIES,
+        )
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+        serde_json::from_str(&tree).map_err(|_| "无法解析 VM 文件列表".into())
     }
 
     pub(super) async fn snapshot_for(
@@ -179,12 +195,29 @@ impl ProjectService {
         crate::project_info::git_show(project.cwd(), sha).await
     }
 
-    pub(super) fn open_for(
+    pub(super) async fn open_for(
         &self,
         project: &ProjectContext,
         relative: &str,
         force_code: bool,
     ) -> std::io::Result<()> {
+        if nonoclaw_tools::vm::project::is_native(project.cwd()) {
+            let relative = Path::new(relative)
+                .strip_prefix(project.cwd())
+                .ok()
+                .and_then(Path::to_str)
+                .unwrap_or(relative);
+            return nonoclaw_tools::vm::project::native_files(
+                project.cwd(),
+                Some(relative),
+                &[],
+                0,
+                0,
+            )
+            .await
+            .map(|_| ())
+            .map_err(std::io::Error::other);
+        }
         let roots = open_roots(project.cwd());
         let full = resolve_within(&roots, relative).ok_or_else(|| {
             std::io::Error::new(

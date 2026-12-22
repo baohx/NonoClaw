@@ -30,7 +30,7 @@
           "type": "string"
         },
         "file_path": {
-          "description": "The absolute path to the file to write (must be absolute, not relative)",
+          "description": "The file to write (absolute path or relative to the active workspace)",
           "type": "string"
         }
       },
@@ -46,7 +46,7 @@
     "input_schema": {
       "properties": {
         "file_path": {
-          "description": "The absolute path to the file to modify",
+          "description": "The file to modify (absolute path or relative to the active workspace)",
           "type": "string"
         },
         "hash_line": {

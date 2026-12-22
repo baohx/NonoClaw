@@ -85,9 +85,7 @@ impl Tool for BashTool {
     ) -> Result<ToolResult> {
         let raw_command = require_command(&input)?;
 
-        // Route to the microVM when the user asked for VM-default execution and
-        // a running instance exists. The guest sees the project at /workspace
-        // (NFS), so relative paths and git work the same as on the host.
+        // Only local projects may fall through to the host shell.
         if let Some(result) =
             crate::vm::maybe_run_in_vm(ctx.cwd, &raw_command, &input, &cancel).await
         {

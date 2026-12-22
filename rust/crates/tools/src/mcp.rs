@@ -867,7 +867,7 @@ impl Tool for McpTool {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        if external_ui_tool(&self.full_name) && crate::vm::vm_mode() {
+        if external_ui_tool(&self.full_name) && crate::vm::backend::vm_mode_for(_ctx.cwd) {
             return Err(Error::Other(
                 "External UI disabled in VM mode. Use VmBrowser or VmDesktop.".into(),
             ));

@@ -15,7 +15,7 @@ const MAX_RESULT_CHARS: usize = 64_000;
 /// line; truncate it so the redaction layer sees a bounded payload.
 const MAX_LINE_CHARS: usize = 4_000;
 
-const PROMPT: &str = "Reads a file from the local filesystem. You can access any file directly by using this tool.\nAssume this tool is able to read all files on the machine. If the User provides a path to a file assume that path is valid. It is okay to read a file that does not exist; an error will be returned.\n\nUsage:\n- The file_path parameter can be an absolute path or a path relative to cwd (e.g. paths returned by Glob or Grep)\n- By default, it reads up to 2000 lines starting from the beginning of the file\n- You can optionally specify a line offset and limit (especially handy for long files), but it's recommended to read the whole file by not providing these parameters\n- Results are returned using cat -n format, with line numbers starting at 1\n- This tool allows reading images (PNG, JPG, etc.) as content is presented visually (multimodal).\n- This tool can read Jupyter notebooks (.ipynb) and returns all cells with their outputs.\n- This tool can only read files, not directories. To read a directory, use an `ls` command via the Bash tool.\n- If you read a file that exists but has empty contents you will receive a system reminder warning in place of file contents.";
+const PROMPT: &str = "Reads a file in the active workspace. In VM mode, only paths under the project root are available. It is okay to read a file that does not exist; an error will be returned.\n\nUsage:\n- The file_path parameter can be an absolute path or a path relative to cwd (e.g. paths returned by Glob or Grep)\n- By default, it reads up to 2000 lines starting from the beginning of the file\n- You can optionally specify a line offset and limit (especially handy for long files), but it's recommended to read the whole file by not providing these parameters\n- Results are returned using cat -n format, with line numbers starting at 1\n- This tool allows reading images (PNG, JPG, etc.) as content is presented visually (multimodal).\n- This tool can read Jupyter notebooks (.ipynb) and returns all cells with their outputs.\n- This tool can only read files, not directories. To read a directory, use an `ls` command via the Bash tool.\n- If you read a file that exists but has empty contents you will receive a system reminder warning in place of file contents.";
 
 pub struct ReadTool;
 
@@ -28,7 +28,7 @@ impl Tool for ReadTool {
         PROMPT
     }
     fn description(&self) -> &'static str {
-        "Read a file from the local filesystem."
+        "Read a file from the active workspace."
     }
     fn snippet(&self) -> String {
         "Read a file with optional offset/limit".to_string()
@@ -88,7 +88,7 @@ impl Tool for ReadTool {
         // (SSH keys, cloud tokens, dotenv, private-key material). This runs in
         // every permission mode, bypass included — the agent must use a
         // scrubbed, non-secret source for secrets.
-        if crate::sensitive::is_sensitive_path(&path) {
+        if !crate::vm::backend::is_native(ctx.cwd) && crate::sensitive::is_sensitive_path(&path) {
             return Ok(ToolResult::error(format!(
                 "refusing to read {}: path may contain credentials (SSH/cloud/dotenv/private-key). \
                  Read does not expose secret material; provide the value via env vars or a \
@@ -103,7 +103,7 @@ impl Tool for ReadTool {
         if let Some(result) = crate::vm::workspace::run(
             ctx.cwd,
             json!({
-                "op": "read", "path": crate::vm::workspace::project_path(ctx.cwd, file_path)?,
+                "op": "read", "path": file_path,
                 "offset": offset.unwrap_or(1), "limit": limit.unwrap_or(MAX_LINES)
             }),
             &cancel,
@@ -113,7 +113,7 @@ impl Tool for ReadTool {
             if result["binary"].as_bool().unwrap_or(false) {
                 return Ok(ToolResult::ok(format!(
                     "({} — file appears to be binary, skipped)",
-                    path.display()
+                    result["path"].as_str().unwrap_or(file_path)
                 ))
                 .in_vm());
             }

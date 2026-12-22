@@ -5,7 +5,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
-use super::{load_vm_settings, ssh, vm_mode};
+use super::{
+    backend::{settings_for, vm_mode_for},
+    ssh,
+};
 use crate::tool::{Tool, ToolCtx, ToolResult};
 
 pub struct VmDesktopTool;
@@ -180,13 +183,13 @@ impl Tool for VmDesktopTool {
         ctx: &ToolCtx<'_>,
         cancel: CancellationToken,
     ) -> Result<ToolResult> {
-        if !vm_mode() {
+        if !vm_mode_for(ctx.cwd) {
             return Err(Error::Other("VmDesktop requires VM mode".into()));
         }
         let action: Action =
             serde_json::from_value(input).map_err(|e| Error::Other(e.to_string()))?;
         let command = action.command().map_err(|e| Error::Other(e.into()))?;
-        let isolated = load_vm_settings().workspace_mode.as_deref() == Some("isolated");
+        let isolated = settings_for(ctx.cwd).workspace_mode.as_deref() == Some("isolated");
         let (inst, _transfer) = super::workspace::prepare(ctx.cwd, "default", isolated).await?;
         let (code, output) = tokio::select! {
             biased;
@@ -269,7 +272,7 @@ mod tests {
         use crate::vm::backend::{guest_ready_for_project, load_instance};
         let cwd = std::path::PathBuf::from(std::env::var_os("NONOCLAW_TEST_PROJECT").unwrap());
         let inst = load_instance(&cwd, "default").expect("missing default instance");
-        assert!(vm_mode() && guest_ready_for_project(&cwd, &inst));
+        assert!(vm_mode_for(&cwd) && guest_ready_for_project(&cwd, &inst));
         let cmd = Action::Screenshot.command().unwrap();
         let (code, output) = ssh::exec(&cwd, &inst, &cmd, 20).await.unwrap();
         assert_eq!(code, 0);

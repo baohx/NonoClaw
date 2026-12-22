@@ -65,7 +65,7 @@ export function VmGitPublish({ view, preview, requestedName, cancel, run }: Prop
             description: target === "create" ? description.trim() : "",
           })}>{target === "create" ? "创建仓库并推送" : "确认推送"}</button>
         : <button className="primary" disabled={!canCheck}
-            onClick={check}>{view ? "重新检查" : "重新同步检查"}</button>}
+            onClick={check}>{view ? "重新检查" : "重新检查仓库"}</button>}
     </footer>
   </section>;
 }

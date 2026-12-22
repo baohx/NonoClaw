@@ -14,7 +14,7 @@ import GitPane from "./components/GitPane";
 import InsightRail from "./components/InsightRail";
 import InputBox from "./components/InputBox";
 import PermissionDialog from "./components/PermissionDialog";
-import ProjectTree from "./components/ProjectTree";
+import ProjectTree, { projectModeLabel } from "./components/ProjectTree";
 import QrDialog from "./components/QrDialog";
 import QuestionDialog from "./components/QuestionDialog";
 import SessionPicker from "./components/SessionPicker";
@@ -29,7 +29,7 @@ const WS_URL = `${WS_PROTO}://${window.location.host}/ws`;
 import type { AttachmentRef } from "./types";
 
 export default function App() {
-  const { send, gitAction, blockedSwitch, resolveSwitch } = useWebSocket(WS_URL);
+  const { send, gitAction, createProject, workspaceError, retrying, retryWorkspace, blockedSwitch, resolveSwitch } = useWebSocket(WS_URL);
   const syncing = blockedSwitch?.type === "project_sync" && blockedSwitch.status === "syncing";
   const switchDialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
@@ -73,7 +73,10 @@ export default function App() {
   const [workspace, setWorkspace] = useState(false);
   const [projectsOpen, setProjectsOpen] = useState(false);
   const projectPath = fileTreeRoot || projectInfo?.cwd || "";
-  const projectName = projectPath.split(/[\\/]/).filter(Boolean).pop() || "本地项目";
+  const project = projects.find(p => p.path === projectPath);
+  const projectName = project?.name || projectPath.split(/[\\/]/).filter(Boolean).pop() || "本地项目";
+  const native = project?.mode === "native";
+  const modeLabel = project?.mode && projectModeLabel[project.mode];
   const [railSections, setRailSections] = useState<{ files: boolean; sessions: boolean; git: boolean }>(() => {
     try {
       const raw = localStorage.getItem("nonoclaw:rail-sections");
@@ -112,14 +115,14 @@ export default function App() {
   useEffect(() => {
     const git = projectInfo?.git;
     if (git?.state === "ready") gitRetries.current = 0;
-    if (connectionStatus !== "connected" || git?.source !== "vm"
+    if (workspaceError || connectionStatus !== "connected" || git?.source !== "vm"
         || git.state !== "unavailable" || gitRetries.current >= 5) return;
     const timer = window.setTimeout(() => {
       gitRetries.current++;
       send({ type: "git_refresh" });
     }, 3000 * (gitRetries.current + 1));
     return () => window.clearTimeout(timer);
-  }, [connectionStatus, projectInfo?.git, projectPath, send, workspace]);
+  }, [connectionStatus, projectInfo?.git, projectPath, send, workspace, workspaceError]);
 
   // Surfacing overlay: ONLY on the very first connect (initial page load).
   // After that, all reconnects are silent — the UI stays usable and
@@ -138,8 +141,8 @@ export default function App() {
 
   useEffect(() => {
     if (connectionStatus === "connected") {
-      send({ type: "file_tree" });
-      send({ type: "list_projects" });
+      // The server sends the registry and file tree on both connect and
+      // switch. Requesting another tree would immediately retry failed clones.
       // Sync the frontend's initial permission mode to the server.
       const mode = useStore.getState().permissionMode;
       send({ type: "set_permission_mode", mode });
@@ -411,7 +414,6 @@ export default function App() {
   useEffect(() => {
     const shortcuts = (e: KeyboardEvent) => {
       if (e.isComposing || e.repeat) return;
-      if (e.key === "Escape") setProjectsOpen(false);
       if (projectsOpen || showSessionPicker || pendingPermission || pendingQuestion) return;
       if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;
       const key = e.key.toLowerCase();
@@ -427,9 +429,10 @@ export default function App() {
 
   const handleOpenFile = useCallback(
     (path: string, forceCode: boolean) => {
-      send({ type: "open_file", path, force_code: forceCode });
+      if (native) setShowVmScreen(true);
+      send({ type: "open_file", path, force_code: forceCode && !native });
     },
-    [send]
+    [send, native, setShowVmScreen]
   );
 
   const bodyClass = [
@@ -469,6 +472,8 @@ export default function App() {
             {workspace && <>
               <div className={`rail__files${railSections.files ? "" : " rail__files--collapsed"}`}>
                 <FileTree
+                  key={projectPath}
+                  native={native}
                   root={fileTreeRoot}
                   entries={fileTree}
                   onOpen={handleOpenFile}
@@ -480,7 +485,8 @@ export default function App() {
               </div>
               <div className={`rail__git${railSections.git ? "" : " rail__section--collapsed"}`}>
                 <GitPane
-                  key={projectPath}
+                  key={`${projectPath}:${native}`}
+                  native={native}
                   git={projectInfo?.git ?? null}
                   onAction={(action) => gitAction({ type: "git_action", cwd: projectPath, action })}
                   onRefresh={() => send({ type: "git_refresh" })}
@@ -503,7 +509,7 @@ export default function App() {
               </div>
             )}
             <button className="desk-project" title={projectPath} onClick={() => setProjectsOpen(true)}>
-              <Icon name="project"/><span>{projectName}</span><Icon name="down" size={15}/>
+              <Icon name="project"/><span>{projectName}</span>{modeLabel && <small>{modeLabel}</small>}<Icon name="down" size={15}/>
             </button>
           </aside>
           <main className={empty ? "stage is-empty" : "stage"}>
@@ -512,6 +518,12 @@ export default function App() {
                 <ChatView key={JSON.stringify([projectPath, sessionId])} toolsHidden={toolsHidden} send={send} />
               </div>
             </div>
+            {native && !projectInfo && !workspaceError && connectionStatus === "connected" &&
+              <div className="workspace-status" role="status">正在准备 VM 工作区…</div>}
+            {workspaceError && <div className="workspace-status" role="alert">
+              <span>{workspaceError}</span>
+              <button className="btn btn--ghost" disabled={retrying} onClick={retryWorkspace}>{retrying ? "重试中…" : "重试"}</button>
+            </div>}
             <InputBox
               onSubmit={handleSubmit}
               onCancel={handleCancel}
@@ -529,7 +541,7 @@ export default function App() {
               onSetReasoningEffort={(effort) => useStore.getState().setReasoningEffort(effort)}
             />
             <div className="desk-context">
-              {leftRailCollapsed && <button onClick={() => setProjectsOpen(true)} title={projectPath}><Icon name="files" size={15}/>{projectName}<Icon name="down" size={13}/></button>}
+              {leftRailCollapsed && <button onClick={() => setProjectsOpen(true)} title={projectPath}><Icon name="files" size={15}/>{projectName}{modeLabel && ` · ${modeLabel}`}<Icon name="down" size={13}/></button>}
               {projectInfo?.git?.state === "ready" && projectInfo.git.branch && <span><Icon name="branch" size={14}/>{projectInfo.git.branch}</span>}
               <small>Ctrl / ⌘ + Enter 发送</small>
             </div>
@@ -560,7 +572,7 @@ export default function App() {
               </div>
             </>
           ) : syncing ? (
-            <div className="dialog__title" id="switch-title" role="status">正在同步 VM 文件，请稍候…</div>
+            <div className="dialog__title" id="switch-title" role="status">{native ? "正在切换项目，请稍候…" : "正在同步 VM 文件，请稍候…"}</div>
           ) : (
             <>
               <div className="dialog__title" id="switch-title" role="alert">VM 文件同步失败，项目未切换</div>
@@ -588,18 +600,8 @@ export default function App() {
           )}
         </dialog>
       )}
-      {projectsOpen && (
-        <div className="dialog-overlay top" onClick={() => setProjectsOpen(false)}>
-          <div className="dialog" role="dialog" aria-label="切换项目" onClick={e => e.stopPropagation()}>
-            <ProjectTree projects={projects} activePath={projectPath}
-              send={message => {
-                send(message);
-                if (message.type === "switch_project") setProjectsOpen(false);
-              }} />
-            <div className="dialog__actions"><button className="btn btn--ghost" onClick={() => setProjectsOpen(false)}>关闭</button></div>
-          </div>
-        </div>
-      )}
+      {projectsOpen && <ProjectTree projects={projects} activePath={projectPath} send={send}
+        createProject={createProject} onClose={() => setProjectsOpen(false)} />}
       {showSurfacing && <ConnectingOverlay />}
       {showSessionPicker && (
         <SessionPicker

@@ -1,9 +1,9 @@
 //! Host-side `Bash` routing into the microVM.
 //!
-//! Commands run in the bound project's mounted or synchronized workspace.
+//! Commands run in the bound project's mounted, synchronized or native workspace.
 
 use crate::tool::ToolResult;
-use crate::vm::{backend::load_vm_settings, ssh};
+use crate::vm::{backend, ssh};
 use nonoclaw_core::Error;
 use serde_json::Value;
 use std::path::Path;
@@ -19,14 +19,12 @@ pub async fn maybe_run_in_vm(
     input: &Value,
     cancel: &CancellationToken,
 ) -> Option<Result<ToolResult, Error>> {
-    let settings = load_vm_settings();
-    if cfg!(test) {
+    let settings = backend::settings_for(cwd);
+    let native = backend::is_native(cwd);
+    if !native && (cfg!(test) || !settings.vm_mode()) {
         return None;
     }
-    if !settings.vm_mode() {
-        return None;
-    }
-    let isolated = settings.workspace_mode.as_deref() == Some("isolated");
+    let isolated = native || settings.workspace_mode.as_deref() == Some("isolated");
     let (inst, _transfer) = match super::workspace::prepare(cwd, "default", isolated).await {
         Ok(prepared) => prepared,
         Err(e) => return Some(Err(e)),
@@ -54,7 +52,8 @@ pub async fn maybe_run_in_vm(
         WORKSPACE.to_string()
     };
     let translated = translate_to_workspace(command, &cwd.to_string_lossy(), &workdir);
-    let script = format!("cd {} || exit 1\n{}", shell_quote(&workdir), translated);
+    let dir = shell_quote(&workdir);
+    let script = format!("cd {dir} || exit 1\n[ \"$(pwd -P)\" = {dir} ] || exit 1\n{translated}");
     let run = ssh::exec(cwd, &inst, &script, timeout_secs);
     let result = tokio::select! {
         r = run => r,
@@ -62,7 +61,7 @@ pub async fn maybe_run_in_vm(
     };
     match result {
         Ok((exit_code, output)) => {
-            if isolated {
+            if isolated && !native {
                 if let Err(e) = super::sync::reconcile(cwd, &inst).await {
                     return Some(Err(vm_required(e.to_string())));
                 }
@@ -74,9 +73,10 @@ pub async fn maybe_run_in_vm(
                 } else {
                     format!("\n[exit {exit_code}]")
                 }
-            ))))
+            ))
+            .in_vm()))
         }
-        Err(e) => Some(Ok(ToolResult::error(format!("[vm] failed: {e}")))),
+        Err(e) => Some(Err(vm_required(format!("[vm] failed: {e}")))),
     }
 }
 

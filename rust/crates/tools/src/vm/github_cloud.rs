@@ -115,8 +115,12 @@ impl Cloud {
     pub fn matches(&self, cwd: &Path, name: &str) -> bool {
         cwd.canonicalize().is_ok_and(|p| p == self.project)
             && self.repository.eq_ignore_ascii_case(name)
-            && (cwd.join(".git").symlink_metadata().is_err()
-                || super::github::bound(cwd).as_deref() == Some(name))
+            && if super::backend::is_native(cwd) {
+                super::github::bound(cwd).is_none_or(|repo| repo == name)
+            } else {
+                cwd.join(".git").symlink_metadata().is_err()
+                    || super::github::bound(cwd).as_deref() == Some(name)
+            }
     }
 }
 

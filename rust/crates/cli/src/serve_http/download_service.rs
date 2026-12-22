@@ -55,7 +55,17 @@ pub(super) async fn download_handler(
         DEFAULT_BUFFER_BYTES,
     )
     .clamp(1, MAX_BUFFER_BYTES);
-    let path = match confined_regular_file(&state.cwd(), requested_path).await {
+    let cwd = state.cwd();
+    if nonoclaw_tools::vm::backend::is_native(&cwd) {
+        return download_error(
+            StatusCode::FORBIDDEN,
+            ErrorCode::PathDenied,
+            "请在 VM 桌面访问原生工作区文件",
+            "download_validate",
+            serde_json::json!({}),
+        );
+    }
+    let path = match confined_regular_file(&cwd, requested_path).await {
         Ok(path) => path,
         Err(response) => return response,
     };
