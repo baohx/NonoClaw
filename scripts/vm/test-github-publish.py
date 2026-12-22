@@ -94,8 +94,10 @@ def exercise(home, server):
     assert server.secret not in proc.stdout and server.basic not in proc.stdout
     print(proc.stdout, flush=True)
     assert proc.returncode == 0 and "1 passed" in proc.stdout
-    # Interrupted first push, successful retry and reconfirmed existing repo.
-    assert len(server.creations) == 1 and server.pushes == 3
+    # Only the interrupted first push and the successful retry send a pack.
+    # Reconfirming the same SHA must leave the remote untouched.
+    assert len(server.creations) == 1, len(server.creations)
+    assert server.pushes == 2, server.pushes
     git = ["git", "-C", server.repo]
     sha = subprocess.check_output(git + ["rev-parse", "main"], env=server.env, text=True).strip()
     assert "verified main " + sha in proc.stdout
