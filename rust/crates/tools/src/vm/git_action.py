@@ -1,6 +1,7 @@
 """Executed inside the guest, following git_import.py. JSON over pinned SSH."""
-import hashlib
+import contextlib
 import fcntl
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -41,7 +42,7 @@ def fetch_origin(view):
     git("-c", "fetch.pruneTags=false", "fetch", "--atomic", "--no-tags", "--no-prune-tags",
         "--no-recurse-submodules", "--no-write-fetch-head", "--prune", "--refmap=",
         target, "+refs/heads/*:refs/remotes/origin/*", timeout=100, env=fetch_env,
-        error="获取失败，请检查GitHub 认证配置、网络和 origin 权限")
+        error="获取失败，请检查 GitHub 认证配置、网络和 origin 权限")
     return "已获取 origin 最新分支，工作文件未修改"
 
 
@@ -176,6 +177,15 @@ def inspect_repo():
     index = git("ls-files", "-v", "--stage", "-z")
     modes = {p: os.stat(p).st_mode & stat.S_IXUSR for p, h in hashes.items() if h is not None}
     view["extra"] = flow_status()
+    if remote == "不支持的 origin 地址":
+        # Display-only. Never pass a Cursor URL to the GitHub transport.
+        url = git("config", "--get-all", "remote.origin.url", optional=True)
+        push = git("config", "--get-all", "remote.origin.pushurl", optional=True)
+        if (re.fullmatch(r"https://origin\.cursor\.com/[A-Za-z0-9][A-Za-z0-9_-]{0,99}/[A-Za-z0-9_.-]{1,100}",
+                         url.removesuffix(".git"))
+                and url.removesuffix(".git").split("/")[-1] not in (".", "..")
+                and (not push or push.removesuffix(".git") == url.removesuffix(".git"))):
+            view["extra"]["cursorOrigin"] = True
     stamp = [os.stat(".git").st_ino, view, hashes, modes, index]
     view["version"] = hashlib.sha256(json.dumps(stamp).encode()).hexdigest()
     return view, hashes
@@ -243,7 +253,7 @@ def prove_fast_forward(via, ref, head):
         conn.close()
 
 
-def push(view):
+def push(view, first=False):
     sha = view["head"]
     require(sha and view["remote"], "请先提交并配置 origin")
     remote = validate_remote(view["remote"])
@@ -254,11 +264,17 @@ def push(view):
     via = transport_url(remote)
     os.environ["GIT_ALLOW_PROTOCOL"] = "http" if via != remote else ("file" if remote.startswith("/") else "https:ssh")
     target = via if via != remote else "origin"
-    if via != remote:
+    if first:
+        require(via != remote and publish_preflight(view) == remote
+                and git("ls-remote", "--get-url", via) == via,
+                "首次发布需要通过 VM GitHub 授权通道，请检查 origin 和地址重写规则")
+        require(not git("ls-remote", via, timeout=30, error="无法确认远端为空，已停止发布"),
+                "远端已有引用，请重新检查仓库后再推送")
+    elif via != remote:
         prove_fast_forward(via, ref, sha)
     git("-c", "push.followTags=false", "push", "--no-force", "--recurse-submodules=no",
         target, sha + ":" + ref, timeout=100,
-        error="推送未确认，请检查GitHub 认证配置、网络及远端分支是否领先。请勿重复提交")
+        error="推送未确认，请检查 GitHub 认证配置、网络及远端分支是否领先。请勿重复提交")
     result = git("ls-remote", "--refs", target, ref, timeout=30,
                  error="已执行推送，无法核实远端，请检查网络和远端历史")
     require(result == sha + "\t" + ref, "远端提交号未确认，请检查分支历史")
@@ -268,6 +284,161 @@ def push(view):
         git("branch", "--set-upstream-to=origin/" + view["branch"], "--", view["branch"],
             error="远端已核实，未能设置上游，请在 VM 里检查跟踪分支")
     return "已核实 origin/" + view["branch"] + " · " + sha
+
+
+def publish_preflight(view):
+    require(view["head"], "请先在 VM 中提交")
+    require(git("rev-parse", "--is-shallow-repository") == "false"
+            and not git("for-each-ref", "--format=%(refname)", "refs/replace/")
+            and not os.path.lexists(".git/info/grafts")
+            and not git("config", "--get-regexp", r"^(extensions\.partialclone|remote\..*\.promisor)$",
+                        optional=True), "首次发布需要完整历史，请先检查浅克隆、部分克隆或替换对象")
+    key = "branch." + view["branch"] + "."
+    upstream = git("config", "--null", "--get-all", key + "remote", optional=True)
+    merge = git("config", "--null", "--get-all", key + "merge", optional=True)
+    require((upstream, merge) in (("", ""), ("origin\0", "refs/heads/" + view["branch"] + "\0")),
+            "当前分支已有其他上游或跟踪配置不完整，请先在 VM 核对")
+    origin = view["remote"]
+    if not origin:
+        require("origin" not in git("remote").splitlines(), "请先检查 VM origin 配置")
+        return ""
+    require(origin.startswith(("https://github.com/", "git@github.com:"))
+            and git("config", "--null", "--get-all", "remote.origin.url") == origin + "\0"
+            and git("config", "--null", "--get-all", "remote.origin.pushurl", optional=True)
+            in ("", origin + "\0")
+            and checked_origin() == checked_origin(push=True) == origin
+            and git("config", "--bool", "--get", "remote.origin.mirror", optional=True) != "true",
+            "首次发布仅支持唯一且获取与推送地址一致的 GitHub origin")
+    return origin
+
+
+# Match the sensitive paths in sensitive.rs, including names that were deleted
+# or reused with the same blob ID. Never include a flagged name in the error.
+SENSITIVE_PATH = re.compile(
+    rb"(?:^|/)(?:\.(?:ssh|aws|azure|gcloud|kube|docker|gnupg|password-store|config/gcloud)(?:/|$)"
+    rb"|\.env[^/]*$|(?:id_rsa|id_dsa|id_ecdsa|id_ed25519|credentials(?:\.json)?|dockerconfigjson"
+    rb"|\.(?:netrc|npmrc|pypirc|pgpass|git-credentials))$)|\.(?:pem|key|p12|pfx|jks|keystore)$", re.I)
+PUBLISH_SECRET = re.compile(
+    rb"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----"
+    rb"|\b(?:gh[pousr]_[A-Za-z0-9]{16}|github_pat_[A-Za-z0-9_]{16}|sk-[A-Za-z0-9_-]{16}"
+    rb"|xox[baprs]-[A-Za-z0-9-]{8}|AIza[0-9A-Za-z_-]{25}|(?:AKIA|ASIA)[0-9A-Z]{16}"
+    rb"|ya29\.[A-Za-z0-9_-]{20}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10}"
+    rb"|Bearer[ \t]+[A-Za-z0-9._~+/=-]{12}|[a-z]{2,10}://[^:\s/@]{1,128}:[^@\s/]{1,256}@)")
+PUBLISH_ASSIGNMENT = re.compile(
+    rb"""\b(?:password|passwd|secret|client_secret|api[_-]?key|token|secret_key|access[_-]?token)"""
+    rb"""["']?[ \t]*[:=][ \t]*(?:["'][\w./+=-]{8,}["']|([\w./+=-]{8,})(?=[ \t\r\n]|$))""", re.I)
+SOURCE_SUFFIXES = (b".py", b".pyi", b".pyw", b".js", b".jsx", b".ts", b".tsx",
+                   b".mjs", b".cjs", b".mts", b".cts", b".rs", b".go", b".java",
+                   b".c", b".h", b".cc", b".cpp", b".cxx", b".hh", b".hpp", b".hxx",
+                   b".cs", b".kt", b".kts", b".swift")
+
+
+def contains_secret(data, source=False):
+    if PUBLISH_SECRET.search(data):
+        return True
+    for match in PUBLISH_ASSIGNMENT.finditer(data):
+        # Only unquoted variable references in code may be expressions.
+        if not source or not re.fullmatch(rb"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", match[1] or b""):
+            return True
+    return False
+
+
+@contextlib.contextmanager
+def publish_stream(*args, source=subprocess.DEVNULL):
+    with subprocess.Popen(["git", *args], stdin=source, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL) as proc:
+        try:
+            yield proc.stdout
+            require(proc.wait() == 0, "无法读取完整历史，请在 VM 内核实仓库")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
+def publish_listing(*args):
+    with publish_stream(*args) as stream:
+        data = stream.read(16 * 1024 * 1024 + 1)
+        require(len(data) <= 16 * 1024 * 1024, "历史清单过大，无法安全检查")
+        return data
+
+
+def scan_publish_objects(head, source_blobs):
+    objects = publish_listing("rev-list", "--objects", "--no-object-names", head)
+    commits = 0
+    remaining = 256 * 1024 * 1024
+    with tempfile.TemporaryFile() as ids:
+        ids.write(objects)
+        ids.seek(0)
+        with publish_stream("cat-file", "--batch", source=ids) as stream:
+            for oid in objects.splitlines():
+                row = stream.readline().split()
+                require(len(row) == 3 and row[0] == oid, "缺失 Git 对象，无法检查完整历史")
+                size = int(row[2])
+                remaining -= size
+                require(0 <= size <= 32 * 1024 * 1024 and remaining >= 0,
+                        "历史超过 256 MiB 或单个对象超过 32 MiB，已停止发布")
+                data = stream.read(size)
+                require(len(data) == size and stream.read(1) == b"\n", "读取 Git 对象失败")
+                if row[1] != b"tree":
+                    require(not contains_secret(data, row[1] == b"blob" and oid in source_blobs),
+                            "历史含疑似密钥或凭据，请先检查提交信息及文件内容")
+                commits += row[1] == b"commit"
+    require(commits, "历史检查未完成")
+    return commits
+
+
+def historical_sources(stream, path_budget=16 * 1024 * 1024):
+    # Raw -z output alternates headers and paths. Only paths consume the
+    # filename budget. Keep at most one incomplete field between reads.
+    source, other = set(), set()
+    header = None
+    partial = b""
+    while chunk := stream.read(65536):
+        fields = (partial + chunk).split(b"\0")
+        partial = fields.pop()
+        for field in fields:
+            if header is None:
+                header = field
+                continue
+            path_budget -= len(field) + 1
+            require(path_budget >= 0, "历史清单过大，无法安全检查")
+            require(not SENSITIVE_PATH.search(field) and not contains_secret(field),
+                    "历史含敏感文件名，请先清理提交历史再发布")
+            _, mode, _, oid, _ = header.split()
+            header = None
+            # A blob ever used as a config file must keep strict checks.
+            if mode in (b"100644", b"100755") and field.lower().endswith(SOURCE_SUFFIXES):
+                source.add(oid)
+            else:
+                other.add(oid)
+        require(len(partial) <= (256 if header is None else path_budget),
+                "历史清单过大，无法安全检查")
+    require(not partial and header is None, "历史文件清单不完整")
+    return source - other
+
+
+def publish_scan(view):
+    import signal
+    head = view["head"]
+    origin = publish_preflight(view)
+
+    def expired(*_):
+        raise ValueError("历史检查超时，已停止发布")
+
+    signal.signal(signal.SIGALRM, expired)
+    signal.alarm(90)
+    try:
+        with publish_stream("log", "--full-history", "--root", "--diff-merges=first-parent",
+                            "--no-show-signature", "--no-notes", "--no-color",
+                            "--no-ext-diff", "--no-textconv", "--no-renames", "--raw",
+                            "--no-abbrev", "--format=", "-z", head) as stream:
+            sources = historical_sources(stream)
+        commits = scan_publish_objects(head, sources)
+        files = publish_listing("ls-tree", "-rz", "--name-only", head).split(b"\0")[:-1]
+        return dict(commits=commits, fileCount=len(files), files=[p.decode() for p in files[:100]],
+                    origin=origin)
+    finally:
+        signal.alarm(0)
 
 
 def execute(action):
@@ -283,6 +454,8 @@ def execute(action):
     if any(f.get("gitlink") for f in view["files"]):
         require(kind == "advanced" and action["op"].startswith(("repo_", "flow_abort")),
                 "请先在 VM 核对子模块状态")
+    if kind == "publish_preview":
+        return "已检查 VM 提交历史", {"publishScan": publish_scan(view)}
     if kind == "advanced":
         op, args = action["op"], action.get("args") or {}
         require(isinstance(args, dict), "无效操作参数")
@@ -303,7 +476,7 @@ def execute(action):
         if os.environ.get("NONOCLAW_GITHUB_API"):
             require((action["branch"], action["sha"], action["remote"]) ==
                     (view["branch"], view["head"], view["remote"]), "请刷新后重新确认推送目标")
-        return push(view)
+        return push(view, action.get("first", False))
     staged = {f["path"] for f in view["files"] if f["x"] not in (" ", "?")}
     paths = sorted(staged) if kind == "commit" else action["paths"]
     require(paths and all(p in hashes for p in paths), "请选择有效的变更文件")
@@ -333,6 +506,8 @@ def main():
     os.environ.update(GIT_TERMINAL_PROMPT="0", GIT_SSH_COMMAND="ssh -o BatchMode=yes",
                       GIT_NO_REPLACE_OBJECTS="1", LC_ALL="C")
     action = json.loads(sys.stdin.buffer.readline())
+    if action["kind"] == "publish_preview":
+        os.environ.update(GIT_ALLOW_PROTOCOL="", GIT_NO_LAZY_FETCH="1")
     if action.get("source") == ".nonoclaw/import.bundle":
         with tempfile.NamedTemporaryFile(dir="/tmp", suffix=".bundle") as bundle:
             shutil.copyfileobj(sys.stdin.buffer, bundle)
@@ -348,11 +523,18 @@ def main():
         return dict(ok=True, message=message, preview=extra["preview"], view=None)
     try:
         view, _ = inspect_repo()
+        if "publishScan" in extra:
+            if view["version"] != action["version"]:
+                return dict(ok=False, message="检查期间仓库已变化，请重新检查", view=view)
+            view["extra"]["publishScan"] = extra["publishScan"]
+            return dict(ok=True, message=message, view=view)
         for key in ("github", "repo", "diff"):
             if key in extra:
                 view["extra"][key] = extra[key]
         view["extra"]["history"] = journal_rows()
     except Exception:
+        if "publishScan" in extra:
+            return dict(ok=False, message="无法核实最新仓库状态，请重新检查", view=None)
         view = None
         message += "。暂时无法读取最新状态，请刷新检查"
     return dict(ok=True, message=message, view=view)

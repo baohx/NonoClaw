@@ -1,6 +1,6 @@
 use super::{
     backend::{self, VmInstance},
-    github, migration, ssh, sync, workspace,
+    github, migration, ssh, sync, sync_host, workspace,
 };
 use anyhow::{ensure, Context, Result};
 use git2::{Oid, Repository};
@@ -41,7 +41,26 @@ pub(super) struct Status {
     pub message: String,
 }
 
-fn host_origin(repo: &Repository, cwd: &Path) -> Result<Option<String>> {
+// Local alignment never contacts the remote. Keep provider identity separate
+// from github::repo, which also authorizes the GitHub credential bridge.
+fn alignment_repo(url: &str) -> Option<String> {
+    if let Some(slug) = github::repo(url) {
+        return Some(format!("github.com/{slug}"));
+    }
+    let slug = url.strip_prefix("https://origin.cursor.com/")?;
+    let slug = slug.strip_suffix(".git").unwrap_or(slug);
+    if !regex::Regex::new(r"\A[A-Za-z0-9][A-Za-z0-9_-]{0,99}/[A-Za-z0-9_.-]{1,100}\z")
+        .unwrap()
+        .is_match(slug)
+        || slug.ends_with("/.")
+        || slug.ends_with("/..")
+    {
+        return None;
+    }
+    Some(format!("origin.cursor.com/{slug}"))
+}
+
+pub(super) fn host_origin(repo: &Repository, cwd: &Path) -> Result<Option<String>> {
     let config = repo.config()?.open_level(git2::ConfigLevel::Local)?;
     let mut urls = config.entries(Some(r"^remote\.origin\.(url|pushurl)$"))?;
     let mut origin = None;
@@ -55,8 +74,8 @@ fn host_origin(repo: &Repository, cwd: &Path) -> Result<Option<String>> {
         };
         let value = entry.value().context("宿主机 origin 无效")?;
         ensure!(
-            entry.include_depth() == 0 && slot.is_none() && github::repo(value).is_some(),
-            "宿主机 origin 不明确或不受支持，请核对唯一的 GitHub 地址"
+            entry.include_depth() == 0 && slot.is_none() && alignment_repo(value).is_some(),
+            "请为宿主机 origin 配置唯一、不含凭据的 GitHub 或 Cursor Origin 地址"
         );
         *slot = Some(value.to_owned());
     }
@@ -64,7 +83,7 @@ fn host_origin(repo: &Repository, cwd: &Path) -> Result<Option<String>> {
         origin == github::local(cwd, "[remote \"origin\"]", "url")
             && push
                 .as_deref()
-                .is_none_or(|url| github::repo(url) == origin.as_deref().and_then(github::repo)),
+                .is_none_or(|url| alignment_repo(url) == origin.as_deref().and_then(alignment_repo)),
         "请核对宿主机 origin 的获取与推送地址"
     );
     Ok(origin)
@@ -121,6 +140,8 @@ fn host(cwd: &Path) -> Result<Option<Host>> {
     );
     let head = reference.target().context("宿主机分支无提交")?.to_string();
     let origin = host_origin(&repo, cwd)?;
+    #[cfg(unix)]
+    let origin = origin.or_else(|| github::published_without_origin(cwd));
     Ok(Some(Host {
         branch: branch.into(),
         head,
@@ -236,7 +257,54 @@ async fn invoke(
     Ok(result)
 }
 
-async fn git(cwd: &Path, inst: &VmInstance, target: &Host) -> Result<String> {
+// .nonoclaw is deliberately outside sync. A metadata-only import otherwise
+// looks like a mass deletion of committed project documentation.
+fn clean_documents(cwd: &Path, head: &str) -> Result<Vec<String>> {
+    let repo = Repository::open_bare(cwd.join(".git"))?;
+    let tree = repo.find_commit(Oid::from_str(head)?)?.tree()?;
+    if tree.get_name(".nonoclaw").is_none()
+        || !cwd
+            .join(".git/index")
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file())
+    {
+        return Ok(vec![]);
+    }
+    let allowed = regex::Regex::new(
+        r"\A(?:NONOCLAW\.md|artifacts/[A-Za-z0-9][A-Za-z0-9_-]*/(?:intent|plan|spec)\.md)\z",
+    )?;
+    let mut docs = vec![];
+    let mut size = 0;
+    let odb = repo.odb()?;
+    for entry in repo.index()?.iter() {
+        let Ok(path) = std::str::from_utf8(&entry.path) else {
+            continue;
+        };
+        let Some(relative) = path.strip_prefix(".nonoclaw/") else {
+            continue;
+        };
+        if entry.mode != 0o100644 || entry.flags & 0x3000 != 0 || !allowed.is_match(relative) {
+            continue;
+        }
+        let Ok(committed) = tree.get_path(Path::new(path)) else {
+            continue;
+        };
+        if committed.id() != entry.id || committed.filemode() != 0o100644 {
+            continue;
+        }
+        size += odb.read_header(entry.id)?.0;
+        if size > 16 * 1024 * 1024 || docs.len() >= 512 {
+            return Ok(vec![]);
+        }
+        let blob = repo.find_blob(entry.id)?;
+        if sync_host::matches_document(cwd, relative, blob.content()).unwrap_or(false) {
+            docs.push(relative.to_owned());
+        }
+    }
+    Ok(docs)
+}
+
+async fn git(cwd: &Path, inst: &VmInstance, target: &Host, manual: bool) -> Result<String> {
     const SCRIPT: &str = include_str!("align_git.py");
     let mut request = json!(target);
     request["probe"] = json!(true);
@@ -250,18 +318,28 @@ async fn git(cwd: &Path, inst: &VmInstance, target: &Host) -> Result<String> {
         let base = guest.head.clone();
         Some(tokio::task::spawn_blocking(move || pack(&dir, &snapshot, &base)).await??)
     };
-    ensure!(
-        host(cwd)?.as_ref() == Some(target),
-        "宿主机版本已变化，请重试"
-    );
     request["probe"] = json!(false);
     request["expected_branch"] = json!(guest.branch);
     request["expected_head"] = json!(guest.head);
+    if guest.branch.is_empty()
+        || (manual && guest.head == target.head && guest.branch == target.branch)
+    {
+        let dir = cwd.to_owned();
+        let head = target.head.clone();
+        let docs = tokio::task::spawn_blocking(move || clean_documents(&dir, &head)).await??;
+        if !docs.is_empty() && serde_json::to_vec(&docs)?.len() + request.to_string().len() < 8100 {
+            request["documents"] = json!(docs);
+        }
+    }
     request["bytes"] = json!(file
         .as_ref()
         .map(File::metadata)
         .transpose()?
         .map_or(0, |m| m.len()));
+    ensure!(
+        host(cwd)?.as_ref() == Some(target),
+        "宿主机版本已变化，请重试"
+    );
     let result = invoke(cwd, inst, SCRIPT, request, file).await?;
     Ok(result["message"]
         .as_str()
@@ -269,7 +347,7 @@ async fn git(cwd: &Path, inst: &VmInstance, target: &Host) -> Result<String> {
         .into())
 }
 
-async fn perform(cwd: &Path, inst: &VmInstance, status: &mut Status) -> Result<()> {
+async fn perform(cwd: &Path, inst: &VmInstance, status: &mut Status, manual: bool) -> Result<()> {
     let _life = migration::lock(cwd, &inst.name)?;
     let target = host(cwd)?;
     if let Some(t) = &target {
@@ -283,7 +361,7 @@ async fn perform(cwd: &Path, inst: &VmInstance, status: &mut Status) -> Result<(
         .await?
         .context("工作区正忙")?;
     status.message = match &target {
-        Some(t) => git(cwd, inst, t).await?,
+        Some(t) => git(cwd, inst, t, manual).await?,
         None => "宿主机无 Git 仓库，保留 VM 历史".into(),
     };
     let deps = invoke(cwd, inst, include_str!("align_deps.py"), json!({}), None).await?;
@@ -296,17 +374,20 @@ async fn perform(cwd: &Path, inst: &VmInstance, status: &mut Status) -> Result<(
 }
 
 // Callers hold TRANSFER and VM_LIFECYCLE_LOCK, in that order.
-pub(super) async fn run(cwd: &Path, inst: &VmInstance) -> Status {
+pub(super) async fn run(cwd: &Path, inst: &VmInstance, manual: bool) -> Status {
     let mut status = Status {
         branch: String::new(),
         head: String::new(),
         ok: false,
         message: String::new(),
     };
-    let result = tokio::time::timeout(Duration::from_secs(540), perform(cwd, inst, &mut status))
-        .await
-        .context("对齐超时，请检查 VM 后重试")
-        .and_then(|r| r);
+    let result = tokio::time::timeout(
+        Duration::from_secs(540),
+        perform(cwd, inst, &mut status, manual),
+    )
+    .await
+    .context("对齐超时，请检查 VM 后重试")
+    .and_then(|r| r);
     if let Err(error) = result {
         if !status.message.is_empty() {
             status.message.push_str("；");
@@ -396,6 +477,103 @@ mod tests {
         );
         commit(&repo, "third", b"three");
         assert!(pack(dir.path(), &target, "").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn published_vm_origin_survives_alignment_without_editing_host_config() {
+        let (dir, repo) = project();
+        let cwd = dir.path();
+        commit(&repo, "one", b"1");
+        let instance = backend::instance_dir(cwd, "default");
+        fs::create_dir_all(&instance).unwrap();
+        let config = cwd.join(".git/config");
+        let original = fs::read(&config).unwrap();
+        let url = "https://github.com/dev/Example.git";
+        github::save_publication(cwd, url).unwrap();
+        github::save_publication(cwd, url).unwrap();
+        assert_eq!(fs::read(&config).unwrap(), original);
+        assert_eq!(host(cwd).unwrap().unwrap().origin.as_deref(), Some(url));
+        assert_eq!(github::bound(cwd).as_deref(), Some("dev/example"));
+        let other = "git@github.com:dev/Other.git";
+        assert!(github::save_publication(cwd, other).is_err());
+        repo.remote("origin", other).unwrap();
+        assert_eq!(host(cwd).unwrap().unwrap().origin.as_deref(), Some(other));
+        assert_eq!(github::bound(cwd).as_deref(), Some("dev/other"));
+        for item in fs::read_dir(instance).unwrap() {
+            let item = item.unwrap();
+            if item.file_name().to_string_lossy().contains(".published-") {
+                fs::remove_file(item.path()).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn cursor_alignment_is_distinct_from_github_auth() {
+        let (dir, repo) = project();
+        commit(&repo, "one", b"1");
+        let url = "https://origin.cursor.com/hongxin-bao/todolist.git";
+        repo.remote("origin", url).unwrap();
+        assert!(github::repo(url).is_none());
+        assert_eq!(
+            host(dir.path()).unwrap().unwrap().origin.as_deref(),
+            Some(url)
+        );
+        for push in [
+            "https://github.com/hongxin-bao/todolist.git",
+            "https://origin.cursor.com/hongxin-bao/ToDoList.git",
+            "https://user@origin.cursor.com/hongxin-bao/todolist.git",
+            "https://origin.cursor.com.invalid/hongxin-bao/todolist.git",
+            "https://origin.cursor.com/hongxin-bao/..",
+        ] {
+            repo.remote_set_pushurl("origin", Some(push)).unwrap();
+            assert!(host(dir.path()).is_err());
+        }
+        repo.remote_set_pushurl("origin", Some(url.trim_end_matches(".git")))
+            .unwrap();
+        assert!(host(dir.path()).is_ok());
+    }
+
+    #[test]
+    fn only_allowlisted_documents_matching_both_index_and_head() {
+        let (dir, repo) = project();
+        let mut index = repo.index().unwrap();
+        let folder = dir.path().join(".nonoclaw/artifacts/f1-task");
+        fs::create_dir_all(&folder).unwrap();
+        for name in [
+            "NONOCLAW.md",
+            "private.md",
+            "artifacts/f1-task/spec.md",
+            "artifacts/f1-task/intent.md",
+            "artifacts/f1-task/plan.md",
+        ] {
+            let path = Path::new(".nonoclaw").join(name);
+            fs::write(dir.path().join(&path), "doc").unwrap();
+            index.add_path(&path).unwrap();
+        }
+        index.write().unwrap();
+        let author = Signature::now("Test", "test@example.invalid").unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let head = repo
+            .commit(Some("HEAD"), &author, &author, "docs", &tree, &[])
+            .unwrap()
+            .to_string();
+        fs::write(folder.join("intent.md"), "edit").unwrap();
+        fs::remove_file(folder.join("spec.md")).unwrap();
+        index
+            .remove_path(Path::new(".nonoclaw/NONOCLAW.md"))
+            .unwrap();
+        index.write().unwrap();
+        assert_eq!(
+            clean_documents(dir.path(), &head).unwrap(),
+            ["artifacts/f1-task/plan.md"]
+        );
+        #[cfg(unix)]
+        {
+            fs::rename(&folder, dir.path().join("moved")).unwrap();
+            std::os::unix::fs::symlink(dir.path().join("moved"), &folder).unwrap();
+            assert!(clean_documents(dir.path(), &head).unwrap().is_empty());
+        }
     }
 
     #[test]

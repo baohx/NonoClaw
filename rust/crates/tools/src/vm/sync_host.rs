@@ -358,3 +358,17 @@ pub(super) fn import_bundle(root: &Path) -> io::Result<File> {
     let dir = Directory::open(&root.join(".nonoclaw"))?;
     open_regular(&dir.path.join("import.bundle"))
 }
+
+// Only compare with an existing Git blob. Never send private workspace bytes.
+pub(super) fn matches_document(root: &Path, relative: &str, blob: &[u8]) -> io::Result<bool> {
+    let (_dir, path) = target(&root.join(".nonoclaw"), relative, false)?;
+    let mut file = open_regular(&path)?;
+    let before = file.metadata()?;
+    if before.len() != blob.len() as u64 {
+        return Ok(false);
+    }
+    let mut bytes = vec![0; blob.len()];
+    file.read_exact(&mut bytes)?;
+    verify_read(&path, &before)?;
+    Ok(bytes == blob)
+}

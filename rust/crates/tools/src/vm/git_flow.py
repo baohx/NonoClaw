@@ -23,7 +23,7 @@ def journal_rows():
 
 
 def logged_execute(action):
-    if action["kind"] == "inspect" or action.get("preview"):
+    if action["kind"] in ("inspect", "publish_preview") or action.get("preview"):
         return execute(action)
     if action["kind"] in ("init", "import"):
         result = execute(action)

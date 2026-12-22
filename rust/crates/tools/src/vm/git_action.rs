@@ -8,12 +8,45 @@ use tokio::{
     process::Command,
 };
 
+#[cfg(unix)]
+mod publish;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PublishMode {
+    Create,
+    Empty,
+    Existing,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Publication {
+    version: String,
+    owner: String,
+    name: String,
+    #[serde(default)]
+    description: String,
+    private: bool,
+    branch: String,
+    sha: String,
+    mode: PublishMode,
+    #[serde(rename = "repoId")]
+    repo_id: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
     Inspect,
     Align,
     AlignmentStatus,
+    PublishPreview {
+        version: String,
+        #[serde(default)]
+        name: String,
+    },
+    Publish(Publication),
     Advanced {
         version: String,
         op: String,
@@ -78,6 +111,8 @@ pub enum Action {
     },
     Push {
         version: String,
+        #[serde(skip_deserializing)]
+        first: bool,
         #[serde(default)]
         remote: String,
         #[serde(default)]
@@ -114,6 +149,8 @@ pub struct Outcome {
     pub view: Option<View>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preview: Option<String>,
+    #[serde(skip)]
+    github_missing: bool,
 }
 
 impl Outcome {
@@ -123,6 +160,7 @@ impl Outcome {
             message: message.into(),
             view: None,
             preview: None,
+            github_missing: false,
         }
     }
 }
@@ -183,10 +221,11 @@ async fn execute(cwd: &Path, action: Action, request_id: Option<String>) -> Resu
                 .unwrap_or_default(),
             view: None,
             preview: None,
+            github_missing: false,
         });
     }
     let mut result = if matches!(action, Action::Align) {
-        let status = super::align::run(cwd, &inst).await;
+        let status = super::align::run(cwd, &inst, true).await;
         let view = run(cwd, &inst, &Action::Inspect, None)
             .await
             .ok()
@@ -196,13 +235,46 @@ async fn execute(cwd: &Path, action: Action, request_id: Option<String>) -> Resu
             message: status.message,
             view,
             preview: None,
+            github_missing: false,
         }
     } else {
         sync::reconcile(cwd, &inst)
             .await
             .map_err(|err| anyhow::anyhow!("同步尚未完成，已停止 Git 操作。{err}"))?;
-        run(cwd, &inst, &action, request_id).await?
+        match &action {
+            Action::PublishPreview { .. } | Action::Publish(_) => {
+                #[cfg(unix)]
+                let publish = publish::execute(cwd, &inst, &action, request_id).await;
+                #[cfg(not(unix))]
+                let publish: Result<Outcome> = Err(anyhow::anyhow!("当前平台不支持从 VM 首次发布"));
+                publish.unwrap_or_else(|err| {
+                    Outcome::failed(
+                        &err.chain()
+                            .map(|e| e.to_string())
+                            .collect::<Vec<_>>()
+                            .join("。"),
+                    )
+                })
+            }
+            _ => run(cwd, &inst, &action, request_id).await?,
+        }
     };
+    // A failed fetch may have updated some refs. Refresh the view instead of
+    // blanking the panel or offering operations against a stale version.
+    if !result.ok
+        && matches!(
+            action,
+            Action::Fetch { .. }
+                | Action::Push { .. }
+                | Action::PublishPreview { .. }
+                | Action::Publish(_)
+        )
+    {
+        result.view = run(cwd, &inst, &Action::Inspect, None)
+            .await
+            .ok()
+            .and_then(|r| r.view);
+    }
     if result.ok && result.preview.is_none() {
         if let Some(view) = &result.view {
             if super::github::remember(cwd, &inst, &action, &view.remote).await {
@@ -227,11 +299,21 @@ async fn execute(cwd: &Path, action: Action, request_id: Option<String>) -> Resu
     }
     if let Some(view) = result.view.as_mut() {
         if let Some(extra) = view.extra.as_object_mut() {
+            if result.github_missing {
+                extra.insert("githubMissing".into(), true.into());
+            }
             if let Some(status) = super::align::last(cwd) {
                 extra.insert("hostAlignment".into(), serde_json::to_value(status)?);
             }
             #[cfg(unix)]
-            extra.insert("githubApp".into(), super::github::panel_policy(cwd)?);
+            {
+                let app = super::github::panel_policy(cwd)?;
+                extra.insert(
+                    "canPublish".into(),
+                    (super::github::enabled() && app.is_null()).into(),
+                );
+                extra.insert("githubApp".into(), app);
+            }
         }
     }
     Ok(result)
@@ -358,6 +440,19 @@ async fn run(
                     child.wait().await?.success(),
                     "VM 连接中断，请重新检查 Git 状态"
                 );
+                #[cfg(unix)]
+                if !result.ok && matches!(action, Action::Fetch { .. } | Action::Push { .. }) {
+                    if let Some(bridge) = proxy.as_ref() {
+                        result.github_missing = bridge.missing();
+                    }
+                    if let Some(reason) = proxy.as_ref().and_then(|bridge| bridge.remote_error()) {
+                        result.message = if matches!(action, Action::Push { .. }) {
+                            format!("推送未确认，请先核对远端提交。{reason}")
+                        } else {
+                            format!("获取失败。{reason}")
+                        };
+                    }
+                }
                 if let Some(lock) = checkout_lock.take() {
                     drop(lock);
                     sync::reconcile(cwd, inst).await.map_err(|err| {

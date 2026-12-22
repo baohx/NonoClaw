@@ -194,6 +194,7 @@ async fn cloud_github_vm() -> Result<()> {
     let policy = Cloud::load()?;
     ensure!(policy
         .check_action(&Action::Push {
+            first: false,
             remote: "https://github.com/Org/Example.git".into(),
             branch: "main".into(),
             sha: "1".repeat(40),
@@ -251,6 +252,7 @@ test "$(git config --get nonoclaw.pushBranch)" = bot/test"#;
     ensure!(result.ok, "panel inspection: {}", result.message);
     let view = serde_json::to_value(result.view)?;
     ensure!(view["extra"]["githubApp"]["pushBranch"] == "bot/test");
+    ensure!(view["extra"]["canPublish"] == false);
     let action = Action::Fetch {
         remote: view["remote"].as_str().unwrap().into(),
         version: view["version"].as_str().unwrap().into(),

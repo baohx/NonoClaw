@@ -452,6 +452,18 @@ export interface CommitInfo {
   date: string;
   subject: string;
 }
+export interface GitPublishPreview {
+  state: "create" | "empty" | "existing";
+  owner: string;
+  name: string;
+  visibility: "private" | "public" | null;
+  commits: number;
+  files: string[];
+  fileCount: number;
+  editable: boolean;
+  repoId: number | null;
+}
+
 export type GitAction =
   | { kind: "advanced"; version: string; op: string; args?: Record<string, unknown> }
   | { kind: "inspect" | "align" | "alignment_status" }
@@ -462,12 +474,19 @@ export type GitAction =
   | { kind: "stage" | "unstage"; version: string; paths: string[] }
   | { kind: "commit"; partial?: boolean; version: string; message: string; name: string; email: string }
   | { kind: "push"; version: string; remote: string; branch: string; sha: string }
+  | { kind: "publish_preview"; version: string; name: string }
+  | { kind: "publish"; version: string; owner: string; name: string; description: string; private: boolean;
+      branch: string; sha: string; mode: GitPublishPreview["state"]; repoId: number | null }
   | { kind: "import"; preview?: boolean; expected?: string; source: string; branch: string; remote: string }
   | { kind: "init"; branch: string; remote: string };
 
 export interface GitView {
   extra?: Record<string, unknown> & {
     hostAlignment?: { branch: string; head: string; ok: boolean; message: string };
+    cursorOrigin?: boolean;
+    githubMissing?: boolean;
+    canPublish?: boolean;
+    publish?: GitPublishPreview;
     githubApp?: { repository: string; pushBranch: string | null } | null;
   };
   refs: Record<string, string>;

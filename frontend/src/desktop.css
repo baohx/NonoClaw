@@ -237,3 +237,16 @@
 .vm-git section textarea { font-family: var(--font-mono); }
 .vm-git .vm-partial { display: flex; align-items: center; }
 .vm-git input[type=checkbox] { width: auto; }
+
+.vm-publish { display: grid; gap: 12px; padding-top: 12px; border-top: 1px solid var(--border); }
+.vm-publish strong { font-size: 15px; }
+.vm-publish-name, .vm-publish-options, .vm-publish .vm-publish-options label {
+  display: flex; align-items: center; gap: 8px;
+}
+.vm-publish-name bdi { max-width: 46%; flex-shrink: 0; }
+.vm-publish-options { gap: 20px; }
+.vm-publish-options label, .vm-publish-options input { cursor: pointer; }
+.vm-publish-options input[type=radio] { width: auto; margin: 0; }
+.vm-publish details { padding: 10px 12px; border-radius: 8px; background: var(--bg-deep); }
+.vm-publish .vm-git-files bdi { display: block; margin-top: 6px; font: 12px var(--font-mono); }
+.vm-publish footer { justify-content: flex-end; flex-wrap: wrap; }

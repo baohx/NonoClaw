@@ -14,7 +14,7 @@ use std::{
     time::Duration,
 };
 
-pub(super) fn repo(url: &str) -> Option<String> {
+pub(super) fn slug(url: &str) -> Option<&str> {
     let path = url
         .strip_prefix("https://github.com/")
         .or_else(|| url.strip_prefix("git@github.com:"))?;
@@ -30,7 +30,11 @@ pub(super) fn repo(url: &str) -> Option<String> {
     {
         return None;
     }
-    Some(path.to_ascii_lowercase())
+    Some(path)
+}
+
+pub(super) fn repo(url: &str) -> Option<String> {
+    slug(url).map(str::to_ascii_lowercase)
 }
 
 // Only read literal values. Do not run host Git, expand includes or follow
@@ -89,13 +93,75 @@ fn binding_path(cwd: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(unix)]
-pub(super) fn bound(cwd: &Path) -> Option<String> {
-    // A host repository always supersedes guest-only bindings, even when
-    // its origin was removed or became invalid.
-    if cwd.join(".git").symlink_metadata().is_ok() {
-        return repo(&local(cwd, "[remote \"origin\"]", "url")?);
+fn published_path(cwd: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let git = cwd.join(".git").symlink_metadata().ok()?;
+    git.is_dir().then_some(())?;
+    Some(binding_path(cwd)?.with_extension(format!("published-{}-{}", git.dev(), git.ino())))
+}
+
+#[cfg(unix)]
+fn saved_url(path: &Path) -> Option<String> {
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.is_file() || meta.len() > 256 {
+        return None;
     }
-    repo(&std::fs::read_to_string(binding_path(cwd)?).ok()?)
+    let url = std::fs::read_to_string(path).ok()?;
+    slug(&url)?;
+    Some(url)
+}
+
+// A host repository without origin stays local. Only an explicit publication
+// may associate that specific .git directory with a VM-only remote.
+#[cfg(unix)]
+pub(super) fn published_without_origin(cwd: &Path) -> Option<String> {
+    saved_url(&published_path(cwd)?)
+}
+
+#[cfg(unix)]
+pub(super) fn publication_origin(cwd: &Path) -> Result<Option<String>> {
+    let dir = cwd.join(".git");
+    if !dir.try_exists()? && !dir.is_symlink() {
+        return Ok(binding_path(cwd).and_then(|path| saved_url(&path)));
+    }
+    ensure!(
+        dir.symlink_metadata()?.is_dir() && dir.join("config").symlink_metadata()?.is_file(),
+        "请先核对宿主机 Git 仓库配置"
+    );
+    let repository = git2::Repository::open_bare(dir)?;
+    Ok(super::align::host_origin(&repository, cwd)?.or_else(|| published_without_origin(cwd)))
+}
+
+#[cfg(unix)]
+pub(super) fn save_publication(cwd: &Path, remote: &str) -> Result<()> {
+    use std::io::Write;
+    ensure!(repo(remote).is_some(), "无效的 GitHub 仓库");
+    if let Some(current) = publication_origin(cwd)? {
+        ensure!(repo(&current) == repo(remote), "项目绑定已变化，请重新检查");
+        return Ok(());
+    }
+    let path = if cwd.join(".git").try_exists()? {
+        published_path(cwd)
+    } else {
+        binding_path(cwd)
+    }
+    .ok_or_else(|| anyhow!("无法识别项目目录"))?;
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+    file.write_all(remote.as_bytes())?;
+    file.persist_noclobber(path)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(super) fn bound(cwd: &Path) -> Option<String> {
+    if cwd.join(".git").symlink_metadata().is_ok() {
+        if let Some(url) = local(cwd, "[remote \"origin\"]", "url") {
+            return repo(&url);
+        }
+        published_without_origin(cwd)?;
+        return repo(&publication_origin(cwd).ok()??);
+    }
+    repo(&saved_url(&binding_path(cwd)?)?)
 }
 
 #[cfg(unix)]
@@ -142,7 +208,7 @@ mod unix {
 
     static CLOUD: LazyLock<Result<Cloud>> = LazyLock::new(Cloud::load);
 
-    fn enabled() -> bool {
+    pub(crate) fn enabled() -> bool {
         std::env::var("NONOCLAW_VM_GITHUB_AUTH").as_deref() != Ok("off")
     }
 
@@ -232,6 +298,14 @@ mod unix {
             .trim()
             .into())
     }
+    pub(crate) async fn publish_client(cwd: &Path) -> Result<super::super::github_publish::Client> {
+        ensure!(
+            enabled() && cloud(cwd)?.is_none(),
+            "首次发布需要宿主机 GitHub CLI 授权，GitHub App 仅支持已绑定的仓库"
+        );
+        super::super::github_publish::Client::new(host_token().await?)
+    }
+
     async fn host_token() -> Result<String> {
         let token = gh(&["auth", "token", "--hostname", "github.com"]).await?;
         ensure!(
@@ -251,6 +325,9 @@ mod unix {
         verified: AtomicBool,
         used: AtomicBool,
         ancestor: std::sync::OnceLock<String>,
+        // Only keep the status of GitHub's response. Git stderr and upstream
+        // response bodies can contain credentials or untrusted server text.
+        remote_failure: std::sync::OnceLock<StatusCode>,
     }
     impl Broker {
         async fn forward(&self, request: Request<Incoming>) -> Result<Response<Body>, StatusCode> {
@@ -305,11 +382,18 @@ mod unix {
                             .unwrap());
                     }
                     let mut grant = grant.clone();
-                    if let Grant::Push { sha, ancestor, .. } = &mut grant {
+                    if let Grant::Push {
+                        sha,
+                        ancestor,
+                        first,
+                        ..
+                    } = &mut grant
+                    {
                         if let ("POST", Some(old)) =
                             (method, suffix.strip_prefix("/nonoclaw-ancestor/"))
                         {
-                            if bytes.len() > 16 * 1024 * 1024
+                            if *first
+                                || bytes.len() > 16 * 1024 * 1024
                                 || !github_wire::proves_ancestry(&bytes, sha, old)
                             {
                                 return Err(S::FORBIDDEN);
@@ -432,6 +516,9 @@ mod unix {
                 }
             }
             if !res.status().is_success() {
+                if !is_api {
+                    let _ = self.remote_failure.set(res.status());
+                }
                 return Err(if res.status().is_redirection() {
                     S::BAD_GATEWAY
                 } else {
@@ -507,7 +594,26 @@ mod unix {
         pub(crate) port: u16,
         task: tokio::task::JoinHandle<()>,
         _dir: tempfile::TempDir,
-        name: String,
+        broker: Arc<Broker>,
+    }
+    impl Bridge {
+        pub(crate) fn missing(&self) -> bool {
+            self.broker.remote_failure.get() == Some(&StatusCode::NOT_FOUND)
+        }
+        pub(crate) fn remote_error(&self) -> Option<String> {
+            remote_error(&self.broker.name, *self.broker.remote_failure.get()?)
+        }
+    }
+    pub(super) fn remote_error(name: &str, status: StatusCode) -> Option<String> {
+        let reason = match status {
+            StatusCode::NOT_FOUND => {
+                "仓库不存在或当前账号无权访问。请核对 origin，或选择「发布到 GitHub」检查能否创建空仓库"
+            }
+            StatusCode::UNAUTHORIZED => "GitHub 认证未通过，请检查宿主机登录或 GitHub App 授权",
+            StatusCode::FORBIDDEN => "GitHub 拒绝访问，请检查仓库权限、组织策略或请求限制",
+            _ => return None,
+        };
+        Some(format!("GitHub {name}（HTTP {}）{reason}", status.as_u16()))
     }
     impl Drop for Bridge {
         fn drop(&mut self) {
@@ -567,8 +673,8 @@ mod unix {
             ready.trim() == "ready",
             "VM GitHub 通道未就绪，请检查 SSH 转发或重新启动 VM"
         );
-        let broker = Broker {
-            name: name.clone(),
+        let broker = Arc::new(Broker {
+            name,
             access,
             instance: inst.clone(),
             project: setup.as_ref().map(|_| cwd.to_owned()),
@@ -581,12 +687,13 @@ mod unix {
             verified: false.into(),
             used: false.into(),
             ancestor: Default::default(),
-        };
+            remote_failure: Default::default(),
+        });
         Ok(Bridge {
             port,
-            task: tokio::spawn(serve(listener, Arc::new(broker), child)),
+            task: tokio::spawn(serve(listener, broker.clone(), child)),
             _dir: dir,
-            name,
+            broker,
         })
     }
 
@@ -676,7 +783,7 @@ mod unix {
         let key = key(cwd, inst);
         if active
             .get(&key)
-            .is_some_and(|b| b.name == name && !b.task.is_finished())
+            .is_some_and(|b| b.broker.name == name && !b.task.is_finished())
         {
             return false;
         }
@@ -743,10 +850,12 @@ mod unix {
                 remote,
                 branch,
                 sha,
+                first,
                 ..
             } => (
                 remote.as_str(),
                 Access::Git(Grant::Push {
+                    first: *first,
                     branch: branch.clone(),
                     sha: sha.clone(),
                     ancestor: None,
@@ -834,7 +943,7 @@ mod unix {
             .lock()
             .await
             .get(&key(cwd, inst))
-            .is_some_and(|b| b.name == name && !b.task.is_finished())
+            .is_some_and(|b| b.broker.name == name && !b.task.is_finished())
         {
             let Ok(provider) = Credentials::new(cwd, &name) else {
                 return false;
@@ -868,6 +977,18 @@ pub(super) async fn remember(_: &Path, _: &VmInstance, _: &Action, _: &str) -> b
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::symlink};
+
+    #[test]
+    fn remote_errors_distinguish_missing_repository_from_bad_credentials() {
+        use axum::http::StatusCode;
+        let message = |code| unix::remote_error("org/project", code).unwrap();
+        let missing = message(StatusCode::NOT_FOUND);
+        assert!(missing.contains("org/project") && missing.contains("404"));
+        assert!(missing.contains("无权访问") && missing.contains("创建空仓库"));
+        assert!(message(StatusCode::UNAUTHORIZED).contains("认证"));
+        assert!(message(StatusCode::FORBIDDEN).contains("权限"));
+        assert!(unix::remote_error("org/project", StatusCode::BAD_GATEWAY).is_none());
+    }
 
     #[test]
     fn only_clean_github_urls_are_accepted() {

@@ -111,11 +111,17 @@ class Transport(unittest.TestCase):
             action("push", ok=False, version=view["version"], remote=REMOTE, branch="main", sha="a"*40)
             self.assertEqual(server.requests, [])
             head = view["head"]
-            pushed = action("push", version=view["version"], remote=REMOTE, branch="main", sha=head)
+            first = dict(first=True, version=view["version"], remote=REMOTE, branch="main", sha=head)
+            git("config", "branch.main.remote", "other")
+            action("push", ok=False, **first)
+            self.assertEqual(server.requests, [])
+            git("config", "--unset", "branch.main.remote")
+            pushed = action("push", **first)
             self.assertEqual(git("--git-dir", str(remote), "rev-parse", "main"), head)
             self.assertEqual(pushed["remote"], REMOTE)
             self.assertEqual(pushed["refs"]["refs/remotes/origin/main"], head)
             self.assertEqual(git("config", "--get", "branch.main.remote"), "origin")
+            action("push", ok=False, first=True, version=pushed["version"], remote=REMOTE, branch="main", sha=head)
             fetched = action("fetch", version=pushed["version"], remote=REMOTE)
             self.assertEqual(fetched["head"], head)
             old = head
@@ -128,6 +134,8 @@ class Transport(unittest.TestCase):
             git("reset", "--soft", merge)
             view = action("inspect")
             head = view["head"]
+            action("push", ok=False, first=True, version=view["version"], remote=REMOTE, branch="main", sha=head)
+            self.assertEqual(git("--git-dir", str(remote), "rev-parse", "main"), old)
             action("push", version=view["version"], remote=REMOTE, branch="main", sha=head)
             self.assertEqual(git("--git-dir", str(remote), "rev-parse", "main"), head)
             self.assertTrue(server.proof.endswith(old.encode()))

@@ -1,4 +1,5 @@
 """Exercise the embedded guest protocol using disposable repositories and real Git."""
+import io
 import json
 import os
 from pathlib import Path
@@ -45,6 +46,156 @@ class PanelTest(unittest.TestCase):
     def advanced(self, op, ok=True, approve=True, **args):
         return self.action("advanced", version=self.action("inspect")["version"], op=op,
                            args=args, ok=ok, approve=approve)
+
+    def test_cursor_is_display_only(self):
+        self.prepare_flow()
+        url = "https://origin.cursor.com/org/project.git"
+        self.git("remote", "add", "origin", url)
+        view = self.action("inspect")
+        self.assertTrue(view["extra"]["cursorOrigin"])
+        self.assertEqual(view["remote"], "不支持的 origin 地址")
+        self.action("fetch", version=view["version"], remote=url, ok=False)
+        self.git("remote", "set-url", "origin", url.replace("https://", "https://secret@"))
+        view = self.action("inspect")
+        self.assertNotIn("cursorOrigin", view["extra"])
+        self.assertNotIn("secret@", json.dumps(view))
+
+    def preview(self, ok=True, version=None):
+        return self.action("publish_preview", version=version or self.action("inspect")["version"], ok=ok)
+
+    def test_publish_preview_counts_committed_files_without_modifying_repository(self):
+        self.prepare_flow()
+        for i in range(100):
+            (self.cwd / f"file-{i:02}").write_text("text")
+        self.git("add", ".")
+        self.git("commit", "-qm", "add files")
+        (self.cwd / "new").write_text("unstaged")
+        version = self.action("inspect")["version"]
+        journal = self.cwd / ".git/nonoclaw-operations.sqlite"
+        journal.unlink()
+        before = (self.cwd / ".git/index").read_bytes()
+        view = self.preview(version=version)
+        scan = view["extra"]["publishScan"]
+        self.assertEqual((scan["commits"], scan["fileCount"], scan["origin"]), (2, 101, ""))
+        self.assertEqual(scan["files"], ["code"] + [f"file-{i:02}" for i in range(99)])
+        self.assertEqual(view["version"], version)
+        self.assertEqual(before, (self.cwd / ".git/index").read_bytes())
+        self.assertFalse(journal.exists())
+        self.assertFalse(self.git("remote"))
+        self.git("commit", "-qm", "changed", "--allow-empty")
+        self.preview(ok=False, version=version)
+
+    def test_publish_validates_both_origin_urls_and_rewrites(self):
+        self.prepare_flow()
+        url = "git@github.com:Owner/Project.git"
+        self.git("remote", "add", "origin", url)
+        self.assertEqual(self.preview()["extra"]["publishScan"]["origin"], url)
+        self.git("config", "remote.origin.pushurl", "git@github.com:Owner/unrelated.git")
+        self.preview(ok=False)
+        self.git("config", "remote.origin.pushurl", url)
+        self.assertEqual(self.preview()["extra"]["publishScan"]["origin"], url)
+        self.git("config", "url.https://redirect.invalid/.insteadOf", url)
+        self.preview(ok=False)
+        self.git("config", "--unset", "url.https://redirect.invalid/.insteadOf")
+        self.git("config", "--add", "remote.origin.url", url)
+        self.preview(ok=False)
+        self.git("config", "--replace-all", "remote.origin.url", "https://private@github.com/a/b.git")
+        self.preview(ok=False)
+
+    def test_publish_rejects_deleted_secret_and_reused_blob_in_merged_branch(self):
+        self.prepare_flow()
+        self.git("switch", "-qc", "topic")
+        self.git("mv", "code", ".env.local")
+        self.git("commit", "-qm", "old path")
+        self.git("mv", ".env.local", "code")
+        self.git("commit", "-qm", "restored")
+        self.git("switch", "-q", "main")
+        self.assertEqual(self.preview()["extra"]["publishScan"]["commits"], 1)
+        self.git("merge", "--no-ff", "-qm", "merge", "topic")
+        self.preview(ok=False)
+
+    def test_publish_accepts_variable_references_in_history(self):
+        self.prepare_flow()
+        source = self.cwd / "module.py"
+        source.write_text("token = response.json\npassword = user.password\napi_key = config_value\n")
+        for ext in ("mts", "cts", "tsx", "mjs", "cjs"):
+            (self.cwd / ("module." + ext)).write_text("const token = response.json\n")
+        self.git("add", ".")
+        self.git("commit", "-qam", "read credentials from config")
+        self.assertEqual(self.preview()["extra"]["publishScan"]["commits"], 2)
+        (self.cwd / "config.ini").write_bytes(source.read_bytes())
+        self.git("add", "config.ini")
+        self.git("commit", "-qm", "same content as config")
+        self.git("rm", "-q", "config.ini")
+        self.git("commit", "-qm", "remove config")
+        self.preview(ok=False)
+
+    def test_publish_counts_paths_without_raw_headers_across_chunks(self):
+        guest = {}
+        exec(SCRIPT.rsplit("\ntry:\n    response = main()", 1)[0], guest)
+        scan = guest["historical_sources"]
+        oid = b"b" * 40
+        header = b":100644 100644 " + b"a" * 40 + b" " + oid + b" M\0"
+        paths = b"module.cts\0"
+        payload = (header + paths) * 2000
+        budget = len(paths) * 2000
+        self.assertEqual(scan(io.BytesIO(payload), budget), {oid})
+        for raw, limit in [(payload, budget - 1), (payload[:-1], budget), (header, budget)]:
+            with self.assertRaises(ValueError):
+                scan(io.BytesIO(raw), limit)
+
+    def test_publish_rejects_unquoted_config_credentials(self):
+        self.prepare_flow()
+        for path, data in [("app.yaml", "password: SuperSecret123"),
+                           ("app.properties", "api_key=abcdef1234567890"),
+                           ("settings.sh", "export token=SuperSecret123")]:
+            with self.subTest(path=path):
+                (self.cwd / path).write_text(data)
+                self.git("add", path)
+                self.git("commit", "-qm", "config")
+                self.preview(ok=False)
+                self.git("reset", "--hard", "HEAD~1")
+
+    def test_publish_rejects_historical_tokens_and_commit_messages_without_echo(self):
+        self.prepare_flow()
+        for secret in ["ghp_" + "a" * 32, "-----BEGIN OPENSSH PRIVATE KEY-----",
+                       "API_KEY='not-a-real-key'", "token=example-not-a-real-key", "sk-proj-" + "b" * 30]:
+            with self.subTest(secret=secret):
+                self.code.write_text(secret)
+                self.git("commit", "-qam", "upload")
+                self.code.write_text("base")
+                self.git("commit", "-qam", "remove")
+                self.preview(ok=False)
+                self.git("reset", "--hard", "HEAD~2")
+        secret = "github_pat_" + "X" * 30
+        self.git("commit", "--allow-empty", "-qm", secret)
+        payload = dict(kind="publish_preview", version=self.action("inspect")["version"])
+        response = subprocess.check_output(["python3", "-I", "-c", SCRIPT], cwd=self.cwd,
+                                           env=self.env, input=json.dumps(payload) + "\n", text=True)
+        self.assertFalse(json.loads(response)["ok"])
+        self.assertNotIn(secret, response)
+
+    def test_publish_rejects_incomplete_history(self):
+        self.prepare_flow()
+        self.git("commit", "-qm", "next", "--allow-empty")
+        self.git("replace", "HEAD", "HEAD~")
+        self.preview(ok=False)
+        self.git("replace", "-d", "HEAD")
+        (self.cwd / ".git/shallow").write_text(self.git("rev-parse", "HEAD") + "\n")
+        self.preview(ok=False)
+
+    def test_publish_refuses_to_replace_another_upstream(self):
+        self.prepare_flow()
+        self.git("remote", "add", "origin", "https://github.com/Org/Project.git")
+        self.git("config", "branch.main.remote", "other")
+        self.git("config", "branch.main.merge", "refs/heads/main")
+        self.preview(ok=False)
+        self.assertEqual(self.git("config", "branch.main.remote"), "other")
+        self.git("config", "branch.main.remote", "origin")
+        self.git("config", "branch.main.merge", "refs/heads/dev")
+        self.preview(ok=False)
+        self.git("config", "branch.main.merge", "refs/heads/main")
+        self.assertEqual(self.preview()["extra"]["publishScan"]["commits"], 1)
 
     def test_stash_round_trip(self):
         self.prepare_flow()

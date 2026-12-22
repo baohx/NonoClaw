@@ -26,6 +26,8 @@ mod github_api;
 mod github_app;
 #[cfg(unix)]
 mod github_cloud;
+#[cfg(unix)]
+mod github_publish;
 mod github_wire;
 mod migration;
 pub mod qemu;
