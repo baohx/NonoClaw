@@ -70,11 +70,11 @@ pub async fn query_balances(entries: &[(String, ProviderBillingEntry)]) -> Vec<P
     // Bounded: "silent on failure" requires the failure to actually happen —
     // a hung billing endpoint would otherwise park the balance request (and
     // every UI surface awaiting it) forever.
-    let client = reqwest::Client::builder()
+    let Ok(client) = nonoclaw_api::network::builder()
         .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(30))
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+    else { return Vec::new() };
     let mut futures = Vec::new();
 
     for (provider, entry) in entries {

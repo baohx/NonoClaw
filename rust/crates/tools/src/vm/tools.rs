@@ -679,7 +679,7 @@ impl Tool for VmExecTool {
                 shell_quote(&workdir)
             ))
         );
-        let result = ssh::exec(ctx.cwd, &inst, &cmdline, timeout_ms / 1000).await;
+        let result = ssh::exec_network(ctx.cwd, &inst, &cmdline, timeout_ms / 1000).await;
         if isolated {
             super::sync::reconcile(ctx.cwd, &inst).await?;
         }

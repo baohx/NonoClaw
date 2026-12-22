@@ -139,7 +139,7 @@ impl App {
                     && !name.contains('/')),
             "GitHub App 仓库应为 owner/repo"
         );
-        let http = Client::builder()
+        let http = nonoclaw_api::network::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(15))
             .user_agent("NonoClaw-VM")

@@ -682,7 +682,7 @@ mod unix {
             instance: inst.clone(),
             project: setup.as_ref().map(|_| cwd.to_owned()),
             provider,
-            client: reqwest::Client::builder()
+            client: nonoclaw_api::network::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .user_agent("NonoClaw-VM")
                 .timeout(Duration::from_secs(130))

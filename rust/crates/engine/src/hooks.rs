@@ -347,7 +347,7 @@ pub struct HookRuntime {
     prompt_client: Option<Arc<Client>>,
     default_model: String,
     cancel: CancellationToken,
-    http: reqwest::Client,
+    http: nonoclaw_api::network::RoutedClient,
     events: Arc<Mutex<Vec<RunEvent>>>,
 }
 
@@ -363,7 +363,7 @@ impl HookRuntime {
             prompt_client,
             default_model: default_model.into(),
             cancel,
-            http: reqwest::Client::new(),
+            http: nonoclaw_api::network::RoutedClient::new(|b| b),
             events: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -583,7 +583,7 @@ impl HookRuntime {
         context: &Value,
     ) -> Result<HookDecision, HookRunError> {
         let url = expand_env(&config.url).map_err(|_| HookRunError::Failed("environment"))?;
-        let mut request = self.http.post(url).json(context);
+        let mut request = self.http.current().post(url).json(context);
         for (name, value) in &config.headers {
             let value = expand_env(value).map_err(|_| HookRunError::Failed("environment"))?;
             request = request.header(name, value);

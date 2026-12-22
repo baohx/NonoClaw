@@ -96,7 +96,7 @@ fn env_key(name: &str) -> Result<String> {
 }
 
 async fn serper(key: &str, q: &str) -> Result<ToolResult> {
-    let c = reqwest::Client::builder()
+    let c = nonoclaw_api::network::builder()
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|e| Error::Tool {
@@ -136,7 +136,7 @@ async fn serper(key: &str, q: &str) -> Result<ToolResult> {
 }
 
 async fn brave(key: &str, q: &str) -> Result<ToolResult> {
-    let c = reqwest::Client::builder()
+    let c = nonoclaw_api::network::builder()
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|e| Error::Tool {
@@ -183,7 +183,7 @@ async fn brave(key: &str, q: &str) -> Result<ToolResult> {
 /// DeepSeek's self-hosted search (`POST /v1/tools/search`). Billed per
 /// successful request (5 CNY / 1000), 5 QPS per account.
 async fn deepseek(key: &str, q: &str) -> Result<ToolResult> {
-    let c = reqwest::Client::builder()
+    let c = nonoclaw_api::network::builder()
         .timeout(Duration::from_secs(20))
         .build()
         .map_err(|e| Error::Tool {

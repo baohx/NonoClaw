@@ -417,6 +417,10 @@ async fn main() -> Result<()> {
 
     nonoclaw_tools::vm::validate_github_auth(&cwd)?;
 
+    if !cli.list_sessions {
+        nonoclaw_engine::start_proxy_monitor(cli.settings.clone()).await;
+    }
+
     // MCP server mode: speak JSON-RPC over stdio, expose built-in tools.
     if cli.mcp_serve {
         let (registry, _todos) = register_all();
@@ -451,11 +455,6 @@ async fn main() -> Result<()> {
 
     resolved.log_diagnostics();
 
-    // Decide proxyMode and export env before any reqwest client is built.
-    // reqwest snapshots proxy env at client build time. The shared factory
-    // client used by upload OCR / speech STT is created on first use, so it
-    // observes this decision rather than the pre-config environment.
-    nonoclaw_engine::apply_proxy_env(resolved.settings());
     // Export file-defined env (API keys etc.) as a fallback so tools that
     // read plain process env (WebSearch, Bash subprocesses) see them.
     nonoclaw_engine::apply_settings_env(resolved.settings());

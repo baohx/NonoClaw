@@ -436,7 +436,7 @@ impl VideoGenerateTool {
         prompt: &str,
         images: &[String],
     ) -> std::result::Result<PathBuf, String> {
-        let client = reqwest::Client::builder()
+        let client = nonoclaw_api::network::builder()
             .timeout(SUBMIT_TIMEOUT)
             .build()
             .map_err(|error| format!("client: {error}"))?;

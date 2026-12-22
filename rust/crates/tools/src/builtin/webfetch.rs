@@ -83,7 +83,7 @@ impl Tool for WebFetchTool {
             message: format!("invalid url: {e}"),
         })?;
 
-        let client = reqwest::Client::builder()
+        let client = nonoclaw_api::network::builder()
             .timeout(Duration::from_secs(30))
             .user_agent("nonoclaw-webfetch/0.1 (+https://claude.com/claude-code)")
             // Redirects are followed manually so every hop re-passes the SSRF

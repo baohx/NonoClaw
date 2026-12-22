@@ -85,7 +85,7 @@ pub struct ProjectInfo {
     /// rail badge. 0 hides the badge.
     #[serde(default)]
     pub video_tasks_in_flight: u64,
-    /// Readonly startup proxy decision (mode, active, probe). No settings write.
+    /// Current proxy decision (mode, active, probe). No settings write.
     pub proxy: nonoclaw_engine::ProxyStatus,
 }
 

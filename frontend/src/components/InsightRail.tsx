@@ -966,6 +966,9 @@ function ProjectKv({ info }: { info: ProjectInfo | null }) {
   const outputTokens = useStore((s) => s.outputTokens);
   const cwd = info?.cwd ?? "—";
   const proxy = info?.proxy;
+  const route = proxy?.active
+    ? (proxy.probe === "failed" ? "代理不可用" : "代理")
+    : (proxy?.probe === "invalid" && proxy.mode === "on" ? "已阻止" : "直连");
   const short = (p: string) => (p.length > 40 ? "…" + p.slice(-39) : p);
 
   return (
@@ -1020,7 +1023,7 @@ function ProjectKv({ info }: { info: ProjectInfo | null }) {
         <span className="kv__k">proxy</span>
         <span className="kv__v" title={proxy?.message}>
           {proxy
-            ? `${proxy.mode} · ${proxy.active ? "active" : "direct"}${proxy.endpoint ? ` · ${proxy.endpoint}` : ""}`
+            ? `${proxy.mode} · ${route}${proxy.active && proxy.endpoint ? ` · ${proxy.endpoint}` : ""}`
             : "—"}
         </span>
       </div>

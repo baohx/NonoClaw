@@ -3,6 +3,7 @@
 pub mod client;
 pub mod factory;
 pub mod jev;
+pub mod network;
 pub mod provider;
 pub mod retry;
 pub mod sse;

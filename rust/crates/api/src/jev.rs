@@ -114,7 +114,7 @@ pub trait JevDecision: Send + Sync {
 /// HTTP client for the Jev System One API.
 #[derive(Clone)]
 pub struct JevClient {
-    http: reqwest::Client,
+    http: crate::network::RoutedClient,
     endpoint: String,
     api_key: String,
     model: String,
@@ -127,12 +127,7 @@ impl JevClient {
 
     pub fn with_options(endpoint: &str, api_key: impl Into<String>, model: &str) -> Self {
         Self {
-            // reqwest snapshots proxy env at build time; apply_proxy_env runs
-            // before any client construction in the CLI.
-            http: reqwest::Client::builder()
-                .timeout(JEV_TIMEOUT)
-                .build()
-                .expect("reqwest client with plain timeout"),
+            http: crate::network::RoutedClient::new(|b| b.timeout(JEV_TIMEOUT)),
             endpoint: endpoint.trim_end_matches('/').to_string(),
             api_key: api_key.into(),
             model: model.to_string(),
@@ -160,7 +155,7 @@ impl JevClient {
         // callers fail-open silently.
         let started = std::time::Instant::now();
         let resp = match self
-            .http
+            .http.current()
             .post(format!("{}/v1/systemone", self.endpoint))
             .bearer_auth(&self.api_key)
             .json(&body)

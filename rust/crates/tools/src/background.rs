@@ -311,6 +311,7 @@ async fn monitor_task(
         process
     };
 
+    nonoclaw_api::network::configure_command(&mut process);
     let child = process
         .current_dir(cwd)
         .stdout(Stdio::from(output))

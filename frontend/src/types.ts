@@ -602,14 +602,14 @@ export interface ProjectInfo {
   model_providers: ModelProviderMapping[];
   /** Video (Seedance) tasks currently queued/running/downloading. */
   video_tasks_in_flight: number;
-  /** Readonly startup proxy decision. Not a settings editor. */
+  /** Current proxy decision. Not a settings editor. */
   proxy: ProxyStatus;
 }
 
 export interface ProxyStatus {
   /** `auto`, `on`, or `off`. */
   mode: string;
-  /** True when process proxy env vars are set after the startup decision. */
+  /** Whether the selected route uses a proxy. */
   active: boolean;
   /** `none`, `skipped`, `ok`, `failed`, or `invalid`. */
   probe: string;
@@ -743,6 +743,7 @@ export type ServerMsg =
   | SessionPromptsMsg
   | ProjectInfoMsg
   | SystemProbeMsg
+  | { type: "proxy_status"; proxy: ProxyStatus }
   | { type: "git_status"; cwd: string; git: GitInfo }
   | GitShowMsg
   | ModelsHealthMsg

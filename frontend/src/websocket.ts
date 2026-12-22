@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { breathController } from "./breath";
-import { clearMobileAccessToken, getBrowserAccessToken, sanitizeBrowserText, setBrowserHistoryRedaction, setMobileAccessToken } from "./security";
+import { clearMobileAccessToken, getBrowserAccessToken, sanitizeBrowserText, sanitizeProjectInfo, setBrowserHistoryRedaction, setMobileAccessToken } from "./security";
 import { useStore } from "./store";
 import { acceptScopedEnvelope } from "./store/transitions";
 import { traceEntryFromEvent, traceTerminalEntry } from "./trace";
@@ -556,6 +556,11 @@ export function dispatchServerMessage(message: ServerMsg): void {
       break;
     case "projects_list":
       state.setProjects(message.projects);
+      break;
+    case "proxy_status":
+      if (state.projectInfo) {
+        useStore.setState({ projectInfo: { ...state.projectInfo, proxy: sanitizeProjectInfo(message.proxy) } });
+      }
       break;
     case "system_probe":
       if (state.projectInfo) {

@@ -11,6 +11,8 @@ pub mod hooks;
 pub mod jev_reward;
 pub mod loop_;
 pub mod pricing;
+mod network;
+pub use network::{current_proxy_status, proxy_updates, start_proxy_monitor, ProxyStatus};
 pub mod prompt;
 pub mod run;
 pub mod session;
@@ -45,9 +47,9 @@ pub use session::{
     SessionInfo, SessionResult, SessionService, SessionSnapshot,
 };
 pub use settings::{
-    apply_proxy_env, apply_settings_env, config_reference, current_proxy_status,
+    apply_settings_env, config_reference,
     load_resolved_config, ConfigDiagnostic, ConfigFieldReference, ConfigSource, ModelProfile,
-    ProviderBalance, ProviderBilling, ProviderBillingEntry, ProxyStatus, ResolvedConfig,
+    ProviderBalance, ProviderBilling, ProviderBillingEntry, ResolvedConfig,
     RunConfigOverrides, SettingsFile,
 };
 pub use skills::{

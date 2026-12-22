@@ -111,7 +111,7 @@ impl Client {
             header::ACCEPT,
             header::HeaderValue::from_static("application/vnd.github+json"),
         );
-        let builder = reqwest::Client::builder()
+        let builder = nonoclaw_api::network::builder()
             .user_agent("NonoClaw-VM")
             .default_headers(headers)
             .timeout(Duration::from_secs(20))
