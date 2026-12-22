@@ -39,7 +39,7 @@ export default function VmGitManager({ git, onAction }: Props) {
   const app = cursorOrigin || view?.remote.startsWith("/") ? null : view?.extra?.githubApp;
   const github = /^(https:\/\/github\.com\/|git@github\.com:)/.test(view?.remote ?? "");
   const knownOrigin = view?.distance != null || Object.keys(view?.refs ?? {}).some(ref => ref.startsWith("refs/remotes/origin/"));
-  const firstPublish = !app && (!view?.remote || (github && (!knownOrigin || !!view.extra?.githubMissing)));
+  const firstPublish = view?.extra?.canPublish && !app && (!view.remote || (github && (!knownOrigin || !!view.extra.githubMissing)));
   const clean = !!view?.head && view.files.length === 0;
   const staged = view?.files.filter(({ x }) => x !== " " && x !== "?") ?? [];
   const changed = staged.some(({ y }) => y !== " ");
@@ -59,9 +59,7 @@ export default function VmGitManager({ git, onAction }: Props) {
     const next = await onAction(action);
     setResult(next);
     if (publishing) {
-      const preview = next.ok ? next.view?.extra?.publish : undefined;
       if (next.ok && action.kind === "publish") setPlan(null);
-      else if (preview?.state === "existing" && next.view?.remote) setPlan({ kind: "push" });
       else setPlan({ kind: "publish", name: action.name });
     }
     if (next.preview) setPreviewKey(importKey);
@@ -237,8 +235,6 @@ export default function VmGitManager({ git, onAction }: Props) {
         {view && plan?.kind === "push" && <>
           <strong>将 VM 提交推送到 origin/{view.branch}</strong>
           <code>{view.remote}</code>
-          {view.extra?.publish?.visibility === "public" && <p className="vm-git-error">目标是公开仓库，任何人都能查看此分支的提交历史。</p>}
-          {view.extra?.publish?.visibility === "private" && <p>目标是已有的私有仓库。</p>}
           <code>HEAD {view.head}</code>
           <p>仅推送已提交的历史，未提交的工作文件不会上传。</p>
           <footer>

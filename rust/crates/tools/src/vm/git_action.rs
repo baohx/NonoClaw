@@ -16,6 +16,7 @@ mod publish;
 pub enum PublishMode {
     Create,
     Empty,
+    Existing,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -305,7 +306,14 @@ async fn execute(cwd: &Path, action: Action, request_id: Option<String>) -> Resu
                 extra.insert("hostAlignment".into(), serde_json::to_value(status)?);
             }
             #[cfg(unix)]
-            extra.insert("githubApp".into(), super::github::panel_policy(cwd)?);
+            {
+                let app = super::github::panel_policy(cwd)?;
+                extra.insert(
+                    "canPublish".into(),
+                    (super::github::enabled() && app.is_null()).into(),
+                );
+                extra.insert("githubApp".into(), app);
+            }
         }
     }
     Ok(result)

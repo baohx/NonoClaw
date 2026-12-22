@@ -325,7 +325,10 @@ PUBLISH_SECRET = re.compile(
     rb"|ya29\.[A-Za-z0-9_-]{20}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10}"
     rb"|Bearer[ \t]+[A-Za-z0-9._~+/=-]{12}|[a-z]{2,10}://[^:\s/@]{1,128}:[^@\s/]{1,256}@)"
     rb"""|(?i:\b(?:password|passwd|secret|client_secret|api[_-]?key|token|secret_key|access[_-]?token)"""
-    rb"""["']?[ \t]*[:=][ \t]*(?:["'][\w./+=-]{8,}["']|[\w./+=-]{8,}(?=[ \t\r\n]|$)))""")
+    # Bare identifiers and attribute lookups are common in source code.
+    # Keep quoted literals and unquoted values that cannot be such references.
+    rb"""["']?[ \t]*[:=][ \t]*(?:["'][\w./+=-]{8,}["']"""
+    rb"|(?!(?:[A-Za-z_]\w*\.)*[A-Za-z_]\w*(?=[ \t\r\n]|$))[\w./+=-]{8,}(?=[ \t\r\n]|$)))")
 
 
 @contextlib.contextmanager

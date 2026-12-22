@@ -82,6 +82,7 @@ fn confirm(p: &Publication, target: &Target, view: &View, state: State) -> Resul
     match (p.mode, state) {
         (PublishMode::Create, State::Missing) if p.repo_id.is_none() => Ok(()),
         (PublishMode::Empty, State::Empty(repo))
+        | (PublishMode::Existing, State::Existing(repo))
             if Some(repo.id) == p.repo_id && repo.private == p.private =>
         {
             Ok(())
@@ -152,7 +153,10 @@ pub(super) async fn execute(
                 .await?
         }
         State::Empty(repo) => repo,
-        State::Existing(_) => unreachable!(),
+        State::Existing(repo) => {
+            ensure!(!view.remote.is_empty(), "请先绑定已有仓库的 origin");
+            repo
+        }
     };
     finish(cwd, inst, p, view, &client, repo, request_id)
         .await
@@ -196,14 +200,20 @@ async fn finish(
         );
         version = now.version;
     }
+    let first = p.mode != PublishMode::Existing;
+    let expected = if first {
+        State::Empty(repo)
+    } else {
+        State::Existing(repo)
+    };
     ensure!(
-        client.probe(&p.owner, &p.name).await? == State::Empty(repo),
-        "远端不再为空，或仓库 ID、可见性已变化，已停止推送"
+        client.probe(&p.owner, &p.name).await? == expected,
+        "远端状态、仓库 ID 或可见性已变化，已停止推送"
     );
     // Keep the confirmed origin across restarts even if the transfer fails.
     github::save_publication(cwd, remote)?;
     let push = Action::Push {
-        first: true,
+        first,
         version,
         remote: remote.clone(),
         branch: p.branch.clone(),
@@ -298,6 +308,7 @@ git remote add origin git@github.com:Org/Example.git"#;
             .map_err(|e| anyhow::anyhow!(e))?;
         ensure!(code == 0, "VM setup failed {output}");
         let v = call(cwd, json!({"kind":"inspect"}), true).await?;
+        ensure!(v.extra["canPublish"] == true);
         let preview = |v: &View| json!({"kind":"publish_preview","version":v.version,"name":""});
         let fixed = call(cwd, preview(&v), true).await?;
         ensure!(
@@ -349,7 +360,17 @@ git remote add origin git@github.com:Org/Example.git"#;
         ensure!(github::bound(cwd).as_deref() == Some("org/example"));
         let seen = call(cwd, preview(&end), true).await?;
         ensure!(seen.extra["publish"]["state"] == "existing");
-        call(cwd, action, false).await?;
+        call(cwd, action.clone(), false).await?;
+        action["mode"] = json!("existing");
+        action["version"] = json!(seen.version);
+        action["private"] = json!(false);
+        call(cwd, action.clone(), false).await?;
+        action["private"] = json!(true);
+        action["repoId"] = json!(99);
+        call(cwd, action.clone(), false).await?;
+        action["repoId"] = seen.extra["publish"]["repoId"].clone();
+        let confirmed = call(cwd, action, true).await?;
+        ensure!(confirmed.distance == Some([0, 0]));
         let (code, out) = ssh::exec(
             cwd,
             &inst,

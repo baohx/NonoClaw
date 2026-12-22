@@ -113,10 +113,16 @@ class PanelTest(unittest.TestCase):
         self.git("merge", "--no-ff", "-qm", "merge", "topic")
         self.preview(ok=False)
 
+    def test_publish_accepts_variable_references_in_history(self):
+        self.prepare_flow()
+        self.code.write_text("token = response.json\npassword = user.password\napi_key = config_value\n")
+        self.git("commit", "-qam", "read credentials from config")
+        self.assertEqual(self.preview()["extra"]["publishScan"]["commits"], 2)
+
     def test_publish_rejects_historical_tokens_and_commit_messages_without_echo(self):
         self.prepare_flow()
         for secret in ["ghp_" + "a" * 32, "-----BEGIN OPENSSH PRIVATE KEY-----",
-                       "API_KEY='not-a-real-key'", "sk-proj-" + "b" * 30]:
+                       "API_KEY='not-a-real-key'", "token=example-not-a-real-key", "sk-proj-" + "b" * 30]:
             with self.subTest(secret=secret):
                 self.code.write_text(secret)
                 self.git("commit", "-qam", "upload")

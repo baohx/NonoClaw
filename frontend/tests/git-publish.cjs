@@ -32,7 +32,8 @@ async function exercise(browser, theme, width) {
       const { type, action } = JSON.parse(data);
       if (type !== "git_action") return;
       actions.push(action);
-      const reply = (ok, message, extra = view.extra) => send({ type: "git_result", cwd, ok, message, view: { ...view, extra } });
+      const reply = (ok, message, extra = view.extra) => send({ type: "git_result", cwd, ok, message,
+        view: { ...view, extra: { canPublish: true, ...extra } } });
       if (action.kind === "inspect") return reply(true, "检查完成");
       if (action.kind === "publish_preview") {
         return reply(true, "已检查远端", { publish: {
@@ -52,6 +53,7 @@ async function exercise(browser, theme, width) {
         return reply(true, "已发布");
       }
       if (action.kind === "fetch") return reply(false, "404", { githubMissing: true });
+      if (action.kind === "publish" && action.mode === "existing") return reply(true, "已核对已有仓库");
       throw Error("Unexpected action " + JSON.stringify(action));
     });
     send({ type: "info", session_id: "test", model: "test", available_models: [], project_root: cwd });
@@ -135,8 +137,19 @@ async function exercise(browser, theme, width) {
   await page.getByText(/目标是公开仓库/).waitFor();
   assert.equal(actions.at(-1).kind, "publish_preview");
   assert.equal(actions.filter(a => a.mode === "create").length, 1);
-  await button("取消").click();
+  await button("确认推送").click();
+  await page.getByText("已核对已有仓库").waitFor();
+  assert.deepEqual(actions.at(-1), {
+    kind: "publish", mode: "existing", owner: "octocat", name: "HelloWorld", private: false, description: "",
+    version: "v3", repoId: 15, branch: "main", sha: head,
+  });
   view.distance = null;
+  view.extra = { canPublish: false };
+  await button("同步检查").click();
+  await button("推送").click();
+  await button("取消").click();
+  assert.equal(await button("发布到 GitHub").count(), 0);
+  view.extra = {};
   view.refs = { "refs/remotes/origin/other": head };
   await button("同步检查").click();
   await button("推送").click();

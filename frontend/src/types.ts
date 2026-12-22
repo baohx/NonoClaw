@@ -476,7 +476,7 @@ export type GitAction =
   | { kind: "push"; version: string; remote: string; branch: string; sha: string }
   | { kind: "publish_preview"; version: string; name: string }
   | { kind: "publish"; version: string; owner: string; name: string; description: string; private: boolean;
-      branch: string; sha: string; mode: "create" | "empty"; repoId: number | null }
+      branch: string; sha: string; mode: GitPublishPreview["state"]; repoId: number | null }
   | { kind: "import"; preview?: boolean; expected?: string; source: string; branch: string; remote: string }
   | { kind: "init"; branch: string; remote: string };
 
@@ -485,6 +485,7 @@ export interface GitView {
     hostAlignment?: { branch: string; head: string; ok: boolean; message: string };
     cursorOrigin?: boolean;
     githubMissing?: boolean;
+    canPublish?: boolean;
     publish?: GitPublishPreview;
     githubApp?: { repository: string; pushBranch: string | null } | null;
   };

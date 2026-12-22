@@ -208,7 +208,7 @@ mod unix {
 
     static CLOUD: LazyLock<Result<Cloud>> = LazyLock::new(Cloud::load);
 
-    fn enabled() -> bool {
+    pub(crate) fn enabled() -> bool {
         std::env::var("NONOCLAW_VM_GITHUB_AUTH").as_deref() != Ok("off")
     }
 
