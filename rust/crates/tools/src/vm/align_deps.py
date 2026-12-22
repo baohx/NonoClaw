@@ -146,47 +146,49 @@ def install_npm(folder):
 
 def cargo_manifests(folder):
     import tomllib
-
-    def validate(table, parent):
-        for name, value in table.items():
-            if not isinstance(value, dict):
-                continue
-            if name in ("dependencies", "build-dependencies", "dev-dependencies",
-                        "build_dependencies", "dev_dependencies", "replace"):
-                for dependency in value.values():
-                    if not isinstance(dependency, dict):
-                        continue
-                    if ("git" in dependency or "registry-index" in dependency or
-                            dependency.get("registry", "crates-io") != "crates-io"):
-                        raise Pending("请在 VM 手动获取 Git 或自定义源的 Cargo 依赖")
-                    if "path" in dependency:
-                        path = parent / dependency["path"]
-                        if (not path.resolve().is_relative_to(folder) or
-                                Path(os.path.abspath(path)) != path.resolve()):
-                            raise Pending("Cargo 路径依赖必须位于同一工作区内")
-            elif name == "patch":
-                for source, dependencies in value.items():
-                    if source != "crates-io":
-                        raise Pending("请在 VM 手动处理自定义 Cargo 补丁源")
-                    validate({"dependencies": dependencies}, parent)
-            elif name in ("workspace", "target"):
-                if name == "workspace":
-                    for pattern in value.get("members", []):
-                        if Path(pattern).is_absolute() or ".." in Path(pattern).parts:
-                            raise Pending("Cargo 成员必须位于同一工作区内")
-                    validate(value, parent)
-                else:
-                    for target in value.values():
-                        validate(target, parent)
-
+    if not shutil.which("cargo", path=ENV["PATH"]):
+        raise Pending("VM 未安装 cargo")
+    # Let Cargo expand workspace globs and excludes without resolving or fetching dependencies.
+    metadata = subprocess.run(
+        ["cargo", "metadata", "--no-deps", "--offline", "--locked", "--format-version", "1",
+         "--manifest-path", str(folder / "Cargo.toml")], cwd="/", env=ENV, stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30)
+    if metadata.returncode:
+        raise Pending("无法离线读取 Cargo 工作区，请检查清单")
+    info = json.loads(metadata.stdout)
+    if Path(info["workspace_root"]) != folder:
+        raise Pending("Cargo 锁文件不在工作区根目录")
+    pending = [folder] + [Path(pkg["manifest_path"]).parent for pkg in info["packages"]]
     files = {}
-    for directory, dirs, names in os.walk(folder):
-        parent = Path(directory)
-        dirs[:] = [d for d in dirs if d not in SKIP and not (parent / d).is_symlink()]
-        if "Cargo.toml" in names:
-            path = parent / "Cargo.toml"
-            files[path] = read(path)
-            validate(tomllib.loads(files[path].decode()), parent)
+    while pending:
+        base = pending.pop()
+        directory = base.resolve()
+        if (not directory.is_relative_to(folder) or Path(os.path.abspath(base)) != directory
+                or SKIP.intersection(directory.relative_to(folder).parts)):
+            raise Pending("Cargo 成员或路径依赖位于工作区外、排除目录或符号链接中")
+        path = directory / "Cargo.toml"
+        if path in files:
+            continue
+        files[path] = read(path)
+        manifest = tomllib.loads(files[path].decode())
+        tables = [manifest, manifest.get("workspace", {}), *manifest.get("target", {}).values()]
+        sources = manifest.get("patch", {})
+        if sources.keys() - {"crates-io"}:
+            raise Pending("请在 VM 手动处理自定义 Cargo 补丁源")
+        groups = [sources.get("crates-io", {}), manifest.get("replace", {})]
+        for table in tables:
+            for section in ("dependencies", "build-dependencies", "dev-dependencies",
+                            "build_dependencies", "dev_dependencies"):
+                groups.append(table.get(section, {}))
+        for group in groups:
+            for dep in group.values():
+                if not isinstance(dep, dict):
+                    continue
+                if ("git" in dep or "registry-index" in dep
+                        or dep.get("registry", "crates-io") != "crates-io"):
+                    raise Pending("请在 VM 手动获取 Git 或自定义源的 Cargo 依赖")
+                if "path" in dep:
+                    pending.append(directory / dep["path"])
     return files
 
 

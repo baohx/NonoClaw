@@ -109,13 +109,44 @@ class Dependencies(unittest.TestCase):
         self.align(False)
         self.assertFalse((self.home / "ran").exists())
 
+    def cargo(self, script, *members):
+        root = self.project / "rust"
+        metadata = dict(workspace_root=str(root),
+                        packages=[dict(manifest_path=str(root / m / "Cargo.toml")) for m in members])
+        self.tool("cargo", f"""if [ "$1" = metadata ]; then
+  echo '{json.dumps(metadata)}'
+  exit 0
+fi
+{script}""")
+
+    def test_cargo_reachable_manifests_only(self):
+        root = self.project / "rust"
+        other = root / "release/member"
+        other.mkdir(parents=True)
+        (root / "Cargo.lock").write_text("version = 4\n")
+        manifest = root / "Cargo.toml"
+        manifest.write_text('[workspace]\nmembers = ["release/member"]\n')
+        (other / "Cargo.toml").write_text('[dependencies]\nlib = {registry = "private"}\n')
+        self.cargo('echo ran > "$HOME/ran"', "release/member")
+        self.assertIn("排除目录", self.align(False))
+        self.cargo('echo ran > "$HOME/ran"')
+        manifest.write_text('[dependencies]\nlib = {path = "release/member"}\n')
+        self.assertIn("排除目录", self.align(False))
+        other.rename(root / "fixture")
+        manifest.write_text('[dependencies]\nlib = {path = "fixture"}\n')
+        self.assertIn("自定义源", self.align(False))
+        self.assertFalse((self.home / "ran").exists())
+        manifest.write_text('[workspace]\nexclude = ["fixture"]\n')
+        self.align()
+        self.assertTrue((self.home / "ran").exists())
+
     def test_unlocked_sources_never_reach_cargo(self):
         root = self.project / "rust"
         member = root / "member"
         member.mkdir(parents=True)
         (root / "Cargo.lock").write_text("version = 4\n")
         (root / "Cargo.toml").write_text('[workspace]\nmembers = ["member"]\n')
-        self.tool("cargo", 'echo ran > "$HOME/ran"')
+        self.cargo('echo ran > "$HOME/ran"', "member")
         for section in ("workspace.dependencies", "target.unix.build-dependencies",
                         "dev-dependencies", "patch.crates-io", "replace"):
             (member / "Cargo.toml").write_text(
@@ -132,7 +163,7 @@ class Dependencies(unittest.TestCase):
         lock.write_text("version = 4\n")
         (root / "Cargo.toml").write_text("[workspace]\n")
         self.assertIn("cargo", self.align(False))
-        self.tool("cargo", """
+        self.cargo("""
 case "$*" in
   *--offline) /usr/bin/cmp -s "$HOME/project/rust/Cargo.lock" "$HOME/cache" ;;
   *) echo "$PWD $*" >> "$HOME/log"; /bin/cp "$HOME/project/rust/Cargo.lock" "$HOME/cache" ;;

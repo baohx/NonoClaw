@@ -133,6 +133,16 @@ class AlignTest(unittest.TestCase):
         self.assertIn("浅克隆", result["message"])
         self.assertEqual(self.git("rev-parse", "HEAD"), self.base)
 
+    def test_empty_and_duplicate_guest_origins_block_alignment(self):
+        self.align()
+        self.git("config", "remote.origin.pushurl", "")
+        self.align(ok=False)
+        self.git("config", "--unset", "remote.origin.pushurl")
+        self.git("config", "--add", "remote.origin.url", "")
+        self.align(ok=False)
+        self.git("config", "--replace-all", "remote.origin.url", "")
+        self.align(ok=False)
+
     def test_refuse_mismatches_and_busy_state(self):
         self.align()
         self.git("commit", "--allow-empty", "-qm", "host", host=True)
