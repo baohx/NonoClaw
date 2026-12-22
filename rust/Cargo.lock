@@ -1679,6 +1679,7 @@ dependencies = [
  "nonoclaw-core",
  "regex",
  "reqwest",
+ "ring",
  "rustix",
  "schemars",
  "serde",

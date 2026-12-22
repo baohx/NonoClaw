@@ -198,6 +198,12 @@ async fn execute(cwd: &Path, action: Action, request_id: Option<String>) -> Resu
             }
         }
     }
+    #[cfg(unix)]
+    if let Some(view) = result.view.as_mut() {
+        if let Some(extra) = view.extra.as_object_mut() {
+            extra.insert("githubApp".into(), super::github::panel_policy(cwd)?);
+        }
+    }
     Ok(result)
 }
 
@@ -234,6 +240,8 @@ async fn run(
         include_str!("git_repo.py"),
         "\n",
         include_str!("git_github.py"),
+        "\n",
+        include_str!("git_proof.py"),
         "\n",
         include_str!("git_action.py")
     )

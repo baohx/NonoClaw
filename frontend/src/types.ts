@@ -466,7 +466,9 @@ export type GitAction =
   | { kind: "init"; branch: string; remote: string };
 
 export interface GitView {
-  extra?: Record<string, unknown>;
+  extra?: Record<string, unknown> & {
+    githubApp?: { repository: string; pushBranch: string | null } | null;
+  };
   refs: Record<string, string>;
   distance: [number, number] | null;
   version: string;

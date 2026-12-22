@@ -415,6 +415,8 @@ async fn main() -> Result<()> {
     ));
     nonoclaw_tools::vm::backend::configure_vm(resolved.settings().vm.clone().unwrap_or_default());
 
+    nonoclaw_tools::vm::validate_github_auth(&cwd)?;
+
     // MCP server mode: speak JSON-RPC over stdio, expose built-in tools.
     if cli.mcp_serve {
         let (registry, _todos) = register_all();

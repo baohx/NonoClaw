@@ -81,7 +81,7 @@ pub(super) fn authorize(action: &Action, method: &str, path: &str, body: &[u8]) 
     }
 }
 
-fn valid_branch(value: &str) -> bool {
+pub(super) fn valid_branch(value: &str) -> bool {
     value.len() <= 255
         && !value.contains("..")
         && !value.contains("@{")

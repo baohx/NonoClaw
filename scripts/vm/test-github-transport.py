@@ -10,7 +10,7 @@ from pathlib import Path
 
 VM = Path(__file__).resolve().parents[2] / "rust/crates/tools/src/vm"
 SCRIPT = "\n".join((VM / f"git_{name}.py").read_text() for name in
-                   ("import", "flow", "diff", "repo", "github", "action"))
+                   ("import", "flow", "diff", "repo", "github", "proof", "action"))
 REMOTE = "git@github.com:Org/Example.git"
 
 
@@ -51,7 +51,7 @@ class Transport(unittest.TestCase):
             setup = (VM / "github_setup.py").read_text().replace("/run/", folder + "/").replace('dir="/run"', 'dir=' + repr(folder))
             base = "http://127.0.0.1:39471/org/example"
             settings = dict(name="Default", email="test@example.invalid", repo="org/example",
-                            names=["Org/Example"], root=folder, base=base)
+                            names=["Org/Example"], root=folder, base=base, githubAuth="gh")
 
             def git(*args):
                 return subprocess.check_output(["git", *args], cwd=root, env=env, text=True).strip()
@@ -64,6 +64,13 @@ class Transport(unittest.TestCase):
             self.assertEqual(git("config", "--global", "--get-all", "include.path"), str(target))
             self.assertEqual(git("config", "user.name"), "Existing")
             self.assertEqual(git("config", "user.email"), settings["email"])
+            self.assertEqual(git("config", "nonoclaw.githubAuth"), "gh")
+            for branch in ("bot/test", None):
+                settings.update(githubAuth="app", pushBranch=branch)
+                subprocess.run(["python3", "-I", "-c", setup, json.dumps(settings)], env=env, check=True)
+                self.assertEqual(git("config", "nonoclaw.githubAuth"), "app")
+                self.assertEqual(git("config", "--default", "readonly", "--get", "nonoclaw.pushBranch"),
+                                 branch or "readonly")
             self.assertEqual(git("remote", "get-url", "origin"), base)
             self.assertEqual(git("ls-remote", "--get-url", REMOTE), base + ".git")
             other = "git@github.com:Org/Example-docs.git"

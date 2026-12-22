@@ -2102,6 +2102,18 @@ async fn handle_ws(
                 if resolved == current_project.cwd() {
                     continue;
                 }
+                if let Err(error) = nonoclaw_tools::vm::validate_github_auth(&resolved) {
+                    drop(project_transition);
+                    socket
+                        .send_current(safe_error(
+                            ErrorCode::InvalidRequest,
+                            error.to_string(),
+                            false,
+                            "switch_project",
+                        ))
+                        .await;
+                    continue;
+                }
                 if !force {
                     let active_runs = state.session_hub.outstanding_count().await;
                     if active_runs > 0 {

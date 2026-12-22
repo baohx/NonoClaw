@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 VM = Path(__file__).resolve().parents[2] / "rust/crates/tools/src/vm"
-SCRIPT = "\n".join((VM / (name + ".py")).read_text() for name in ['git_import', 'git_flow', 'git_diff', 'git_repo', 'git_github', 'git_action'])
+SCRIPT = "\n".join((VM / (name + ".py")).read_text() for name in ['git_import', 'git_flow', 'git_diff', 'git_repo', 'git_github', 'git_proof', 'git_action'])
 
 
 class PanelTest(unittest.TestCase):

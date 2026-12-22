@@ -32,7 +32,10 @@ pub(super) fn authorize(
             else {
                 return None;
             };
-            let old = check_update(body, branch, sha)?;
+            let (old, new) = update(body, branch)?;
+            if new != sha {
+                return None;
+            }
             if old
                 != ancestor
                     .as_deref()
@@ -48,7 +51,7 @@ pub(super) fn authorize(
 
 // One pkt-line, a flush, then an opaque pack. No additional refs, push
 // certificates, shallow lines or push options can extend the approved action.
-fn check_update<'a>(body: &'a [u8], branch: &str, sha: &str) -> Option<&'a str> {
+pub(super) fn update<'a>(body: &'a [u8], branch: &str) -> Option<(&'a str, &'a str)> {
     let header = body.get(..4)?;
     if !header.iter().all(u8::is_ascii_hexdigit) {
         return None;
@@ -82,7 +85,6 @@ fn check_update<'a>(body: &'a [u8], branch: &str, sha: &str) -> Option<&'a str> 
     let valid_oid = |s: &str| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit());
     if !valid_oid(old)
         || !valid_oid(new)
-        || new != sha
         || new.bytes().all(|b| b == b'0')
         || branch.is_empty()
         || branch.bytes().any(|b| b.is_ascii_control() || b == b' ')
@@ -90,7 +92,7 @@ fn check_update<'a>(body: &'a [u8], branch: &str, sha: &str) -> Option<&'a str> 
     {
         return None;
     }
-    Some(old)
+    Some((old, new))
 }
 
 // Verify a chain of raw Git commit objects independently of guest Git.

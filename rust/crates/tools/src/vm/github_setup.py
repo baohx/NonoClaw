@@ -27,6 +27,9 @@ try:
         if settings[field] and not git("config", "--global", "--no-includes", "--get", key, optional=True):
             git("config", "--file", tmp.name, key, settings[field])
 
+    git("config", "--file", tmp.name, "nonoclaw.githubAuth", settings["githubAuth"])
+    if settings.get("pushBranch"):
+        git("config", "--file", tmp.name, "nonoclaw.pushBranch", settings["pushBranch"])
     names = set(settings["names"])
     prefixes = ("https://github.com/", "git@github.com:")
     root = settings["root"]

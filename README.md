@@ -93,6 +93,8 @@ In VM mode, selecting a project starts its default VM. Switching projects or exi
 
 In isolated mode, the project is copied to `/workspace/<project-name>` in the guest. File and command tools synchronize before use, and desktop changes are synchronized back. When both sides changed the same file, the host copy wins after available versions are saved in the instance's `conflicts/` directory. `.git`, `.nonoclaw`, `node_modules`, `target`, `release`, `.cache`, `coverage`, and `.next` are excluded. Guest-only files can sync back. Check the viewer or conflicts list when a transfer fails.
 
+To keep Git access available while your laptop is off, run the backend and guest on an always-on Linux server with [GitHub App authentication](CLOUD-GITHUB.md).
+
 On Linux and macOS, isolated VMs can reuse the host’s GitHub CLI login. Run `gh auth login` once on the host. Git runs inside the VM, with read access to the bound repository. Confirm pushes and PR changes in the local Git pane. No host private key or token is copied into the guest.
 
 In VM mode, the Git pane, commit patches and agent summaries query the active project's guest workspace. They never fall back to host Git. An unavailable guest, a missing repository and a branch with no commits have distinct states. Open Files & Git or refresh after a terminal commit. On a local client, use the isolated VM Git manager to import GitHub or bundle history, stage files, commit and push the confirmed SHA to the same branch on origin. The branch menu can fetch origin, create and switch branches, fast-forward and merge after a clean-worktree check. Preview imports and diffs, stage or restore individual hunks, stash work, or resolve merge and rebase conflicts in a separate worktree. The manager also supports GitHub pull requests, operation history and VM-only worktrees with submodules. See [VM Git](VM-GIT.md). Import keeps the current files and never replaces an existing repository. Only explicit host mode runs Git on the host for these queries.
@@ -195,6 +197,8 @@ Lean 默认只带 ToolSearch、Read、Edit、Bash、Grep、Glob，额外工具�
 默认执行方式为 VM，Linux 默认后端为 QEMU + KVM。每个项目有独立磁盘，切换项目时启动新项目的 VM 并停止前一个，磁盘保留。隔离模式下，项目文件位于 VM 的 `/workspace/<项目名>`。运行文件或命令工具前会同步，图形桌面上的改动也会回传宿主机。双端冲突时先在实例的 `conflicts/` 目录备份，再以宿主机版本为准。`.git`、依赖和构建产物等目录不参与同步。
 
 桌面退出和切换项目会等待文件同步校验。同步失败时可重试、取消或强制操作。强制操作后，重新打开原项目时会尝试恢复，磁盘或清单损坏仍需先修复。文件同步不会提交或推送代码。
+
+笔记本关机后仍需拉取和推送时，可在常开的 Linux 服务器上运行后端与 VM，使用 [GitHub App 短期授权](CLOUD-GITHUB.md)。
 
 Linux 和 macOS 的隔离 VM 可复用宿主机 GitHub 登录。宿主机执行一次 `gh auth login`，新旧 VM 启动时自动为绑定仓库配置只读访问。推送和 PR 写操作由本机 Git 面板确认，宿主机私钥和令牌不会复制到 VM。
 

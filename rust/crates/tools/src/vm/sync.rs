@@ -514,6 +514,9 @@ pub async fn desktop_sync(cwd: &Path) {
     else {
         return;
     };
+    if std::env::var("NONOCLAW_VM_GITHUB_AUTH").as_deref() == Ok("app") {
+        super::github::ensure(cwd, &inst).await;
+    }
     let result = if backend::instance_dir(cwd, "default")
         .join("sync-pending")
         .exists()

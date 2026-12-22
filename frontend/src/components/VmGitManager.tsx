@@ -32,6 +32,7 @@ export default function VmGitManager({ git, onAction }: Props) {
   const [plan, setPlan] = useState<Plan | null>(null);
   const [partial, setPartial] = useState(false);
   const view = result?.view;
+  const app = view?.remote.startsWith("/") ? null : view?.extra?.githubApp;
   const clean = !!view?.head && view.files.length === 0;
   const staged = view?.files.filter(({ x }) => x !== " " && x !== "?") ?? [];
   const changed = staged.some(({ y }) => y !== " ");
@@ -122,6 +123,7 @@ export default function VmGitManager({ git, onAction }: Props) {
         </>}
         {view && !!view.extra?.flow && <VmGitFlow key={view.version} view={view} run={run} />}
         {view && !Boolean(view.extra?.flow) && !confirm && !plan && <>
+          {app && <p>GitHub App · {app.repository} · {app.pushBranch ? `仅允许推送到 ${app.pushBranch}` : "只读"}</p>}
           <details className="vm-branches">
             <summary>分支与远端 · {view.branch}</summary>
             <div className="vm-branch-row">
@@ -178,7 +180,7 @@ export default function VmGitManager({ git, onAction }: Props) {
           <footer>
             <button className="primary" disabled={!staged.length || (changed && !partial) || !message.trim() || !(name ?? view.name).trim() || !(email ?? view.email).trim()}
               onClick={() => run({ kind: "commit", partial, version: view.version, message: message.trim(), name: (name ?? view.name).trim(), email: (email ?? view.email).trim() })}>提交已暂存</button>
-            <button disabled={!view.head || !view.branch || !view.remote || view.remote === "不支持的 origin 地址"} onClick={() => setConfirm(true)}>推送</button>
+            <button disabled={!view.head || !view.branch || !view.remote || view.remote === "不支持的 origin 地址" || (!!app && app.pushBranch !== view.branch)} onClick={() => setConfirm(true)}>推送</button>
           </footer>
           {view.remote === "不支持的 origin 地址" && <span>请在 VM 内检查 origin 地址，使用不带凭证的 GitHub HTTPS 或 SSH 地址。</span>}
           {!view.remote && <div>

@@ -33,7 +33,7 @@ def github_request(token, path, method="GET", data=None):
         conn.request(method, path, body, headers)
         response = conn.getresponse()
         if not 200 <= response.status < 300:
-            reason = {401: "请在宿主机重新登录 GitHub" if token is None else "请在 VM 重新登录", 403: "请检查权限、分支保护或速率限制",
+            reason = {401: "请检查后端 GitHub 登录或 App 授权" if token is None else "请在 VM 重新登录", 403: "请检查权限、分支保护或速率限制",
                       404: "请检查仓库、分支和访问权限", 405: "请检查合并条件与检查结果",
                       409: "提交已变更，请刷新", 422: "请检查参数、重复 PR 或自审限制"}
             raise ValueError(f"GitHub HTTP {response.status} · " +
