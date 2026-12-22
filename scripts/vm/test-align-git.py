@@ -1,4 +1,3 @@
-"""Exercise the guest alignment protocol with real temporary Git repositories."""
 import json
 from pathlib import Path
 import subprocess
@@ -125,6 +124,14 @@ class AlignTest(unittest.TestCase):
         self.git("update-index", "--skip-worktree", "a")
         self.align(ok=False, branch="new")
         self.assertEqual(self.git("symbolic-ref", "--short", "HEAD"), "main")
+
+    def test_reject_shallow_guest_and_unverified_remote_even_at_same_head(self):
+        self.align()
+        self.align(ok=False, origin=None, send_pack=False)
+        (self.guest / ".git/shallow").write_text(self.base + "\n")
+        result = self.align(ok=False, send_pack=False)
+        self.assertIn("浅克隆", result["message"])
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.base)
 
     def test_refuse_mismatches_and_busy_state(self):
         self.align()

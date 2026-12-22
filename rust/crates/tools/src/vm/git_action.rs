@@ -13,6 +13,7 @@ use tokio::{
 pub enum Action {
     Inspect,
     Align,
+    AlignmentStatus,
     Advanced {
         version: String,
         op: String,
@@ -173,6 +174,17 @@ async fn execute(cwd: &Path, action: Action, request_id: Option<String>) -> Resu
     let inst = backend::load_instance(cwd, "default")
         .filter(|i| backend::guest_ready_for_project(cwd, i))
         .context("当前项目的 VM 尚未就绪")?;
+    if matches!(action, Action::AlignmentStatus) {
+        let last = super::align::last(cwd);
+        return Ok(Outcome {
+            ok: last.as_ref().is_none_or(|s| s.ok),
+            message: last
+                .map(|s| format!("上次对齐 · {}", s.message))
+                .unwrap_or_default(),
+            view: None,
+            preview: None,
+        });
+    }
     let mut result = if matches!(action, Action::Align) {
         let status = super::align::run(cwd, &inst).await;
         let view = run(cwd, &inst, &Action::Inspect, None)
@@ -216,7 +228,7 @@ async fn execute(cwd: &Path, action: Action, request_id: Option<String>) -> Resu
     if let Some(view) = result.view.as_mut() {
         if let Some(extra) = view.extra.as_object_mut() {
             if let Some(status) = super::align::last(cwd) {
-                extra.insert("hostAlignment".into(), status);
+                extra.insert("hostAlignment".into(), serde_json::to_value(status)?);
             }
             #[cfg(unix)]
             extra.insert("githubApp".into(), super::github::panel_policy(cwd)?);
@@ -376,7 +388,10 @@ async fn run(
 }
 
 pub async fn apply(cwd: &Path, action: Action, request_id: Option<String>) -> Outcome {
-    let seconds = if matches!(action, Action::Align | Action::Inspect) {
+    let seconds = if matches!(
+        action,
+        Action::Align | Action::Inspect | Action::AlignmentStatus
+    ) {
         600
     } else {
         300

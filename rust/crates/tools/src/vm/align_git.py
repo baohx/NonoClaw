@@ -1,4 +1,3 @@
-"""Align guest Git metadata from a host pack without checking out any files."""
 import ctypes
 import fcntl
 import json
@@ -69,11 +68,12 @@ def check_repo(origin, target):
             and git("config", "--bool", "--get", "core.sparsecheckout", optional=True) != b"true"
             and not git("config", "--get-regexp", r"^(extensions\.refstorage|remote\..*\.promisor)$", optional=True),
             "暂不支持此 VM 仓库布局、稀疏检出或部分克隆")
-    if origin:
-        for key in ("remote.origin.url", "remote.origin.pushurl"):
-            raw = git("config", "--get-all", key, optional=True)
-            require(not raw or repository(raw.decode()) == repository(origin),
-                    "VM origin 与宿主机不一致，未修改分支")
+    require(git("rev-parse", "--is-shallow-repository") == b"false",
+            "VM 是浅克隆，请先在 VM 补全历史再对齐")
+    for key in ("remote.origin.url", "remote.origin.pushurl"):
+        raw = git("config", "--get-all", key, optional=True)
+        require(not raw or (origin and repository(raw.decode()) == repository(origin)),
+                "VM origin 与宿主机不一致，未修改分支")
     worktrees = git("worktree", "list", "--porcelain", "-z").split(b"\0\0")
     require(all(b"branch " + target.encode() not in w.split(b"\0") for w in worktrees[1:]),
             "目标分支在其他 VM 工作树中使用")

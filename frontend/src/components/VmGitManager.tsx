@@ -64,7 +64,7 @@ export default function VmGitManager({ git, onAction }: Props) {
         setPlan(null);
         setPreviewKey("");
         dialog.current?.showModal();
-        if (git.state === "ready") void run({ kind: "inspect" });
+        void run({ kind: git.state === "no_repo" ? "alignment_status" : "inspect" });
       }}>{git.state === "no_repo" ? "导入 / 新建" : "管理"}</button>
     <dialog ref={dialog} className="vm-git" aria-label="管理 VM Git"
       onKeyDown={e => e.stopPropagation()} onCancel={e => { if (busy) e.preventDefault(); }}>

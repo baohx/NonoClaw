@@ -247,8 +247,7 @@ export function useWebSocket(url: string) {
         message: "项目已切换、连接不可用或操作进行中，请稍后同步检查。" });
     }
     return new Promise((finish) => {
-      // Inspect can wait for the same workspace lock as automatic alignment.
-      const waitsForAlignment = request.action.kind === "align" || request.action.kind === "inspect";
+      const waitsForAlignment = ["align", "inspect", "alignment_status"].includes(request.action.kind);
       const deadline = window.setTimeout(() => {
         if (runtime.socket === socket && runtime.gitPending === pending) forceReconnect();
       }, waitsForAlignment ? 610_000 : 310_000);

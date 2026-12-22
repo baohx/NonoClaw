@@ -1,5 +1,3 @@
-//! One activation or explicit request. The host exports only committed objects,
-//! never an index, local configuration, hooks or credentials.
 use super::{
     backend::{self, VmInstance},
     github, migration, ssh, sync, workspace,
@@ -41,6 +39,35 @@ pub(super) struct Status {
     head: String,
     pub ok: bool,
     pub message: String,
+}
+
+fn host_origin(repo: &Repository, cwd: &Path) -> Result<Option<String>> {
+    let config = repo.config()?.open_level(git2::ConfigLevel::Local)?;
+    let mut urls = config.entries(Some(r"^remote\.origin\.(url|pushurl)$"))?;
+    let mut origin = None;
+    let mut push = None;
+    while let Some(entry) = urls.next() {
+        let entry = entry?;
+        let slot = if entry.name() == Some("remote.origin.url") {
+            &mut origin
+        } else {
+            &mut push
+        };
+        let value = entry.value().context("宿主机 origin 无效")?;
+        ensure!(
+            entry.include_depth() == 0 && slot.is_none() && github::repo(value).is_some(),
+            "宿主机 origin 不明确或不受支持，请核对唯一的 GitHub 地址"
+        );
+        *slot = Some(value.to_owned());
+    }
+    ensure!(
+        origin == github::local(cwd, "[remote \"origin\"]", "url")
+            && push
+                .as_deref()
+                .is_none_or(|url| github::repo(url) == origin.as_deref().and_then(github::repo)),
+        "请核对宿主机 origin 的获取与推送地址"
+    );
+    Ok(origin)
 }
 
 fn host(cwd: &Path) -> Result<Option<Host>> {
@@ -93,8 +120,7 @@ fn host(cwd: &Path) -> Result<Option<Host>> {
         "不能将备份分支作为对齐目标"
     );
     let head = reference.target().context("宿主机分支无提交")?.to_string();
-    let origin =
-        github::local(cwd, "[remote \"origin\"]", "url").filter(|s| github::repo(s).is_some());
+    let origin = host_origin(&repo, cwd)?;
     Ok(Some(Host {
         branch: branch.into(),
         head,
@@ -303,11 +329,9 @@ pub(super) async fn run(cwd: &Path, inst: &VmInstance) -> Status {
     status
 }
 
-pub(super) fn last(cwd: &Path) -> Option<Value> {
+pub(super) fn last(cwd: &Path) -> Option<Status> {
     let bytes = fs::read(backend::instance_dir(cwd, "default").join("host-alignment.json")).ok()?;
-    serde_json::from_slice::<Status>(&bytes)
-        .ok()
-        .map(|s| json!(s))
+    serde_json::from_slice(&bytes).ok()
 }
 
 #[cfg(test)]
@@ -350,12 +374,15 @@ mod tests {
         let first = commit(&repo, "first", b"one");
         let last = commit(&repo, "second", b"two");
         let private = repo.blob(b"uncommitted").unwrap();
-        repo.remote("origin", "https://user:secret@github.com/org/repo.git")
+        repo.remote("origin", "https://github.com/org/repo.git")
             .unwrap();
         let target = host(dir.path()).unwrap().unwrap();
         assert_eq!(target.branch, "main");
         assert_eq!(target.head, last.to_string());
-        assert_eq!(target.origin, None);
+        assert_eq!(
+            target.origin.as_deref(),
+            Some("https://github.com/org/repo.git")
+        );
         let mut data = pack(dir.path(), &target, "").unwrap();
         let (_dest, guest) = project();
         let db = guest.odb().unwrap();
@@ -369,6 +396,38 @@ mod tests {
         );
         commit(&repo, "third", b"three");
         assert!(pack(dir.path(), &target, "").is_err());
+    }
+
+    #[test]
+    fn rejects_unsupported_duplicate_and_mismatched_origins() {
+        let (dir, repo) = project();
+        commit(&repo, "one", b"1");
+        assert!(host(dir.path()).unwrap().unwrap().origin.is_none());
+        for url in [
+            "https://user:secret@github.com/org/repo.git",
+            "https://gitlab.com/org/repo.git",
+        ] {
+            repo.remote("origin", url).unwrap();
+            assert!(host(dir.path()).is_err());
+            repo.remote_delete("origin").unwrap();
+        }
+        repo.remote("origin", "git@github.com:org/repo.git")
+            .unwrap();
+        repo.remote_set_pushurl("origin", Some("https://github.com/org/other.git"))
+            .unwrap();
+        assert!(host(dir.path()).is_err());
+        repo.remote_set_pushurl("origin", Some("https://github.com/org/repo.git"))
+            .unwrap();
+        assert!(host(dir.path()).is_ok());
+        writeln!(
+            fs::OpenOptions::new()
+                .append(true)
+                .open(repo.path().join("config"))
+                .unwrap(),
+            "[remote \"origin\"]\nurl = https://github.com/org/repo.git"
+        )
+        .unwrap();
+        assert!(host(dir.path()).is_err());
     }
 
     #[test]

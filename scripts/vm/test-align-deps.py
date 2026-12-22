@@ -1,4 +1,3 @@
-"""Exercise the exact dependency protocol without SSH or a public registry."""
 import json
 import os
 from pathlib import Path
@@ -108,6 +107,22 @@ class Dependencies(unittest.TestCase):
         manifest.unlink()
         manifest.symlink_to(other / "package.json")
         self.align(False)
+        self.assertFalse((self.home / "ran").exists())
+
+    def test_unlocked_sources_never_reach_cargo(self):
+        root = self.project / "rust"
+        member = root / "member"
+        member.mkdir(parents=True)
+        (root / "Cargo.lock").write_text("version = 4\n")
+        (root / "Cargo.toml").write_text('[workspace]\nmembers = ["member"]\n')
+        self.tool("cargo", 'echo ran > "$HOME/ran"')
+        for section in ("workspace.dependencies", "target.unix.build-dependencies",
+                        "dev-dependencies", "patch.crates-io", "replace"):
+            (member / "Cargo.toml").write_text(
+                f'[{section}]\nlib = {{git = "https://example.invalid/unlocked.git"}}\n')
+            self.assertIn("自定义源", self.align(False))
+        (member / "Cargo.toml").write_text('[dependencies]\nlib = {registry = "private"}\n')
+        self.assertIn("自定义源", self.align(False))
         self.assertFalse((self.home / "ran").exists())
 
     def test_cargo_fetch_locked_without_build_on_change_only(self):

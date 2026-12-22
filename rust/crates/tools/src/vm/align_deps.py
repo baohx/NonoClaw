@@ -1,4 +1,3 @@
-"""Align locked dependencies in an isolated Linux guest. Receives one JSON request."""
 import ctypes
 import fcntl
 import hashlib
@@ -18,7 +17,8 @@ SKIP = {".git", "release", ".nonoclaw", "node_modules", "target", ".cache", "cov
 DEADLINE = time.monotonic() + 155
 ENV = {k: os.environ[k] for k in ("HOME", "PATH", "LANG") if k in os.environ}
 ENV.update(ELECTRON_SKIP_BINARY_DOWNLOAD="1", NPM_CONFIG_USERCONFIG="/dev/null",
-           CARGO_HTTP_TIMEOUT="15", CARGO_NET_RETRY="1")
+           CARGO_HTTP_TIMEOUT="15", CARGO_NET_RETRY="1",
+           CARGO_NET_GIT_FETCH_WITH_CLI="true", GIT_ALLOW_PROTOCOL="")
 
 
 class Pending(Exception):
@@ -144,12 +144,59 @@ def install_npm(folder):
     return True
 
 
+def cargo_manifests(folder):
+    import tomllib
+
+    def validate(table, parent):
+        for name, value in table.items():
+            if not isinstance(value, dict):
+                continue
+            if name in ("dependencies", "build-dependencies", "dev-dependencies",
+                        "build_dependencies", "dev_dependencies", "replace"):
+                for dependency in value.values():
+                    if not isinstance(dependency, dict):
+                        continue
+                    if ("git" in dependency or "registry-index" in dependency or
+                            dependency.get("registry", "crates-io") != "crates-io"):
+                        raise Pending("请在 VM 手动获取 Git 或自定义源的 Cargo 依赖")
+                    if "path" in dependency:
+                        path = parent / dependency["path"]
+                        if (not path.resolve().is_relative_to(folder) or
+                                Path(os.path.abspath(path)) != path.resolve()):
+                            raise Pending("Cargo 路径依赖必须位于同一工作区内")
+            elif name == "patch":
+                for source, dependencies in value.items():
+                    if source != "crates-io":
+                        raise Pending("请在 VM 手动处理自定义 Cargo 补丁源")
+                    validate({"dependencies": dependencies}, parent)
+            elif name in ("workspace", "target"):
+                if name == "workspace":
+                    for pattern in value.get("members", []):
+                        if Path(pattern).is_absolute() or ".." in Path(pattern).parts:
+                            raise Pending("Cargo 成员必须位于同一工作区内")
+                    validate(value, parent)
+                else:
+                    for target in value.values():
+                        validate(target, parent)
+
+    files = {}
+    for directory, dirs, names in os.walk(folder):
+        parent = Path(directory)
+        dirs[:] = [d for d in dirs if d not in SKIP and not (parent / d).is_symlink()]
+        if "Cargo.toml" in names:
+            path = parent / "Cargo.toml"
+            files[path] = read(path)
+            validate(tomllib.loads(files[path].decode()), parent)
+    return files
+
+
 def fetch_cargo(folder):
     import tomllib
     lock = folder / "Cargo.lock"
     manifest = folder / "Cargo.toml"
-    files = {str(p): read(p) for p in (manifest, lock)}
-    packages = tomllib.loads(files[str(lock)].decode()).get("package", [])
+    files = cargo_manifests(folder)
+    files[lock] = read(lock)
+    packages = tomllib.loads(files[lock].decode()).get("package", [])
     if any(p.get("source") not in (None, "registry+https://github.com/rust-lang/crates.io-index")
            for p in packages):
         raise Pending("请在 VM 手动获取 Git 或自定义源的 Cargo 依赖")
@@ -159,9 +206,11 @@ def fetch_cargo(folder):
     cmd = ["cargo", "fetch", "--locked", "--manifest-path", str(manifest),
            "--target", os.uname().machine + "-unknown-linux-gnu"]
     missing = run(cmd + ["--offline"], "/") != 0
+    if missing and any(read(path) != data for path, data in files.items()):
+        raise Pending("依赖发生变化，请重新对齐")
     if missing and run(cmd, "/"):
         raise Pending("cargo fetch 失败，请检查锁文件、VM 网络与磁盘")
-    if any(read(Path(name)) != data for name, data in files.items()):
+    if any(read(path) != data for path, data in files.items()):
         raise Pending("下载期间依赖发生变化，请重新对齐")
     return missing
 

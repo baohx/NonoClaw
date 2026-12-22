@@ -47,8 +47,6 @@ def verify(home, binary, port):
     }))
     for name in ["gui", "both", "gone", "delconf", "reverse", "last", "safe", "removed", "legacy", "preflight", ".env"]:
         (project / name).write_text("base")
-    # Only the fixture uses host Git. Check automatic import without an origin
-    # and ensure the host's uncommitted work is not replaced by the Git tree.
     subprocess.run(["git", "init", "-qb", "fixture"], cwd=project, check=True)
     subprocess.run(["git", "add", "gui"], cwd=project, check=True)
     subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
