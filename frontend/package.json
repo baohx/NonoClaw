@@ -57,6 +57,9 @@
   "overrides": {
     "katex": "$katex",
     "@electron/asar": "4.3.4",
+    "app-builder-lib": {
+      "plist@<5.0.1": "5.2.2"
+    },
     "minimatch@>=7 <11.0.8": "11.0.13",
     "semver@>=7 <7.8.6": "7.8.6",
     "tar": "8.1.9",
