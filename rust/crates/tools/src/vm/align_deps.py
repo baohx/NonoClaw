@@ -148,17 +148,20 @@ def cargo_manifests(folder):
     import tomllib
     if not shutil.which("cargo", path=ENV["PATH"]):
         raise Pending("VM 未安装 cargo")
+    root = folder / "Cargo.toml"
+    original = read(root)
     # Let Cargo expand workspace globs and excludes without resolving or fetching dependencies.
     metadata = subprocess.run(
         ["cargo", "metadata", "--no-deps", "--offline", "--locked", "--format-version", "1",
-         "--manifest-path", str(folder / "Cargo.toml")], cwd="/", env=ENV, stdin=subprocess.DEVNULL,
+         "--manifest-path", str(root)], cwd="/", env=ENV, stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30)
     if metadata.returncode:
         raise Pending("无法离线读取 Cargo 工作区，请检查清单")
     info = json.loads(metadata.stdout)
     if Path(info["workspace_root"]) != folder:
         raise Pending("Cargo 锁文件不在工作区根目录")
-    pending = [folder] + [Path(pkg["manifest_path"]).parent for pkg in info["packages"]]
+    members = {Path(pkg["manifest_path"]) for pkg in info["packages"]}
+    pending = [folder] + [member.parent for member in members]
     files = {}
     while pending:
         base = pending.pop()
@@ -169,7 +172,7 @@ def cargo_manifests(folder):
         path = directory / "Cargo.toml"
         if path in files:
             continue
-        files[path] = read(path)
+        files[path] = original if path == root else read(path)
         manifest = tomllib.loads(files[path].decode())
         tables = [manifest, manifest.get("workspace", {}), *manifest.get("target", {}).values()]
         sources = manifest.get("patch", {})
@@ -184,6 +187,8 @@ def cargo_manifests(folder):
             for dep in group.values():
                 if not isinstance(dep, dict):
                     continue
+                if dep.get("workspace") and path not in members:
+                    raise Pending("请在 VM 手动处理跨工作区继承的 Cargo 依赖")
                 if ("git" in dep or "registry-index" in dep
                         or dep.get("registry", "crates-io") != "crates-io"):
                     raise Pending("请在 VM 手动获取 Git 或自定义源的 Cargo 依赖")
@@ -196,12 +201,15 @@ def fetch_cargo(folder):
     import tomllib
     lock = folder / "Cargo.lock"
     manifest = folder / "Cargo.toml"
-    files = cargo_manifests(folder)
-    files[lock] = read(lock)
-    packages = tomllib.loads(files[lock].decode()).get("package", [])
+    locked = read(lock)
+    packages = tomllib.loads(locked.decode()).get("package", [])
     if any(p.get("source") not in (None, "registry+https://github.com/rust-lang/crates.io-index")
            for p in packages):
         raise Pending("请在 VM 手动获取 Git 或自定义源的 Cargo 依赖")
+    files = cargo_manifests(folder)
+    files[lock] = locked
+    if any(read(path) != data for path, data in files.items()):
+        raise Pending("依赖发生变化，请重新对齐")
     # Cargo searches cwd for project .cargo/config.toml, which could name
     # executable wrappers. Run outside the repository and let Cargo verify its
     # actual cache offline. A lockfile digest would miss cache eviction.

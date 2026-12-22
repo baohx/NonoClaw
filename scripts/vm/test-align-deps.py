@@ -119,6 +119,13 @@ class Dependencies(unittest.TestCase):
 fi
 {script}""")
 
+    def test_cargo_rejects_non_regular_manifest_before_metadata(self):
+        (self.project / "Cargo.lock").write_text("version = 4\n")
+        os.mkfifo(self.project / "Cargo.toml")
+        self.tool("cargo", 'echo ran > "$HOME/ran"')
+        self.assertIn("普通文件", self.align(False))
+        self.assertFalse((self.home / "ran").exists())
+
     def test_cargo_reachable_manifests_only(self):
         root = self.project / "rust"
         other = root / "release/member"
@@ -135,6 +142,9 @@ fi
         other.rename(root / "fixture")
         manifest.write_text('[dependencies]\nlib = {path = "fixture"}\n')
         self.assertIn("自定义源", self.align(False))
+        self.assertFalse((self.home / "ran").exists())
+        (root / "fixture/Cargo.toml").write_text('[dependencies]\nlib = {workspace = true}\n')
+        self.assertIn("跨工作区", self.align(False))
         self.assertFalse((self.home / "ran").exists())
         manifest.write_text('[workspace]\nexclude = ["fixture"]\n')
         self.align()
