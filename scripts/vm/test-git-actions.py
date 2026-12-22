@@ -1,4 +1,5 @@
 """Exercise the embedded guest protocol using disposable repositories and real Git."""
+import io
 import json
 import os
 from pathlib import Path
@@ -117,7 +118,9 @@ class PanelTest(unittest.TestCase):
         self.prepare_flow()
         source = self.cwd / "module.py"
         source.write_text("token = response.json\npassword = user.password\napi_key = config_value\n")
-        self.git("add", "module.py")
+        for ext in ("mts", "cts", "tsx", "mjs", "cjs"):
+            (self.cwd / ("module." + ext)).write_text("const token = response.json\n")
+        self.git("add", ".")
         self.git("commit", "-qam", "read credentials from config")
         self.assertEqual(self.preview()["extra"]["publishScan"]["commits"], 2)
         (self.cwd / "config.ini").write_bytes(source.read_bytes())
@@ -126,6 +129,20 @@ class PanelTest(unittest.TestCase):
         self.git("rm", "-q", "config.ini")
         self.git("commit", "-qm", "remove config")
         self.preview(ok=False)
+
+    def test_publish_counts_paths_without_raw_headers_across_chunks(self):
+        guest = {}
+        exec(SCRIPT.rsplit("\ntry:\n    response = main()", 1)[0], guest)
+        scan = guest["historical_sources"]
+        oid = b"b" * 40
+        header = b":100644 100644 " + b"a" * 40 + b" " + oid + b" M\0"
+        paths = b"module.cts\0"
+        payload = (header + paths) * 2000
+        budget = len(paths) * 2000
+        self.assertEqual(scan(io.BytesIO(payload), budget), {oid})
+        for raw, limit in [(payload, budget - 1), (payload[:-1], budget), (header, budget)]:
+            with self.assertRaises(ValueError):
+                scan(io.BytesIO(raw), limit)
 
     def test_publish_rejects_unquoted_config_credentials(self):
         self.prepare_flow()

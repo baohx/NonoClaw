@@ -327,8 +327,10 @@ PUBLISH_SECRET = re.compile(
 PUBLISH_ASSIGNMENT = re.compile(
     rb"""\b(?:password|passwd|secret|client_secret|api[_-]?key|token|secret_key|access[_-]?token)"""
     rb"""["']?[ \t]*[:=][ \t]*(?:["'][\w./+=-]{8,}["']|([\w./+=-]{8,})(?=[ \t\r\n]|$))""", re.I)
-SOURCE_SUFFIXES = (b".py", b".js", b".jsx", b".ts", b".tsx", b".mjs", b".cjs",
-                   b".rs", b".go", b".java", b".c", b".cpp", b".cs", b".kt", b".swift")
+SOURCE_SUFFIXES = (b".py", b".pyi", b".pyw", b".js", b".jsx", b".ts", b".tsx",
+                   b".mjs", b".cjs", b".mts", b".cts", b".rs", b".go", b".java",
+                   b".c", b".h", b".cc", b".cpp", b".cxx", b".hh", b".hpp", b".hxx",
+                   b".cs", b".kt", b".kts", b".swift")
 
 
 def contains_secret(data, source=False):
@@ -385,6 +387,36 @@ def scan_publish_objects(head, source_blobs):
     return commits
 
 
+def historical_sources(stream, path_budget=16 * 1024 * 1024):
+    # Raw -z output alternates headers and paths. Only paths consume the
+    # filename budget. Keep at most one incomplete field between reads.
+    source, other = set(), set()
+    header = None
+    partial = b""
+    while chunk := stream.read(65536):
+        fields = (partial + chunk).split(b"\0")
+        partial = fields.pop()
+        for field in fields:
+            if header is None:
+                header = field
+                continue
+            path_budget -= len(field) + 1
+            require(path_budget >= 0, "历史清单过大，无法安全检查")
+            require(not SENSITIVE_PATH.search(field) and not contains_secret(field),
+                    "历史含敏感文件名，请先清理提交历史再发布")
+            _, mode, _, oid, _ = header.split()
+            header = None
+            # A blob ever used as a config file must keep strict checks.
+            if mode in (b"100644", b"100755") and field.lower().endswith(SOURCE_SUFFIXES):
+                source.add(oid)
+            else:
+                other.add(oid)
+        require(len(partial) <= (256 if header is None else path_budget),
+                "历史清单过大，无法安全检查")
+    require(not partial and header is None, "历史文件清单不完整")
+    return source - other
+
+
 def publish_scan(view):
     import signal
     head = view["head"]
@@ -396,24 +428,12 @@ def publish_scan(view):
     signal.signal(signal.SIGALRM, expired)
     signal.alarm(90)
     try:
-        changes = publish_listing("log", "--full-history", "--root", "--diff-merges=first-parent",
-                                  "--no-show-signature", "--no-notes", "--no-color",
-                                  "--no-ext-diff", "--no-textconv", "--no-renames", "--raw",
-                                  "--no-abbrev", "--format=", "-z", head).split(b"\0")
-        require(changes.pop() == b"" and len(changes) % 2 == 0, "历史文件清单不完整")
-        # The same object can have several paths, including deleted config files.
-        # One non-source use anywhere in history requires strict literal checks.
-        source, other = set(), set()
-        rows = iter(changes)
-        for header, path in zip(rows, rows):
-            require(not SENSITIVE_PATH.search(path) and not contains_secret(path),
-                    "历史含敏感文件名，请先清理提交历史再发布")
-            _, mode, _, oid, _ = header.split()
-            if mode in (b"100644", b"100755") and path.endswith(SOURCE_SUFFIXES):
-                source.add(oid)
-            else:
-                other.add(oid)
-        commits = scan_publish_objects(head, source - other)
+        with publish_stream("log", "--full-history", "--root", "--diff-merges=first-parent",
+                            "--no-show-signature", "--no-notes", "--no-color",
+                            "--no-ext-diff", "--no-textconv", "--no-renames", "--raw",
+                            "--no-abbrev", "--format=", "-z", head) as stream:
+            sources = historical_sources(stream)
+        commits = scan_publish_objects(head, sources)
         files = publish_listing("ls-tree", "-rz", "--name-only", head).split(b"\0")[:-1]
         return dict(commits=commits, fileCount=len(files), files=[p.decode() for p in files[:100]],
                     origin=origin)
