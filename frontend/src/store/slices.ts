@@ -770,7 +770,14 @@ export const createProjectSlice: Slice<ProjectSlice> = (set) => ({
   setSessionPrompts: (sessionId, prompts) => set((state) => ({
     sessionPrompts: { ...state.sessionPrompts, [sessionId]: prompts },
   })),
-  setProjects: (projects) => set({ projects }),
+  setProjects: (projects) => set(state => {
+    // A migration keeps the path but replaces the disk behind the file tree and Git pane.
+    const current = (p: RegisteredProject) => p.path === state.fileTreeRoot;
+    const mode = state.projects.find(current)?.mode;
+    return mode && mode !== projects.find(current)?.mode
+      ? { projects, fileTree: [], projectInfo: null, pendingCommit: null }
+      : { projects };
+  }),
 });
 
 export const createDialogSlice: Slice<DialogSlice> = (set) => ({

@@ -42,6 +42,21 @@ function resetStore(): void {
 {
   resetStore();
   const store = useStore.getState;
+  const project = { path: "/one", name: "course", added_at: "" };
+  store().setProjects([{ ...project, mode: "hybrid" }]);
+  store().setFileTree(project.path, [{ name: "old", path: "old", is_dir: false, depth: 0 }]);
+  store().setProjectInfo({ cwd: project.path } as ProjectInfo);
+  store().setPendingCommit({ sha: "a".repeat(40), output: "patch" });
+  dispatchServerMessage({ type: "projects_list", projects: [{ ...project, mode: "hybrid" }] });
+  assert(store().fileTree.length === 1 && !!store().projectInfo && !!store().pendingCommit, "registry refresh preserves the current disk view");
+  dispatchServerMessage({ type: "projects_list", projects: [{ ...project, mode: "native", can_rollback: true }] });
+  assert(store().fileTreeRoot === project.path && !store().fileTree.length && !store().projectInfo && !store().pendingCommit,
+    "changing disks at the same path clears stale files and Git data");
+}
+
+{
+  resetStore();
+  const store = useStore.getState;
   const sha = "a".repeat(40);
   const info = { cwd: "/one", git: { source: "vm", state: "ready", head: sha } } as ProjectInfo;
   store().setFileTree("/one", []);

@@ -102,6 +102,12 @@
   display: grid; place-items: center; width: 28px; height: 28px; color: var(--muted); font-size: 18px;
 }
 .projecttree__current { color: var(--mint); font-size: 15px; }
+.projecttree .projecttree__migrate { flex: none; padding: 5px 9px; font-size: 12px; }
+.projecttree button:disabled { cursor: default; opacity: .5; }
+.projecttree__path {
+  display: block; background: var(--accent-soft); border-radius: 9px; padding: 9px 11px; margin-top: 10px;
+  font-size: 12px; overflow-wrap: anywhere; user-select: all;
+}
 .projecttree button.projecttree__remove:hover { color: var(--rose); background: var(--accent-soft); }
 .projecttree fieldset { min-width: 0; border: 0; padding: 0; margin: 0; }
 .projecttree__modes { padding: 3px; border-radius: 10px; background: var(--accent-soft); display: grid; grid-template-columns: repeat(3, 1fr); }

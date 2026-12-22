@@ -1,13 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import { getBrowserAccessToken } from "../security";
-import type { ClientMsg, CreateProjectRequest, ProjectMode, RegisteredProject } from "../types";
+import type { ClientMsg, CreateProjectRequest, ProjectChangeRequest, ProjectChangeResult, ProjectMode, RegisteredProject, WorkspaceMigrationMsg } from "../types";
 import { Icon } from "./Icon";
 
 interface Props {
   projects: RegisteredProject[];
   activePath: string;
   send: (msg: ClientMsg) => void;
-  createProject: (request: CreateProjectRequest) => Promise<string>;
+  changeProject: (request: ProjectChangeRequest) => Promise<ProjectChangeResult>;
+  busy: boolean;
   onClose: () => void;
 }
 
@@ -18,9 +19,9 @@ const modeDescription = {
   local: "在宿主机新建目录，文件、工具和 Git 均在本地运行。",
 };
 const github = /^(?:https:\/\/github\.com\/|git@github\.com:)[A-Za-z0-9][A-Za-z0-9-]{0,38}\/([\w.-]{1,100}?)(?:\.git)?\/?$/;
-const titles = { list: "切换项目", create: "新建项目", add: "添加已有目录" };
+const titles = { list: "切换项目", create: "新建项目", add: "添加已有目录", migrate: "迁移到 VM 原生", rollback: "回滚到混合模式" };
 
-export default function ProjectTree({ projects, activePath, send, createProject, onClose }: Props) {
+export default function ProjectTree({ projects, activePath, send, changeProject, busy, onClose }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => { dialog.current?.showModal(); }, []);
   const remote = !!getBrowserAccessToken(window.location.search);
@@ -32,6 +33,10 @@ export default function ProjectTree({ projects, activePath, send, createProject,
   const [branch, setBranch] = useState("");
   const [error, setError] = useState("");
   const [pending, setPending] = useState(false);
+  const [done, setDone] = useState<WorkspaceMigrationMsg>();
+  const current = projects.find(project => project.path === activePath);
+  const action = remote ? null : current?.mode === "hybrid" ? "migrate"
+    : current?.mode === "native" && current.can_rollback ? "rollback" : null;
   const repository = github.exec(source.trim())?.[1];
   const native = page === "create" && mode === "native";
   const cloning = native && !!source.trim();
@@ -45,6 +50,16 @@ export default function ProjectTree({ projects, activePath, send, createProject,
     setBranch("");
     setMode("native");
     setPage("list");
+  }
+
+  async function change(request: ProjectChangeRequest) {
+    setPending(true);
+    setError("");
+    const result = await changeProject(request);
+    setPending(false);
+    if (result.type === "error") setError(result.message);
+    else if (result.type === "workspace_migration") setDone(result);
+    else onClose();
   }
 
   async function submit(e: React.FormEvent) {
@@ -72,27 +87,32 @@ export default function ProjectTree({ projects, activePath, send, createProject,
       if (!/^(\/|[A-Za-z]:[\\/])/.test(path.trim())) return setError("请输入新目录的绝对路径。");
       request = { type: "create_project", mode, name: "", path: path.trim() };
     }
-    setPending(true);
-    setError("");
-    const failure = await createProject(request);
-    setPending(false);
-    if (failure) setError(failure);
-    else onClose();
+    await change(request);
   }
 
   return (
     <dialog className="dialog projecttree" ref={dialog} aria-labelledby="project-title"
-      onCancel={e => { e.preventDefault(); if (!pending) page === "list" ? onClose() : back(); }}
+      closedby={pending ? "none" : "closerequest"}
+      onCancel={e => { e.preventDefault(); if (!pending) page === "list" || done ? onClose() : back(); }}
       onClick={e => {
         if (pending || e.target !== e.currentTarget) return;
         const rect = e.currentTarget.getBoundingClientRect();
         if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) onClose();
       }}>
         <header>
-          <h2 id="project-title" className="dialog__title">{titles[page]}</h2>
+          <h2 id="project-title" className="dialog__title">{done ? `已切换到${projectModeLabel[done.mode]}模式` : titles[page]}</h2>
           <button className="projecttree__close" aria-label="关闭" disabled={pending} onClick={onClose}>×</button>
         </header>
-        {page === "list" ? <>
+        {done ? <>
+          {done.mode === "native" ? <p role="status">原混合工作区的磁盘已保留，可从项目列表回滚。</p> : <>
+            <p role="status">已恢复文件同步。为保留原 VM 分支和提交，Git 自动对齐已暂停。打开 Git 管理，点击「与宿主机对齐」并成功完成后即可恢复。</p>
+            <p>原生期间的提交和文件保留在归档磁盘中。</p>
+          </>}
+          <code className="projecttree__path">{done.archive}</code>
+          <div className="dialog__actions">
+            <button autoFocus className="btn btn--primary" onClick={onClose}>完成</button>
+          </div>
+        </> : page === "list" ? <>
           <div className="projecttree__list">
             {projects.map(p => {
               const active = p.path === activePath;
@@ -104,6 +124,9 @@ export default function ProjectTree({ projects, activePath, send, createProject,
                     <span>{p.name}</span>
                     {p.mode && <small>{projectModeLabel[p.mode]}</small>}
                   </button>
+                  {active && action && <button className="btn btn--ghost projecttree__migrate" disabled={busy}
+                    title={busy ? "请在连接恢复、任务结束后操作" : undefined}
+                    onClick={() => { setPath(p.path); setPage(action); }}>{titles[action]}</button>}
                   {active ? <span className="projecttree__current" aria-label="当前项目">✓</span> :
                     <button className="projecttree__remove" onClick={() => send({ type: "remove_project", path: p.path })}
                       title={`从列表移除 ${p.name}（保留文件）`}>×</button>}
@@ -116,6 +139,24 @@ export default function ProjectTree({ projects, activePath, send, createProject,
             <button className="btn btn--ghost" onClick={() => setPage("add")}>添加已有目录</button>
             {remote ? <p>请在本机界面新建项目。</p> :
               <button className="btn btn--primary" autoFocus onClick={() => setPage("create")}><Icon name="plus" size={15}/>新建项目</button>}
+          </div>
+        </> : page === "migrate" || page === "rollback" ? <>
+          <code className="projecttree__path">{path}</code>
+          {page === "migrate" ? <>
+            <p>请先保存文件。NonoClaw 将同步项目、关闭 VM 并复制磁盘。副本保留 Git 历史和未提交的修改，需要额外磁盘空间。</p>
+            <p>迁移后，文件只在 VM 中更新。宿主机目录和原磁盘会保留，方便回滚。</p>
+          </> : <>
+            <p>请先保存文件。NonoClaw 将关闭原生 VM，恢复原混合工作区和宿主机同步。</p>
+            <p>原生期间的提交和文件会留在归档磁盘，<strong>不会自动合入混合工作区</strong>。</p>
+          </>}
+          {pending ? <p role="status">{page === "migrate" ? "正在同步并复制磁盘，可能需要几分钟…" : "正在归档磁盘并恢复工作区…"}</p>
+            : error || path !== activePath || action !== page ? <p role="alert">{error || "当前项目或模式已改变，请返回列表确认。"}</p> : null}
+          <div className="dialog__actions">
+            <button autoFocus className="btn btn--ghost" disabled={pending} onClick={back}>返回</button>
+            <button className="btn btn--primary" disabled={pending || busy || action !== page || path !== activePath}
+              onClick={() => change({ type: "migrate_workspace", cwd: path, action: page })}>
+              {page === "migrate" ? "确认迁移" : "确认回滚"}
+            </button>
           </div>
         </> : (
           <form onSubmit={submit} onChange={() => setError("")}>

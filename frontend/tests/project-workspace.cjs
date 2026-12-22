@@ -30,9 +30,14 @@ async function exercise(browser, theme, width) {
   ];
   let current = projects[0];
   let attempts = 0, failOpen = false;
+  let reply, completeMigration;
+  let received = Promise.withResolvers();
+  const connections = [];
   const messages = [];
   await page.routeWebSocket("**/ws**", ws => {
+    connections.push(new URL(ws.url()).searchParams.get("session"));
     const send = msg => ws.send(JSON.stringify(msg));
+    reply = send;
     const tree = (entries = []) => send({ type: "file_tree", root: current.path, entries });
     const list = created_path => send({ type: "projects_list", projects, created_path });
     const head = "1".repeat(40);
@@ -64,6 +69,19 @@ async function exercise(browser, theme, width) {
         projects.push(project);
         list(path);
         open(project, msg.name === "demo");
+      } else if (msg.type === "migrate_workspace") {
+        list();
+        send({ ...fixtures.workspace_migration, cwd: "/other" });
+        completeMigration = result => {
+          if (result === "error") return send({ type: "error", operation: msg.type, message: "磁盘空间不足" });
+          if (result === "disconnect") return ws.close();
+          current.can_rollback = msg.action === "migrate";
+          current.mode = current.can_rollback ? "native" : "hybrid";
+          send(current.can_rollback ? fixtures.workspace_migration
+            : { ...fixtures.workspace_migration, mode: "hybrid", archive: "/archive/native/default/rootfs.img" });
+          open(current);
+        };
+        received.resolve();
       } else if (msg.type === "file_tree") {
         tree([{ path: "README.md", name: "README.md", depth: 0, is_dir: false }]);
       } else if (msg.type === "open_file" && failOpen) {
@@ -101,6 +119,65 @@ async function exercise(browser, theme, width) {
   await entered("混合");
   await picker.click();
   await capture("list");
+  const migrate = button("迁移到 VM 原生");
+  const rollback = button("回滚到混合模式");
+  const changes = () => messages.filter(m => m.type === "migrate_workspace");
+  const confirm = button("确认迁移");
+  const waitForChange = async count => {
+    await dialog.getByRole("status").waitFor();
+    await received.promise;
+    received = Promise.withResolvers();
+    assert.equal(changes().length, count);
+    assert(await button("关闭").isDisabled());
+    await page.keyboard.press("Escape");
+    assert(await dialog.isVisible());
+  };
+  reply({ type: "run_attached", session_id: current.path, run_id: "test", prompt: null, truncated: false });
+  await dialog.locator("button:disabled").filter({ hasText: "迁移到 VM 原生" }).waitFor();
+  reply({ ...fixtures.done, session_id: current.path, run_id: "test" });
+  await migrate.click();
+  await capture("migrate");
+  await button("返回").click();
+  assert.equal(changes().length, 0);
+  await migrate.click();
+  await confirm.click();
+  await waitForChange(1);
+  assert(await confirm.isDisabled());
+  assert.deepEqual(changes()[0], fixtures.migrate_workspace);
+  completeMigration("error");
+  await dialog.getByText("磁盘空间不足").waitFor();
+  await confirm.click();
+  await waitForChange(2);
+  await completeMigration("disconnect");
+  await dialog.getByRole("alert").filter({ hasText: "连接中断" }).waitFor();
+  await button("返回").click();
+  await dialog.locator("button:enabled").filter({ hasText: "迁移到 VM 原生" }).waitFor();
+  assert.equal(connections.length, 2);
+  assert.equal(changes().length, 2, "disconnect must not replay migration");
+  await migrate.click();
+  await confirm.click();
+  await waitForChange(3);
+  await completeMigration();
+  await dialog.getByText(fixtures.workspace_migration.archive).waitFor();
+  await button("完成").click();
+  await entered("VM 原生");
+  assert.equal(connections.at(-1), current.path);
+  await picker.click();
+  assert.equal(await migrate.count(), 0);
+  await rollback.click();
+  await capture("rollback");
+  await button("确认回滚").click();
+  await waitForChange(4);
+  assert.deepEqual(changes()[3], { ...fixtures.migrate_workspace, action: "rollback" });
+  await completeMigration();
+  await dialog.getByText("/archive/native/default/rootfs.img").waitFor();
+  await dialog.getByText(/与宿主机对齐/).waitFor();
+  await capture("restored");
+  await button("完成").click();
+  await entered("混合");
+  assert.equal(connections.at(-1), current.path);
+  assert.equal(connections.length, 2, "successful disk switches keep the initiating session connected");
+  await picker.click();
   await button("添加已有目录").click();
   await dialog.getByLabel("已有目录的绝对路径").fill("/home/me/added");
   await button("添加").click();
@@ -189,9 +266,19 @@ async function exercise(browser, theme, width) {
     } else assert.equal(await button("管理").count(), 0);
   }
   await picker.click();
+  assert.equal(await migrate.count() + await rollback.count(), 0, "local project has no migration");
   await dialog.getByText("demo").click();
   await entered("VM 原生");
+  await picker.click();
+  assert.equal(await rollback.count(), 0, "new native project has no rollback");
   assert.equal(messages.find(m => m.type === "switch_project").path, fixtures.projects_list.created_path);
+  current = projects[0];
+  await page.goto(url + "/?token=remote");
+  await button("切换侧栏").waitFor();
+  if (!(await picker.isVisible())) await button("切换侧栏").click();
+  await entered("混合");
+  await picker.click();
+  assert.equal(await migrate.count(), 0, "remote view cannot migrate");
   assert.deepEqual(errors, []);
   await page.close();
   console.log("Workspace checks passed", theme, width);

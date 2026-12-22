@@ -4,7 +4,7 @@ import { clearMobileAccessToken, getBrowserAccessToken, sanitizeBrowserText, set
 import { useStore } from "./store";
 import { acceptScopedEnvelope } from "./store/transitions";
 import { traceEntryFromEvent, traceTerminalEntry } from "./trace";
-import type { ClientMsg, CreateProjectRequest, GitResult, ProjectSwitchNotice, ScopedSubagentEvent, ServerMsg, SwitchProjectRequest } from "./types";
+import type { ClientMsg, GitResult, ProjectChangeRequest, ProjectChangeResult, ProjectSwitchNotice, ScopedSubagentEvent, ServerMsg, SwitchProjectRequest } from "./types";
 
 const RECONNECT_DELAY_MS = 500;
 const MAX_RECONNECT_DELAY_MS = 10_000;
@@ -15,7 +15,7 @@ const SUPPORTED_PROTOCOL_VERSION = 1;
 interface SocketRuntime {
   socket: WebSocket | null;
   gitPending?: { cwd: string; finish: (result: GitResult) => void };
-  creating?: (error: string) => void;
+  projectPending?: { request: ProjectChangeRequest; finish: (result: ProjectChangeResult) => void };
   awaitingTree?: boolean;
   reconnectTimer: ReturnType<typeof setTimeout> | null;
   reconnectDelay: number;
@@ -55,7 +55,7 @@ export function switchResponse(notice: ProjectSwitchNotice, action: SwitchAction
 
 function interruptWrites(runtime: SocketRuntime) {
   runtime.awaitingTree = false;
-  runtime.creating?.("连接中断，请先在项目列表中确认是否已创建。");
+  runtime.projectPending?.finish({ type: "error", message: "连接中断，操作结果未知。请先返回项目列表核对项目和工作区模式。" });
   const pending = runtime.gitPending;
   runtime.gitPending = undefined;
   if (pending) pending.finish({ type: "git_result", cwd: pending.cwd, ok: false, view: null,
@@ -152,9 +152,21 @@ export function useWebSocket(url: string) {
           latest.lastMessageAt = Date.now();
           try {
             const message = JSON.parse(event.data as string) as ServerMsg;
-            if (message.type === "projects_list" && message.created_path) latest.creating?.("");
-            if (latest.creating && message.type === "error" && message.operation === "create_project") {
-              latest.creating(sanitizeBrowserText(message.message || "无法创建项目"));
+            const change = latest.projectPending;
+            if (change && message.type === "error" && message.operation === change.request.type) {
+              change.finish({ type: "error", message: sanitizeBrowserText(message.message || "项目操作失败") });
+              return;
+            }
+            if (message.type === "projects_list" && message.created_path && change?.request.type === "create_project") {
+              change.finish({ type: "created" });
+            }
+            if (message.type === "workspace_migration") {
+              if (change?.request.type !== "migrate_workspace" || message.cwd !== change.request.cwd
+                || message.mode !== (change.request.action === "migrate" ? "native" : "hybrid")
+                || typeof message.archive !== "string") return;
+              latest.awaitingTree = true;
+              setWorkspaceError("");
+              change.finish(message);
               return;
             }
             if (message.type === "info" && (initialInfo || message.project_root !== useStore.getState().fileTreeRoot)) {
@@ -269,7 +281,7 @@ export function useWebSocket(url: string) {
     const runtime = runtimeRef.current;
     const socket = runtime.socket;
     const state = useStore.getState();
-    if (runtime.gitPending || runtime.creating || socket?.readyState !== WebSocket.OPEN || state.fileTreeRoot !== request.cwd
+    if (runtime.gitPending || runtime.projectPending || socket?.readyState !== WebSocket.OPEN || state.fileTreeRoot !== request.cwd
       || state.projectInfo?.git?.source !== "vm") {
       return Promise.resolve({ type: "git_result", cwd: request.cwd, ok: false, view: null,
         message: "项目已切换、连接不可用或操作进行中，请稍后检查仓库。" });
@@ -288,27 +300,30 @@ export function useWebSocket(url: string) {
     });
   }
 
-  function createProject(request: CreateProjectRequest): Promise<string> {
+  function changeProject(request: ProjectChangeRequest): Promise<ProjectChangeResult> {
     const runtime = runtimeRef.current;
     const socket = runtime.socket;
-    if (runtime.creating || runtime.gitPending || socket?.readyState !== WebSocket.OPEN) {
-      return Promise.resolve("连接不可用或正在创建项目，请稍后重试。");
+    const state = useStore.getState();
+    if (runtime.projectPending || runtime.gitPending || socket?.readyState !== WebSocket.OPEN
+      || (request.type === "migrate_workspace" && (request.cwd !== state.fileTreeRoot
+          || state.agentRunning || state.multiRun || state.compacting || getBrowserAccessToken(window.location.search)))) {
+      return Promise.resolve({ type: "error", message: "请在本机连接当前项目，等待任务结束后再操作。" });
     }
     return new Promise(resolve => {
       // Drop the transport on timeout so a late acknowledgement cannot
       // complete a subsequent request on the same connection.
-      const timer = window.setTimeout(forceReconnect, 120_000);
-      runtime.creating = error => {
+      const timer = window.setTimeout(forceReconnect, request.type === "create_project" ? 120_000 : 1_800_000);
+      runtime.projectPending = { request, finish: result => {
         window.clearTimeout(timer);
-        runtime.creating = undefined;
-        resolve(error);
-      };
+        runtime.projectPending = undefined;
+        resolve(result);
+      } };
       try { socket.send(JSON.stringify(request)); } catch { interruptWrites(runtime); }
     });
   }
 
   const send = useCallback((message: ClientMsg) => {
-    if (message.type === "git_action" || message.type === "create_project") return;
+    if (message.type === "git_action" || message.type === "create_project" || message.type === "migrate_workspace") return;
     if (message.type === "run") {
       const mode = useStore.getState().harnessMode;
       if (mode) message = { ...message, harness_mode: mode };
@@ -317,7 +332,7 @@ export function useWebSocket(url: string) {
     const socket = runtime.socket;
     const healthy = !!socket
       && socket.readyState === WebSocket.OPEN
-      && (runtime.gitPending || runtime.creating || runtime.awaitingTree || message.type === "file_tree" || message.type === "open_file"
+      && (runtime.gitPending || runtime.projectPending || runtime.awaitingTree || message.type === "file_tree" || message.type === "open_file"
         || message.type === "git_show" || message.type === "git_refresh" || Date.now() - runtime.lastMessageAt < STALE_AFTER_MS);
     if (healthy) {
       try {
@@ -347,7 +362,7 @@ export function useWebSocket(url: string) {
       const stale = !current.socket
         || current.socket.readyState !== WebSocket.OPEN
         || Date.now() - current.lastMessageAt > FOREGROUND_STALE_AFTER_MS;
-      if (stale && !current.gitPending && !current.creating && !current.awaitingTree) forceReconnect();
+      if (stale && !current.gitPending && !current.projectPending && !current.awaitingTree) forceReconnect();
     };
     document.addEventListener("visibilitychange", onVisibility);
 
@@ -390,7 +405,7 @@ export function useWebSocket(url: string) {
     send({ type: "git_refresh" });
   }
 
-  return { send, gitAction, createProject, workspaceError, retrying, retryWorkspace, forceReconnect, blockedSwitch, resolveSwitch };
+  return { send, gitAction, changeProject, workspaceError, retrying, retryWorkspace, forceReconnect, blockedSwitch, resolveSwitch };
 }
 
 export function supportsProtocol(version: number | undefined): boolean {

@@ -29,7 +29,7 @@ const WS_URL = `${WS_PROTO}://${window.location.host}/ws`;
 import type { AttachmentRef } from "./types";
 
 export default function App() {
-  const { send, gitAction, createProject, workspaceError, retrying, retryWorkspace, blockedSwitch, resolveSwitch } = useWebSocket(WS_URL);
+  const { send, gitAction, changeProject, workspaceError, retrying, retryWorkspace, blockedSwitch, resolveSwitch } = useWebSocket(WS_URL);
   const syncing = blockedSwitch?.type === "project_sync" && blockedSwitch.status === "syncing";
   const switchDialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
@@ -472,7 +472,7 @@ export default function App() {
             {workspace && <>
               <div className={`rail__files${railSections.files ? "" : " rail__files--collapsed"}`}>
                 <FileTree
-                  key={projectPath}
+                  key={`${projectPath}:${native}`}
                   native={native}
                   root={fileTreeRoot}
                   entries={fileTree}
@@ -601,7 +601,8 @@ export default function App() {
         </dialog>
       )}
       {projectsOpen && <ProjectTree projects={projects} activePath={projectPath} send={send}
-        createProject={createProject} onClose={() => setProjectsOpen(false)} />}
+        busy={agentRunning || !!multiRun || compacting || connectionStatus !== "connected"}
+        changeProject={changeProject} onClose={() => setProjectsOpen(false)} />}
       {showSurfacing && <ConnectingOverlay />}
       {showSessionPicker && (
         <SessionPicker
