@@ -1,12 +1,26 @@
 # NonoClaw 隔离 VM 的 Git 工作流设计
 
-第一阶段已实现只读查询。VM 模式下，Git 面板、提交详情、Insight 和 Agent 上下文通过 `tools/src/vm/git.rs` 查询当前项目绑定的默认 VM。隔离模式读取 `/workspace/<项目名>`，共享模式读取 VM 的项目挂载点。只有显式 host 模式才在宿主机运行这些 Git 查询。
+VM 模式下，Git 面板、提交详情、Insight 和 Agent 上下文通过 `tools/src/vm/git.rs` 查询当前项目绑定的默认 VM。隔离模式读取 `/workspace/<项目名>`，共享模式读取 VM 的项目挂载点。只有显式 host 模式才在宿主机运行这些 Git 查询。
+
+## 与宿主机对齐
+
+桌面版和 Web 后端打开隔离项目时自动检查一次。需要再次对齐时，在本机选择「文件与 Git → 管理 → 与宿主机对齐 → 确认对齐」。VM 没有仓库时，入口在「导入 / 新建」。日常文件同步和浏览器重连不会切换分支。云端部署中的宿主机指运行后端的服务器。
+
+1. 沿用文件同步清单。单方修改和删除正常同步，两端冲突先在实例的 `conflicts/` 保存可恢复内容，再采用宿主机版本。
+2. 后端用 libgit2 只读导出宿主机当前分支可达的提交，包括未推送的历史。VM 校验对象后更新本地分支、HEAD 和索引，保留工作文件。宿主机索引、stash、其他分支、标签和配置文件不复制。对齐不会提交、推送、更新远端跟踪分支或执行宿主机 Git 命令。宿主机没有仓库时保留 VM 历史。
+3. VM 对有成对清单和锁文件的项目检查依赖。npm 使用公共源和带校验值的 v2/v3 锁文件，支持项目内本地链接。它在临时目录执行 `npm ci --ignore-scripts`，成功后原子替换 `node_modules`。Cargo 先离线检查，缺包时按 `Cargo.lock` 为 VM 当前 Linux 目标下载 crates.io 依赖。需要安装脚本、npm workspaces、其他包管理器或私有源的项目，请在 VM 内单独处理。
+
+在「管理」中查看上次结果。若 Git 已成功但依赖更新失败，修复 VM 网络、工具或磁盘问题后再点对齐。相同分支和提交不会重复备份。分离 HEAD、未完成的合并或变基、浅克隆、仓库地址冲突、无法核实的 origin、敏感历史路径和超过 512 MiB 的历史包会阻止相应操作。历史可能含不在敏感路径清单内的隐私数据，请只向可信的项目 VM 传输。
+
+### 找回对齐前的内容
+
+在 VM 中执行 `git branch --list 'nonoclaw-backup/*'`。每次调整已有分支时，`nonoclaw-backup/<编号>/current` 保留原 HEAD，`target` 保留同名目标分支原来的提交，原分支或目标不存在时对应备份省略。用 `git log <备份分支>` 核对后，可以按需挑选提交。未冲突的 VM 暂存内容继续保留。暂存冲突采用宿主机提交，原索引和记录保存在 `.git/nonoclaw-align/<编号>/`，可通过 `git show refs/nonoclaw/align/<编号>/index:文件路径` 查看原暂存版本。请先核对当前工作文件再恢复。
 
 ## GitHub 自动认证
 
 在 Linux 或 macOS 宿主机上用 `gh auth status --hostname github.com` 检查当前账号。如未登录，执行一次 `gh auth login --hostname github.com`。运行 NonoClaw 的用户需要能访问这个登录。无需重建镜像、导入私钥或在每台 VM 中登录。
 
-- 隔离 VM 启动和重连时，NonoClaw 从宿主机项目的普通 `.git/config` 读取唯一的 GitHub origin。支持 `https://github.com/OWNER/REPO.git` 和 `git@github.com:OWNER/REPO.git`。推荐保留 `.git` 后缀。首次导入请用本机面板。仅在 VM 有仓库的项目，可在本机核对地址后点一次「获取远端」，保存该项目的绑定。宿主机已有 .git 时，以其 origin 为准。
+- 隔离 VM 启动和重连时，NonoClaw 从宿主机项目的普通 `.git/config` 读取唯一的 GitHub origin。支持 `https://github.com/OWNER/REPO.git` 和 `git@github.com:OWNER/REPO.git`。推荐保留 `.git` 后缀。首次对齐会自动导入当前宿主分支。仅在 VM 有仓库的项目，可在本机核对地址后点一次「获取远端」，保存该项目的绑定。宿主机已有 .git 时，以其 origin 为准。
 - VM 内的 Git 可通过只读通道访问绑定仓库。使用同一台 VM 的程序均能读取该仓库。不会复制宿主机的 token、SSH 私钥或转发 SSH agent。已有 Git 作者信息保留，缺失时优先补用宿主机 Git 姓名和邮箱。该通道不会登录 VM 内的 gh 命令行。
 - 推送和 PR 写入请在本机 Git 面板确认。宿主机仅为此次操作开通临时通道。对已有分支，宿主机会独立校验从确认的提交到远端旧提交的父提交链，远端改变时拒绝覆盖。Git 单个请求体上限 128 MiB，提交链证明上限 16 MiB。未配置宿主机登录时，公开 HTTPS 仓库仍可从 VM 直接导入或获取。登录失效时先在宿主机重新登录，勿把凭证发给 Agent。需要沿用 VM 自有凭证时，设置宿主机环境变量 `NONOCLAW_VM_GITHUB_AUTH=off` 后重启应用和 VM。
 - 本机模式依赖运行中的本机后端。需要在笔记本关机后继续工作时，请将后端和隔离 VM 部署到同一台常开的服务器，配置 [GitHub App 短期授权](CLOUD-GITHUB.md)。
@@ -17,7 +31,7 @@
 
 - **VM 已有仓库**。选择「管理」。如果没有 origin，可以绑定 GitHub HTTPS 或 SSH 地址。面板不会替换已有 origin。
 - **历史都在 GitHub 上**。选择「导入 / 新建」，填写仓库地址和目标分支。分支留空使用默认分支。私有仓库需要宿主机登录的 GitHub 账号有访问权限。不要在 URL 填令牌。
-- **宿主机有未推送的提交**。在宿主机项目根目录自行导出一次完整的分支和标签历史。请先确认导出文件路径没有需要保留的文件。
+- **需要额外导入其他分支或标签**。在空白 VM 仓库初始化之前，可选择在宿主机项目根目录自行导出完整历史。请先确认导出文件路径没有需要保留的文件。
 
 ```bash
 mkdir -p .nonoclaw

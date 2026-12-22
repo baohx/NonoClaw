@@ -1,0 +1,450 @@
+use super::{
+    backend::{self, VmInstance},
+    github, migration, ssh, sync, workspace,
+};
+use anyhow::{ensure, Context, Result};
+use git2::{Oid, Repository};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::HashSet,
+    fs::{self, File},
+    io::{Seek, Write},
+    path::Path,
+    process::Stdio,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::Command,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct Host {
+    branch: String,
+    head: String,
+    origin: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Guest {
+    branch: String,
+    head: String,
+    present: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Status {
+    branch: String,
+    head: String,
+    pub ok: bool,
+    pub message: String,
+}
+
+fn host_origin(repo: &Repository, cwd: &Path) -> Result<Option<String>> {
+    let config = repo.config()?.open_level(git2::ConfigLevel::Local)?;
+    let mut urls = config.entries(Some(r"^remote\.origin\.(url|pushurl)$"))?;
+    let mut origin = None;
+    let mut push = None;
+    while let Some(entry) = urls.next() {
+        let entry = entry?;
+        let slot = if entry.name() == Some("remote.origin.url") {
+            &mut origin
+        } else {
+            &mut push
+        };
+        let value = entry.value().context("宿主机 origin 无效")?;
+        ensure!(
+            entry.include_depth() == 0 && slot.is_none() && github::repo(value).is_some(),
+            "宿主机 origin 不明确或不受支持，请核对唯一的 GitHub 地址"
+        );
+        *slot = Some(value.to_owned());
+    }
+    ensure!(
+        origin == github::local(cwd, "[remote \"origin\"]", "url")
+            && push
+                .as_deref()
+                .is_none_or(|url| github::repo(url) == origin.as_deref().and_then(github::repo)),
+        "请核对宿主机 origin 的获取与推送地址"
+    );
+    Ok(origin)
+}
+
+fn host(cwd: &Path) -> Result<Option<Host>> {
+    let dir = cwd.join(".git");
+    if !dir.try_exists()? && !dir.is_symlink() {
+        return Ok(None);
+    }
+    ensure!(
+        dir.symlink_metadata()?.is_dir(),
+        "仅支持宿主机独立 Git 仓库"
+    );
+    for name in [
+        "config",
+        "HEAD",
+        "objects",
+        "objects/info",
+        "refs",
+        "packed-refs",
+        "refs/heads",
+    ] {
+        ensure!(!dir.join(name).is_symlink(), "宿主机 Git 元数据含符号链接");
+    }
+    for name in [
+        "commondir",
+        "objects/info/alternates",
+        "info/grafts",
+        "refs/replace",
+        "index.lock",
+        "HEAD.lock",
+        "packed-refs.lock",
+        "config.lock",
+    ] {
+        ensure!(
+            !dir.join(name).try_exists()?,
+            "宿主机 Git 正忙或使用特殊对象库"
+        );
+    }
+    let repo = Repository::open_bare(&dir).context("无法读取宿主机 Git 仓库")?;
+    ensure!(
+        !repo.is_shallow() && repo.state() == git2::RepositoryState::Clean,
+        "请先完成宿主机 Git 操作或补全浅克隆"
+    );
+    let reference = repo.head().context("宿主机分支尚无有效提交")?;
+    let branch = reference
+        .name()
+        .and_then(|s| s.strip_prefix("refs/heads/"))
+        .context("请先在宿主机检出本地分支")?;
+    ensure!(
+        !branch.starts_with("nonoclaw-backup/"),
+        "不能将备份分支作为对齐目标"
+    );
+    let head = reference.target().context("宿主机分支无提交")?.to_string();
+    let origin = host_origin(&repo, cwd)?;
+    Ok(Some(Host {
+        branch: branch.into(),
+        head,
+        origin,
+    }))
+}
+
+fn pack(cwd: &Path, target: &Host, base: &str) -> Result<File> {
+    ensure!(
+        host(cwd)?.as_ref() == Some(target),
+        "宿主机版本已变化，请重试"
+    );
+    let repo = Repository::open_bare(cwd.join(".git"))?;
+    let tip = Oid::from_str(&target.head)?;
+    let mut walk = repo.revwalk()?;
+    walk.push(tip)?;
+    if let Ok(id) = Oid::from_str(base) {
+        if repo.graph_descendant_of(tip, id).unwrap_or(false) {
+            walk.hide(id)?;
+        }
+    }
+    let mut builder = repo.packbuilder()?;
+    let mut seen = HashSet::new();
+    for commit in walk {
+        let commit = repo.find_commit(commit?)?;
+        builder.insert_object(commit.id(), None)?;
+        let mut trees = vec![(commit.tree_id(), false)];
+        while let Some((id, config)) = trees.pop() {
+            if !seen.insert((id, config)) {
+                continue;
+            }
+            builder.insert_object(id, None)?;
+            for entry in &repo.find_tree(id)? {
+                let name = entry.name().context("Git 历史含非 UTF-8 路径")?;
+                ensure!(
+                    !crate::sensitive::sensitive_name(Path::new(name))
+                        && !(config && name.eq_ignore_ascii_case("gcloud")),
+                    "Git 历史包含敏感路径，已停止导出"
+                );
+                match entry.kind() {
+                    Some(git2::ObjectType::Tree) => {
+                        trees.push((entry.id(), name.eq_ignore_ascii_case(".config")))
+                    }
+                    Some(git2::ObjectType::Blob) => {
+                        builder.insert_object(entry.id(), Some(name))?
+                    }
+                    Some(git2::ObjectType::Commit) => (), // gitlink
+                    _ => anyhow::bail!("无法导出此 Git 对象"),
+                }
+            }
+        }
+    }
+    let mut file = tempfile::tempfile()?;
+    let mut len = 0;
+    let mut written = true;
+    let result = builder.foreach(|chunk| {
+        len += chunk.len();
+        written = len <= 512 * 1024 * 1024 && file.write_all(chunk).is_ok();
+        written
+    });
+    ensure!(written, "Git 历史包超过 512 MiB 或临时磁盘不足");
+    result?;
+    file.rewind()?;
+    Ok(file)
+}
+
+async fn invoke(
+    cwd: &Path,
+    inst: &VmInstance,
+    script: &str,
+    payload: Value,
+    pack: Option<File>,
+) -> Result<Value> {
+    let root = workspace::workspace_root(cwd);
+    let script = script.replace('\'', "'\\''");
+    let mut child = Command::new("ssh")
+        .args(["-F", "/dev/null", "-o", "ForwardAgent=no"])
+        .args(ssh::base_ssh_args(cwd, inst))
+        .arg(format!(
+            "cd '{root}' && test \"$(pwd -P)\" = '{root}' && exec python3 -I -c '{script}'"
+        ))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut input = child.stdin.take().unwrap();
+    let line = format!("{payload}\n");
+    ensure!(line.len() < 8192, "Git 请求过长");
+    input.write_all(line.as_bytes()).await?;
+    if let Some(pack) = pack {
+        tokio::io::copy(&mut tokio::fs::File::from_std(pack), &mut input).await?;
+    }
+    drop(input);
+    let mut data = Vec::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .take(65537)
+        .read_to_end(&mut data)
+        .await?;
+    ensure!(
+        data.len() <= 65536 && child.wait().await?.success(),
+        "VM 对齐连接中断"
+    );
+    let result: Value = serde_json::from_slice(&data).context("VM 对齐响应异常")?;
+    ensure!(
+        result["ok"] != false,
+        "{}",
+        result["message"].as_str().unwrap_or("VM 对齐失败")
+    );
+    Ok(result)
+}
+
+async fn git(cwd: &Path, inst: &VmInstance, target: &Host) -> Result<String> {
+    const SCRIPT: &str = include_str!("align_git.py");
+    let mut request = json!(target);
+    request["probe"] = json!(true);
+    let guest: Guest =
+        serde_json::from_value(invoke(cwd, inst, SCRIPT, request.clone(), None).await?)?;
+    let file = if guest.present {
+        None
+    } else {
+        let dir = cwd.to_owned();
+        let snapshot = target.clone();
+        let base = guest.head.clone();
+        Some(tokio::task::spawn_blocking(move || pack(&dir, &snapshot, &base)).await??)
+    };
+    ensure!(
+        host(cwd)?.as_ref() == Some(target),
+        "宿主机版本已变化，请重试"
+    );
+    request["probe"] = json!(false);
+    request["expected_branch"] = json!(guest.branch);
+    request["expected_head"] = json!(guest.head);
+    request["bytes"] = json!(file
+        .as_ref()
+        .map(File::metadata)
+        .transpose()?
+        .map_or(0, |m| m.len()));
+    let result = invoke(cwd, inst, SCRIPT, request, file).await?;
+    Ok(result["message"]
+        .as_str()
+        .context("Git 对齐响应异常")?
+        .into())
+}
+
+async fn perform(cwd: &Path, inst: &VmInstance, status: &mut Status) -> Result<()> {
+    let _life = migration::lock(cwd, &inst.name)?;
+    let target = host(cwd)?;
+    if let Some(t) = &target {
+        status.branch.clone_from(&t.branch);
+        status.head.clone_from(&t.head);
+    }
+    sync::reconcile(cwd, inst)
+        .await
+        .context("项目文件同步失败")?;
+    let _files = sync::lock_files(cwd, inst, false)
+        .await?
+        .context("工作区正忙")?;
+    status.message = match &target {
+        Some(t) => git(cwd, inst, t).await?,
+        None => "宿主机无 Git 仓库，保留 VM 历史".into(),
+    };
+    let deps = invoke(cwd, inst, include_str!("align_deps.py"), json!({}), None).await?;
+    status.message.push_str("；");
+    status
+        .message
+        .push_str(deps["message"].as_str().context("依赖检查响应异常")?);
+    ensure!(host(cwd)? == target, "宿主机版本已变化，请重新对齐");
+    Ok(())
+}
+
+// Callers hold TRANSFER and VM_LIFECYCLE_LOCK, in that order.
+pub(super) async fn run(cwd: &Path, inst: &VmInstance) -> Status {
+    let mut status = Status {
+        branch: String::new(),
+        head: String::new(),
+        ok: false,
+        message: String::new(),
+    };
+    let result = tokio::time::timeout(Duration::from_secs(540), perform(cwd, inst, &mut status))
+        .await
+        .context("对齐超时，请检查 VM 后重试")
+        .and_then(|r| r);
+    if let Err(error) = result {
+        if !status.message.is_empty() {
+            status.message.push_str("；");
+        }
+        status.message.push_str(&format!("{error:#}"));
+        tracing::warn!(%error,"VM alignment incomplete");
+    } else {
+        status.ok = true;
+    }
+    let dir = backend::instance_dir(cwd, &inst.name);
+    let save = || -> Result<()> {
+        let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+        serde_json::to_writer(&mut file, &status)?;
+        file.persist(dir.join("host-alignment.json"))?;
+        Ok(())
+    };
+    if let Err(error) = save() {
+        tracing::warn!(%error,"Cannot save alignment status");
+    }
+    status
+}
+
+pub(super) fn last(cwd: &Path) -> Option<Status> {
+    let bytes = fs::read(backend::instance_dir(cwd, "default").join("host-alignment.json")).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use git2::{RepositoryInitOptions, Signature};
+
+    fn project() -> (tempfile::TempDir, Repository) {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = Repository::init_opts(
+            temp.path(),
+            RepositoryInitOptions::new()
+                .initial_head("main")
+                .external_template(false),
+        )
+        .unwrap();
+        (temp, repo)
+    }
+
+    fn commit(repo: &Repository, name: &str, data: &[u8]) -> Oid {
+        let author = Signature::now("Test", "unit@example.invalid").unwrap();
+        let mut tree = repo.treebuilder(None).unwrap();
+        tree.insert(name, repo.blob(data).unwrap(), 0o100644)
+            .unwrap();
+        let parent = repo.head().ok().map(|r| r.peel_to_commit().unwrap());
+        repo.commit(
+            Some("HEAD"),
+            &author,
+            &author,
+            "snapshot",
+            &repo.find_tree(tree.write().unwrap()).unwrap(),
+            &parent.iter().collect::<Vec<_>>(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn exports_current_history_without_unrelated_objects_or_credentials() {
+        let (dir, repo) = project();
+        let first = commit(&repo, "first", b"one");
+        let last = commit(&repo, "second", b"two");
+        let private = repo.blob(b"uncommitted").unwrap();
+        repo.remote("origin", "https://github.com/org/repo.git")
+            .unwrap();
+        let target = host(dir.path()).unwrap().unwrap();
+        assert_eq!(target.branch, "main");
+        assert_eq!(target.head, last.to_string());
+        assert_eq!(
+            target.origin.as_deref(),
+            Some("https://github.com/org/repo.git")
+        );
+        let mut data = pack(dir.path(), &target, "").unwrap();
+        let (_dest, guest) = project();
+        let db = guest.odb().unwrap();
+        let mut writer = db.packwriter().unwrap();
+        std::io::copy(&mut data, &mut writer).unwrap();
+        writer.commit().unwrap();
+        assert!(db.exists(first) && db.exists(last) && !db.exists(private));
+        assert_eq!(
+            guest.find_commit(last).unwrap().parent_id(0).unwrap(),
+            first
+        );
+        commit(&repo, "third", b"three");
+        assert!(pack(dir.path(), &target, "").is_err());
+    }
+
+    #[test]
+    fn rejects_unsupported_duplicate_and_mismatched_origins() {
+        let (dir, repo) = project();
+        commit(&repo, "one", b"1");
+        assert!(host(dir.path()).unwrap().unwrap().origin.is_none());
+        for url in [
+            "https://user:secret@github.com/org/repo.git",
+            "https://gitlab.com/org/repo.git",
+        ] {
+            repo.remote("origin", url).unwrap();
+            assert!(host(dir.path()).is_err());
+            repo.remote_delete("origin").unwrap();
+        }
+        repo.remote("origin", "git@github.com:org/repo.git")
+            .unwrap();
+        repo.remote_set_pushurl("origin", Some("https://github.com/org/other.git"))
+            .unwrap();
+        assert!(host(dir.path()).is_err());
+        repo.remote_set_pushurl("origin", Some("https://github.com/org/repo.git"))
+            .unwrap();
+        assert!(host(dir.path()).is_ok());
+        writeln!(
+            fs::OpenOptions::new()
+                .append(true)
+                .open(repo.path().join("config"))
+                .unwrap(),
+            "[remote \"origin\"]\nurl = https://github.com/org/repo.git"
+        )
+        .unwrap();
+        assert!(host(dir.path()).is_err());
+    }
+
+    #[test]
+    fn rejects_sensitive_history_and_unsafe_host_states() {
+        let (dir, repo) = project();
+        commit(&repo, ".env.local", b"private");
+        let tip = commit(&repo, "safe", b"ok");
+        let target = host(dir.path()).unwrap().unwrap();
+        assert!(pack(dir.path(), &target, "")
+            .unwrap_err()
+            .to_string()
+            .contains("敏感"));
+        fs::write(repo.path().join("index.lock"), "").unwrap();
+        assert!(host(dir.path()).is_err());
+        fs::remove_file(repo.path().join("index.lock")).unwrap();
+        repo.set_head_detached(tip).unwrap();
+        assert!(host(dir.path()).is_err());
+        assert!(host(tempfile::tempdir().unwrap().path()).unwrap().is_none());
+    }
+}

@@ -475,10 +475,18 @@ pub async fn ready_instance(cwd: &Path, name: &str) -> std::result::Result<VmIns
 }
 
 pub async fn prewarm_default(cwd: &Path) {
+    let _transfer = super::workspace::TRANSFER.lock().await;
     let _guard = VM_LIFECYCLE_LOCK.lock().await;
     if super::vm_mode() {
-        if let Err(error) = ensure_locked(cwd, "default", None).await {
-            tracing::warn!(%error, "VM prewarm failed");
+        match ensure_locked(cwd, "default", None).await {
+            Ok(inst)
+                if super::backend::load_vm_settings().workspace_mode.as_deref()
+                    == Some("isolated") =>
+            {
+                super::align::run(cwd, &inst).await;
+            }
+            Err(error) => tracing::warn!(%error,"VM prewarm failed"),
+            _ => {}
         }
     }
 }

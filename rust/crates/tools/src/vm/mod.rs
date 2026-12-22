@@ -12,6 +12,7 @@
 //! - [`cdp`]      — Chrome DevTools Protocol client over TCP (guest port forward)
 //! - [`tools`]    — agent-facing tools: `Vm`, `VmExec`, `VmFs`, `VmBrowser`
 
+mod align;
 pub mod backend;
 pub mod bash_route;
 pub mod cdp;

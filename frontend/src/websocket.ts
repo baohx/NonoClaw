@@ -247,10 +247,10 @@ export function useWebSocket(url: string) {
         message: "项目已切换、连接不可用或操作进行中，请稍后同步检查。" });
     }
     return new Promise((finish) => {
-      // Allow the server's five-minute deadline plus transport time.
+      const waitsForAlignment = ["align", "inspect", "alignment_status"].includes(request.action.kind);
       const deadline = window.setTimeout(() => {
         if (runtime.socket === socket && runtime.gitPending === pending) forceReconnect();
-      }, 310_000);
+      }, waitsForAlignment ? 610_000 : 310_000);
       const pending = { cwd: request.cwd, finish: (result: GitResult) => {
         window.clearTimeout(deadline);
         finish(result);

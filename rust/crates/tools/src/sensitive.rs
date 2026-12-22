@@ -29,6 +29,11 @@ pub fn is_sensitive_path(path: &std::path::Path) -> bool {
         }
     };
 
+    sensitive_name(&canon)
+}
+
+/// Also used for historical paths that must never be resolved on the host.
+pub(crate) fn sensitive_name(canon: &std::path::Path) -> bool {
     let parts: Vec<String> = canon
         .components()
         .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
