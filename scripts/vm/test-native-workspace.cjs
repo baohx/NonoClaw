@@ -34,6 +34,9 @@ function guest(command) {
 }
 
 function toolChecks() {
+  fs.writeFileSync(anchor + "/nav.rs", "fn host_only_symbol() {}\n");
+  guest("printf '%s\\n' 'fn guest_symbol() {}' 'fn caller() { guest_symbol(); }' > nav.rs");
+  const position = {filePath:"nav.rs",line:1,character:4};
   const calls = [
     ["Read", {file_path:"README"}],
     ["Write", {file_path:"guest.txt", content:"before"}],
@@ -42,6 +45,11 @@ function toolChecks() {
     ["Glob", {pattern:"*.txt"}],
     ["Grep", {pattern:"after"}],
     ["Bash", {command:"pwd && cat guest.txt"}],
+    ["LSP", {...position,operation:"documentSymbol"}],
+    ["LSP", {...position,operation:"workspaceSymbol",query:"_symbol"}],
+    ["LSP", {...position,operation:"goToDefinition"}],
+    ["LSP", {...position,operation:"findReferences"}],
+    ["LSP", {...position,operation:"documentSymbol",filePath:"host-only.txt"}],
     ["Read", {file_path:"../host-only.txt"}],
     ["Read", {file_path:"host-only.txt"}],
     ["Vm", {type:"destroy"}],
@@ -54,14 +62,20 @@ function toolChecks() {
     cwd:anchor, input, encoding:"utf8",timeout:65000});
   const results = output.trim().split("\n").filter(l => l.startsWith("{")).map(l => JSON.parse(l).result);
   assert.equal(results.length, calls.length);
-  results.forEach((r,i) => assert.equal(r?.isError,i >= 7, calls[i][0] + ": " + JSON.stringify(r)));
+  results.forEach((r,i) => assert.equal(r?.isError,i >= 11, calls[i][0] + ": " + JSON.stringify(r)));
   const text = i => results[i].content[0].text;
   assert.match(text(0), /Hello World/i);
   assert.match(text(2), /before/);
   for (const i of [4,5]) assert.match(text(i), /guest.txt/);
   assert.match(text(6), /\/workspace\/Hello-World[\s\S]*after/);
+  for (const i of [7,8,9,10]) {
+    assert.match(text(i), /fn guest_symbol/);
+    assert.doesNotMatch(text(i), /host_only_symbol/);
+  }
+  assert.match(text(10), /caller/);
   assert(!fs.existsSync(anchor+"/guest.txt"));
-  console.log("PASS six agent tools, path rejection and VM disk protection");
+  guest("rm -- nav.rs");
+  console.log("PASS six agent tools, four VM-only LSP operations, path rejection and VM disk protection");
 }
 
 async function exercise(page, url) {

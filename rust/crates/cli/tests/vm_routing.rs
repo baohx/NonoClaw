@@ -17,6 +17,7 @@ fn unavailable_guest_never_runs_shell_or_writes_on_host() {
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&project).unwrap();
     std::fs::create_dir_all(&native).unwrap();
+    std::fs::write(native.join("source.rs"), "fn host_only_symbol() {}").unwrap();
     std::fs::create_dir_all(&storage).unwrap();
     std::fs::write(
         storage.join("workspace.json"),
@@ -54,16 +55,30 @@ fn unavailable_guest_never_runs_shell_or_writes_on_host() {
             .spawn()
             .unwrap();
         let mut stdin = child.stdin.take().unwrap();
-        for (id, (name, args)) in [
+        let mut calls = vec![
             ("Bash", json!({"command":"touch shell-marker"})),
             (
                 "Write",
                 json!({"file_path":project.join("write-marker"),"content":"test"}),
             ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        ];
+        if project == &native {
+            for operation in [
+                "documentSymbol",
+                "workspaceSymbol",
+                "goToDefinition",
+                "findReferences",
+            ] {
+                calls.push((
+                    "LSP",
+                    json!({
+                        "operation":operation, "filePath":"source.rs", "line":1,
+                        "character":4, "query":"host_only_symbol"
+                    }),
+                ));
+            }
+        }
+        for (id, (name, args)) in calls.iter().enumerate() {
             let request = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}});
             writeln!(stdin, "{request}").unwrap();
         }
@@ -71,7 +86,7 @@ fn unavailable_guest_never_runs_shell_or_writes_on_host() {
         let output = child.wait_with_output().unwrap();
         assert!(output.status.success());
         let replies = String::from_utf8(output.stdout).unwrap();
-        assert_eq!(replies.lines().count(), 2);
+        assert_eq!(replies.lines().count(), calls.len());
         for line in replies.lines() {
             let reply: Value = serde_json::from_str(line).unwrap();
             assert_eq!(reply["result"]["isError"], mode == "vm", "{line}");
