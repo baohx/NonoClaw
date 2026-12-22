@@ -116,6 +116,10 @@ pub(super) enum ClientMsg {
     },
     /// List every project in the server-side project registry.
     ListProjects,
+    MigrateWorkspace {
+        cwd: String,
+        action: nonoclaw_tools::vm::workspace_migration::MigrationAction,
+    },
     CreateProject {
         #[serde(default)]
         mode: ProjectMode,
@@ -366,6 +370,11 @@ pub(super) enum ServerMsg {
         path: String,
         active_runs: usize,
     },
+    WorkspaceMigration {
+        cwd: String,
+        mode: ProjectMode,
+        archive: String,
+    },
     /// The full project registry, returned for `list_projects` and after any
     /// add/remove so every client stays in sync.
     ProjectsList {
@@ -378,6 +387,8 @@ pub(super) enum ServerMsg {
 /// A project directory registered in the server-side project registry.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct RegisteredProject {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub can_rollback: bool,
     // Display only. The backend resolves the current policy independently.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<ProjectMode>,
@@ -1138,6 +1149,7 @@ mod tests {
             ClientMsg::SetModel { .. } => "set_model",
             ClientMsg::SwitchProject { .. } => "switch_project",
             ClientMsg::ListProjects => "list_projects",
+            ClientMsg::MigrateWorkspace { .. } => "migrate_workspace",
             ClientMsg::CreateProject { .. } => "create_project",
             ClientMsg::AddProject { .. } => "add_project",
             ClientMsg::RemoveProject { .. } => "remove_project",
@@ -1158,6 +1170,27 @@ mod tests {
         let legacy: RegisteredProject =
             serde_json::from_str(r#"{"name":"demo","path":"/demo","added_at":""}"#).unwrap();
         assert_eq!(legacy.mode, None);
+        assert!(!legacy.can_rollback);
+    }
+
+    #[test]
+    fn workspace_changes_require_explicit_direction_and_project() {
+        for invalid in [
+            r#"{"type":"migrate_workspace","cwd":"/demo"}"#,
+            r#"{"type":"migrate_workspace","action":"rollback"}"#,
+            r#"{"type":"migrate_workspace","cwd":"/demo","action":"toggle"}"#,
+        ] {
+            assert!(serde_json::from_str::<ClientMsg>(invalid).is_err());
+        }
+        assert!(matches!(
+            serde_json::from_str::<ClientMsg>(
+                r#"{"type":"migrate_workspace","cwd":"/demo","action":"rollback"}"#
+            ),
+            Ok(ClientMsg::MigrateWorkspace {
+                action: nonoclaw_tools::vm::workspace_migration::MigrationAction::Rollback,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -1240,6 +1273,24 @@ mod tests {
         ))
         .unwrap();
         let create: ClientMsg = serde_json::from_value(fixtures["create_project"].clone()).unwrap();
+        let migrate: ClientMsg =
+            serde_json::from_value(fixtures["migrate_workspace"].clone()).unwrap();
+        assert!(matches!(
+            migrate,
+            ClientMsg::MigrateWorkspace {
+                action: nonoclaw_tools::vm::workspace_migration::MigrationAction::Migrate,
+                ..
+            }
+        ));
+        let migrated = ServerMsg::WorkspaceMigration {
+            cwd: "/home/me/course".into(),
+            mode: ProjectMode::Native,
+            archive: "/data/projects/course/vm/default/rootfs.img".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(migrated).unwrap(),
+            fixtures["workspace_migration"]
+        );
         assert!(matches!(
             create,
             ClientMsg::CreateProject {
@@ -1250,6 +1301,7 @@ mod tests {
         let projects = ServerMsg::ProjectsList {
             created_path: Some("/demo".into()),
             projects: vec![RegisteredProject {
+                can_rollback: false,
                 name: "demo".into(),
                 mode: Some(ProjectMode::Native),
                 path: "/demo".into(),

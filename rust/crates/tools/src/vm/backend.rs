@@ -44,7 +44,7 @@ pub fn vm_shared_root(cwd: &Path) -> PathBuf {
     cwd.join(".nonoclaw/vm")
 }
 
-fn project_key(cwd: &Path) -> PathBuf {
+pub(super) fn project_key(cwd: &Path) -> PathBuf {
     project_key_with_roots(
         cwd,
         nonoclaw_core::nonoclaw_data_dir(),

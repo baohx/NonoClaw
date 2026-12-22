@@ -17,6 +17,55 @@ pub(super) struct VmLifecycle {
 }
 
 impl VmLifecycle {
+    // The socket holds the transition gate, so a new run or a project switch
+    // cannot slip between checking the current project and publishing its mode.
+    pub(super) async fn migrate(
+        &self,
+        state: &AppState,
+        local: bool,
+        cwd: &str,
+        action: vm::workspace_migration::MigrationAction,
+    ) -> anyhow::Result<PathBuf> {
+        use anyhow::ensure;
+
+        ensure!(local, "仅本机界面可以切换工作区模式");
+        ensure!(
+            std::env::var("NONOCLAW_VM_GITHUB_AUTH").as_deref() != Ok("app"),
+            "GitHub App 服务绑定了指定工作区，无法在此服务中切换模式"
+        );
+        let current = state.cwd();
+        ensure!(
+            cwd == nonoclaw_core::display_path(&current),
+            "项目已切换，请刷新"
+        );
+        ensure!(
+            state.session_hub.outstanding_count().await == 0,
+            "请等待所有任务结束后再切换工作区模式"
+        );
+        let mut active = self.active.lock().await;
+        let next = state.projects.prepare(current.clone())?;
+        let archive = match vm::tools::migrate_workspace(&current, action).await {
+            Ok(path) => path,
+            Err(error) => {
+                // A failed copy may have stopped the original guest. Reopen
+                // its existing disk without prewarm's Git realignment, which
+                // could otherwise move a VM-only branch on an aborted switch.
+                if active.as_ref() == Some(&current)
+                    && vm::backend::load_instance(&current, "default")
+                        .is_some_and(|i| i.state == vm::VmState::Stopped)
+                {
+                    if let Err(restart) = vm::ready_instance(&current, "default").await {
+                        anyhow::bail!("{error:#}。重新启动工作区失败，{restart}");
+                    }
+                }
+                return Err(error);
+            }
+        };
+        *active = None;
+        state.projects.replace(next);
+        Ok(archive)
+    }
+
     // Caller holds the project transition gate. Wait for any in-flight
     // prewarm and retire the old guest before new tools can claim its name.
     pub(super) async fn switch(
@@ -184,6 +233,40 @@ pub(super) async fn wait_for_shutdown(
 mod tests {
     use super::*;
     use crate::serve_http::connection::upload_exploration_state;
+
+    #[tokio::test]
+    async fn migration_rejects_remote_stale_and_busy_requests_before_touching_vm() {
+        use vm::workspace_migration::MigrationAction::Migrate;
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path();
+        let config = Arc::new(nonoclaw_engine::load_resolved_config(
+            cwd,
+            Some(&cwd.join("settings.json")),
+            None,
+        ));
+        let state = upload_exploration_state(cwd.to_owned(), config, cwd.join("uploads"));
+        let path = nonoclaw_core::display_path(cwd);
+        let _gate = state.projects.lock_transition().await;
+        let _run = state
+            .session_hub
+            .try_acquire_run("busy", None)
+            .await
+            .unwrap();
+        for (local, requested, message) in [
+            (false, path.as_str(), "本机"),
+            (true, "/other", "已切换"),
+            (true, path.as_str(), "任务"),
+        ] {
+            let error = state
+                .vm_lifecycle
+                .migrate(&state, local, requested, Migrate)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(message), "{error}");
+        }
+        assert_eq!(state.project().generation(), 1);
+        assert!(!cwd.join("uploads").exists());
+    }
 
     #[tokio::test]
     async fn switch_waits_for_prewarm_and_notifies_latest_project() {

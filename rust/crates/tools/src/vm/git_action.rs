@@ -286,6 +286,8 @@ fn verify(host: Option<&Path>, check: BTreeMap<String, Option<String>>) -> Resul
 }
 
 async fn execute(cwd: &Path, action: Action, request_id: Option<String>) -> Result<Outcome> {
+    let _transfer = workspace::TRANSFER.lock().await;
+    let _life = backend::VM_LIFECYCLE_LOCK.lock().await;
     let settings = backend::settings_for(cwd);
     let native = backend::is_native(cwd);
     ensure!(
@@ -296,12 +298,21 @@ async fn execute(cwd: &Path, action: Action, request_id: Option<String>) -> Resu
         settings.vm_mode() && settings.workspace_mode.as_deref() == Some("isolated"),
         "仅支持隔离 VM 工作区"
     );
-    let _transfer = workspace::TRANSFER.lock().await;
-    let _life = backend::VM_LIFECYCLE_LOCK.lock().await;
     let inst = backend::load_instance(cwd, "default")
         .filter(|i| backend::guest_ready_for_project(cwd, i))
         .context("当前项目的 VM 尚未就绪")?;
     if matches!(action, Action::AlignmentStatus) {
+        if super::workspace_migration::restored(cwd) {
+            return Ok(Outcome {
+                ok: true,
+                message:
+                    "已回滚，文件同步正常启用。为保留 VM 分支，自动对齐已暂停，手动对齐成功后恢复。"
+                        .into(),
+                view: None,
+                preview: None,
+                github_missing: false,
+            });
+        }
         let last = if native {
             None
         } else {

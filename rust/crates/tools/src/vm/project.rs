@@ -1,6 +1,6 @@
 //! Per-project execution policy. A native project's cwd is only an identity for
 //! sessions, permissions and the UI. Its default disk owns the only worktree.
-use super::{backend, git_action, VmInstance, VmSettings};
+use super::{backend, git_action, workspace_migration, VmInstance, VmSettings};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -48,6 +48,9 @@ fn valid_name(name: &str) -> bool {
 pub(super) fn native_root(cwd: &Path) -> Option<PathBuf> {
     let base = data_dir()?;
     let cwd = canonical(cwd);
+    if !cwd.starts_with(base.join("native-workspaces")) {
+        return workspace_migration::native_root(&cwd);
+    }
     let name = cwd
         .strip_prefix(base.join("native-workspaces"))
         .ok()?
@@ -79,7 +82,7 @@ fn write_state(root: &Path, value: &Workspace) -> Result<()> {
 // Store explicit host policy outside the project. A checkout must not be able
 // to opt into host execution by adding a settings file. Include directory
 // identity so replacing a directory doesn't silently transfer the policy.
-fn policy_path(base: &Path, cwd: &Path) -> PathBuf {
+pub(super) fn policy_path(base: &Path, cwd: &Path) -> PathBuf {
     let mut hash = Sha256::new();
     hash.update(cwd.as_os_str().as_encoded_bytes());
     #[cfg(unix)]
@@ -106,6 +109,8 @@ pub fn settings_for(cwd: &Path) -> VmSettings {
     let cwd = canonical(cwd);
     let mode = if cwd.starts_with(base.join("native-workspaces")) {
         ProjectMode::Native
+    } else if let Some(mode) = workspace_migration::mode(&cwd) {
+        mode
     } else {
         match fs::read(policy_path(&base, &cwd)) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return settings,
@@ -155,9 +160,18 @@ pub fn validate_project_dir(cwd: &Path) -> Result<()> {
         if cwd.starts_with(base.join("native-workspaces")) {
             let root = native_root(&cwd).context("invalid native workspace")?;
             state(&root)?;
+        } else if let Some(root) = workspace_migration::validate(&cwd)? {
+            ensure!(
+                matches!(state(&root)?, Workspace::Ready),
+                "迁移后的原生工作区状态无效"
+            );
         }
     }
     Ok(())
+}
+
+pub(super) fn mark_ready(root: &Path) -> Result<()> {
+    write_state(root, &Workspace::Ready)
 }
 
 pub fn create_project(
@@ -254,7 +268,7 @@ pub(super) async fn initialize(cwd: &Path, inst: &VmInstance) -> Result<()> {
     };
     if let Workspace::Initializing { source, branch } = state(&root)? {
         git_action::prepare_native(cwd, inst, &source, &branch).await?;
-        write_state(&root, &Workspace::Ready)?;
+        mark_ready(&root)?;
     }
     Ok(())
 }

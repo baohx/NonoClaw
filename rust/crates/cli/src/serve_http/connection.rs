@@ -2097,6 +2097,60 @@ async fn handle_ws(
                 }
             }
 
+            ClientMsg::MigrateWorkspace { cwd, action } => {
+                let Some((transition, project)) = socket.lock_project().await else {
+                    continue;
+                };
+                match state
+                    .vm_lifecycle
+                    .migrate(&state, expose_remote_token, &cwd, action)
+                    .await
+                {
+                    Ok(archive) => {
+                        // Keep the initiating socket's handle. Empty sessions
+                        // have no transcript to resume after a reconnect.
+                        let next = state.project();
+                        socket.generation = next.generation();
+                        let mode = nonoclaw_tools::vm::project::project_mode(project.cwd());
+                        drop(transition);
+                        socket
+                            .send(ServerMsg::WorkspaceMigration {
+                                cwd,
+                                mode,
+                                archive: nonoclaw_core::display_path(&archive),
+                            })
+                            .await;
+                        let model = state.active_model.lock().await.clone();
+                        if let Some(sid) = &shared_sid {
+                            socket
+                                .send(session_info(next.config(), model.clone(), sid.clone()))
+                                .await;
+                        }
+                        socket
+                            .send_current(ServerMsg::ProjectsList {
+                                projects: state.project_registry.list().await,
+                                created_path: None,
+                            })
+                            .await;
+                        if !socket.send_file_tree().await {
+                            continue;
+                        }
+                        let info = state.project_service.snapshot_for(next, &model).await;
+                        socket.send_current(ServerMsg::ProjectInfo { info }).await;
+                    }
+                    Err(error) => {
+                        drop(transition);
+                        socket
+                            .send(safe_error(
+                                ErrorCode::InvalidRequest,
+                                format!("{error:#}"),
+                                false,
+                                "migrate_workspace",
+                            ))
+                            .await;
+                    }
+                }
+            }
             // ── Switch project working directory ──────────────────────
             request @ (ClientMsg::SwitchProject { .. } | ClientMsg::CreateProject { .. }) => {
                 use super::protocol::SyncStatus;
@@ -3744,6 +3798,7 @@ mod characterization_tests {
             ClientMsg::SetModel { .. } => "set_model",
             ClientMsg::SwitchProject { .. } => "switch_project",
             ClientMsg::ListProjects => "list_projects",
+            ClientMsg::MigrateWorkspace { .. } => "migrate_workspace",
             ClientMsg::CreateProject { .. } => "create_project",
             ClientMsg::AddProject { .. } => "add_project",
             ClientMsg::RemoveProject { .. } => "remove_project",

@@ -38,6 +38,7 @@ mod sync_host;
 pub mod tools;
 pub mod usage;
 pub mod workspace;
+pub mod workspace_migration;
 
 pub use backend::{
     guest_ip_for, instances_dir, load_vm_settings, same_dir, scan_instances, vm_mode, vm_root,
