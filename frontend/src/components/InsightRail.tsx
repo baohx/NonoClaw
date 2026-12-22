@@ -968,7 +968,7 @@ function ProjectKv({ info }: { info: ProjectInfo | null }) {
   const proxy = info?.proxy;
   const route = proxy?.active
     ? (proxy.probe === "failed" ? "代理不可用" : "代理")
-    : (proxy?.probe === "invalid" && proxy.mode === "on" ? "已阻止" : "直连");
+    : (proxy?.probe === "blocked" || (proxy?.probe === "invalid" && proxy.mode === "on") ? "已阻止" : "直连");
   const short = (p: string) => (p.length > 40 ? "…" + p.slice(-39) : p);
 
   return (

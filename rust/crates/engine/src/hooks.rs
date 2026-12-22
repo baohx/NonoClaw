@@ -617,7 +617,9 @@ async fn execute_command(
     context: &Value,
 ) -> Result<HookDecision, HookRunError> {
     let payload = serde_json::to_vec(context).map_err(|_| HookRunError::Failed("serialize"))?;
-    let mut child = tokio::process::Command::new(command)
+    let mut cmd = tokio::process::Command::new(command);
+    nonoclaw_api::network::configure_command(&mut cmd);
+    let mut child = cmd
         .args(args)
         .env("NONOCLAW_HOOK_EVENT", hook_type.to_string())
         .stdin(Stdio::piped())

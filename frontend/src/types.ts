@@ -611,7 +611,7 @@ export interface ProxyStatus {
   mode: string;
   /** Whether the selected route uses a proxy. */
   active: boolean;
-  /** `none`, `skipped`, `ok`, `failed`, or `invalid`. */
+  /** `none`, `skipped`, `ok`, `failed`, `blocked`, or `invalid`. */
   probe: string;
   /** host:port only. Never includes userinfo. */
   endpoint: string | null;

@@ -324,7 +324,7 @@ mod unix {
         name: String,
         access: Access,
         provider: Credentials,
-        client: reqwest::Client,
+        client: nonoclaw_api::network::RoutedClient,
         verified: AtomicBool,
         used: AtomicBool,
         ancestor: std::sync::OnceLock<String>,
@@ -463,7 +463,7 @@ mod unix {
                 tracing::warn!("GitHub authorization failed: {err}");
                 S::UNAUTHORIZED
             })?;
-            let mut upstream = self.client.request(parts.method.clone(), url);
+            let mut upstream = self.client.current().request(parts.method.clone(), url);
             if is_api {
                 upstream = upstream
                     .header("Accept", "application/vnd.github+json")
@@ -682,11 +682,10 @@ mod unix {
             instance: inst.clone(),
             project: setup.as_ref().map(|_| cwd.to_owned()),
             provider,
-            client: nonoclaw_api::network::builder()
+            client: nonoclaw_api::network::RoutedClient::new(|b| b
                 .redirect(reqwest::redirect::Policy::none())
                 .user_agent("NonoClaw-VM")
-                .timeout(Duration::from_secs(130))
-                .build()?,
+                .timeout(Duration::from_secs(130))),
             verified: false.into(),
             used: false.into(),
             ancestor: Default::default(),

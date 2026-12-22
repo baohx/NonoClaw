@@ -13,6 +13,8 @@ pub enum Route {
 
 static ROUTE: RwLock<Route> = RwLock::new(Route::Environment);
 pub fn set_route(next: Route) {
+    // Snapshot before project settings can populate process environment.
+    let _ = bypass();
     *ROUTE.write().unwrap() = next;
 }
 
@@ -21,11 +23,14 @@ pub fn route() -> Route {
 }
 
 const BYPASS: &str = "localhost,127.0.0.0/8,::1";
-fn bypass() -> String {
-    let extra = std::env::var("NO_PROXY")
-        .or_else(|_| std::env::var("no_proxy"))
-        .unwrap_or_default();
-    format!("{BYPASS},{extra}")
+fn bypass() -> &'static str {
+    static BYPASS_LIST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    BYPASS_LIST.get_or_init(|| {
+        let extra = std::env::var("NO_PROXY")
+            .or_else(|_| std::env::var("no_proxy"))
+            .unwrap_or_default();
+        format!("{BYPASS},{extra}")
+    })
 }
 
 impl Route {
@@ -42,7 +47,7 @@ impl Route {
             Self::Proxy(url) => builder.no_proxy().proxy(
                 Proxy::all(url.clone())
                     .expect("validated proxy")
-                    .no_proxy(NoProxy::from_string(&bypass())),
+                    .no_proxy(NoProxy::from_string(bypass())),
             ),
         }
     }
@@ -74,8 +79,13 @@ pub fn configure_command(cmd: &mut tokio::process::Command) {
             cmd.env_remove(key);
         }
     }
-    if matches!(current, Route::Proxy(_)) {
-        cmd.env("NO_PROXY", bypass()).env("no_proxy", bypass());
+    if current != Route::Direct {
+        let list = if current == Route::Blocked {
+            BYPASS
+        } else {
+            bypass()
+        };
+        cmd.env("NO_PROXY", list).env("no_proxy", list);
     }
 }
 

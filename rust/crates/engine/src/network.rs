@@ -244,7 +244,7 @@ pub async fn start_proxy_monitor(explicit: Option<PathBuf>) {
         publish(
             Route::Blocked,
             ProxyStatus {
-                probe: "invalid".into(),
+                probe: "blocked".into(),
                 message: "无法读取代理配置，等待有效设置".into(),
                 ..ProxyStatus::pending()
             },
