@@ -72,7 +72,7 @@ export default function StatusBar({ onNew, onOpenSessions, onShowQr, onWorkspace
         <button onClick={() => state().setShowApiLog(true)}><Icon name="log"/>API 日志</button>
         <button onClick={() => state().setShowVmScreen(true)}><Icon name="screen"/>虚拟机屏幕</button>
         <button onClick={() => state().setShowVideoStudio(true)}><Icon name="video"/>视频工作室</button>
-        {mobile && <button onClick={onShowQr}><Icon name="phone"/>手机连接</button>}
+        {(mobile || window.nonoDesktop?.mobileTunnel) && <button onClick={onShowQr}><Icon name="phone"/>手机访问</button>}
         {window.nonoDesktop && <>
           <hr/>
           <button onClick={() => openDesktop("wiki")}><Icon name="book"/>知识库</button>

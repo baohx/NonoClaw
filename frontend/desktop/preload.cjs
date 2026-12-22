@@ -3,6 +3,7 @@
 const { contextBridge, ipcRenderer } = require("electron");
 if (process.isMainFrame) {
   contextBridge.exposeInMainWorld("nonoDesktop", {
+    mobileTunnel: action => ipcRenderer.invoke("mobile-tunnel", action),
     settings: () => ipcRenderer.invoke("open-preferences"),
     wiki: () => ipcRenderer.invoke("open-wiki"),
   });

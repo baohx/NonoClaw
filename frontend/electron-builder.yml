@@ -16,6 +16,7 @@ files:
   - dist/**/*
   - desktop/main.cjs
   - desktop/quit.cjs
+  - desktop/mobile-tunnel.cjs
   - desktop/preload.cjs
   - desktop/preferences/**/*
 

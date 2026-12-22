@@ -93,3 +93,16 @@ export function getBrowserAccessToken(search: string): string {
 export function clearMobileAccessToken(): void {
   mobileAccessToken = "";
 }
+
+/** Build one link for both the mobile QR and clipboard, never for this device's loopback. */
+export function mobileAccessUrl(origin: string, session: string): string {
+  if (!mobileAccessToken) return "";
+  let url: URL;
+  try { url = new URL(origin); } catch { return ""; }
+  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password ||
+      /^(?:127\.|0\.0\.0\.0$|\[::1?\]$|(?:.*\.)?localhost\.?$)/.test(url.hostname)) return "";
+  url.searchParams.set("token", mobileAccessToken);
+  if (session) url.searchParams.set("session", session);
+  else url.searchParams.delete("session");
+  return url.href;
+}
