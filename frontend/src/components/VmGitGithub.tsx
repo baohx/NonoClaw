@@ -23,6 +23,7 @@ export function VmGitGithub({ view, run }: Props) {
   const [plan, setPlan] = useState<"create" | "merge" | "review">();
   const data = view.extra?.github as Github | undefined;
   const pr = data?.pr;
+  const app = view.extra?.githubApp;
   const branches = Object.keys(view.refs).filter(ref => ref.startsWith("refs/remotes/origin/"))
     .map(ref => ref.slice("refs/remotes/origin/".length)).filter(branch => branch !== view.branch);
 
@@ -35,7 +36,7 @@ export function VmGitGithub({ view, run }: Props) {
   if (!/^(https:\/\/github\.com\/|git@github\.com:)/.test(view.remote)) return null;
   return <details className="vm-branches">
     <summary>GitHub · 拉取请求</summary>
-    <p>{view.remote} · 优先使用宿主机 GitHub 登录</p>
+    <p>{view.remote} · {app ? "GitHub App · PR 只读" : "使用后端配置的 GitHub 身份"}</p>
     {plan && (plan === "create" || pr) ? <>
       <strong>{plan === "create" ? `${draft ? "创建草稿" : "创建 PR"} · ${view.branch} → ${base}` :
         `#${pr?.number} · ${pr?.head} → ${pr?.base} · ${plan === "merge" ? method : event}`}</strong>
@@ -70,7 +71,7 @@ export function VmGitGithub({ view, run }: Props) {
         <p>{pr.head} · {pr.sha.slice(0, 10)} → {pr.base} · {pr.baseSha.slice(0, 10)}</p>
         {data.files != null && <p>{data.files} 个文件　+{data.additions} −{data.deletions}</p>}
         <code>{sanitizeBrowserText(data.body ?? "")}</code>
-        {pr.state === "open" && <>
+        {!app && pr.state === "open" && <>
           <label>审查意见<textarea maxLength={12000} value={body} onChange={e => setBody(e.target.value)} /></label>
           <div className="vm-branch-row">
             <select aria-label="审查结论" value={event} onChange={e => setEvent(e.target.value)}>
@@ -86,7 +87,7 @@ export function VmGitGithub({ view, run }: Props) {
           </div>}
         </>}
       </>}
-      <details>
+      {!app && <details>
         <summary>从当前分支创建 PR</summary>
         <p>请先推送 {view.branch} 并获取远端分支。仅包含 GitHub 上的提交。</p>
         <div className="vm-branch-row">
@@ -100,7 +101,7 @@ export function VmGitGithub({ view, run }: Props) {
         <label>说明<textarea maxLength={12000} value={description} onChange={e => setDescription(e.target.value)} /></label>
         <button disabled={!view.branch || !view.head || !branches.includes(base) || !title.trim()}
           onClick={() => setPlan("create")}>创建 PR</button>
-      </details>
+      </details>}
     </>}
   </details>;
 }

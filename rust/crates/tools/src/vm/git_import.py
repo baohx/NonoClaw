@@ -128,7 +128,7 @@ def import_repo(action):
                     if run("ls-remote", "--get-url", source).strip() != source.encode():
                         raise ValueError("VM Git 配置重写了远端地址，已取消迁移")
                 run("clone", "--no-local", "--template=", "--mirror" if bundle else "--bare", "--",
-                    source, metadata, error="无法导入，请检查完整 bundle 或宿主机 gh 登录及仓库权限")
+                    source, metadata, error="无法导入，请检查完整 bundle 或GitHub 认证配置及仓库权限")
                 run("config", "--remove-section", "remote.origin")
                 run("config", "core.bare", "false")
                 if branch:

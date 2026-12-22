@@ -1,4 +1,4 @@
-//! A private SSH reverse forward per guest (reads) or confirmed panel operation.
+//! Private SSH reverse forwards for persistent guest grants and single panel actions.
 //! Git runs in the guest. Only this process authenticates upstream requests.
 use super::{
     backend::{self, VmInstance},
@@ -14,7 +14,7 @@ use std::{
     time::Duration,
 };
 
-fn repo(url: &str) -> Option<String> {
+pub(super) fn repo(url: &str) -> Option<String> {
     let path = url
         .strip_prefix("https://github.com/")
         .or_else(|| url.strip_prefix("git@github.com:"))?;
@@ -89,7 +89,7 @@ fn binding_path(cwd: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(unix)]
-fn bound(cwd: &Path) -> Option<String> {
+pub(super) fn bound(cwd: &Path) -> Option<String> {
     // A host repository always supersedes guest-only bindings, even when
     // its origin was removed or became invalid.
     if cwd.join(".git").symlink_metadata().is_ok() {
@@ -100,6 +100,10 @@ fn bound(cwd: &Path) -> Option<String> {
 
 #[cfg(unix)]
 mod unix {
+    use super::super::{
+        github_app::Scope,
+        github_cloud::{verify_push, Cloud},
+    };
     use super::*;
     use axum::{
         body::{to_bytes, Body},
@@ -136,19 +140,75 @@ mod unix {
         Api(Action),
     }
 
-    #[async_trait::async_trait]
-    trait Credentials: Send + Sync {
-        // A GitHub App provider can mint a repository-scoped installation token
-        // for exactly this grant, without changing the guest or its protocol.
-        async fn token(&self, repository: &str, access: &Access) -> Result<String>;
-    }
+    static CLOUD: LazyLock<Result<Cloud>> = LazyLock::new(Cloud::load);
+
     fn enabled() -> bool {
         std::env::var("NONOCLAW_VM_GITHUB_AUTH").as_deref() != Ok("off")
     }
-    fn provider() -> Box<dyn Credentials> {
-        Box::new(HostGh)
+
+    fn cloud(cwd: &Path) -> Result<Option<&'static Cloud>> {
+        match std::env::var("NONOCLAW_VM_GITHUB_AUTH").as_deref() {
+            Ok("app") => {
+                let config = CLOUD.as_ref().map_err(|e| anyhow!("{e}"))?;
+                ensure!(
+                    config.matches(cwd, &config.repository.to_ascii_lowercase()),
+                    "项目路径或 origin 与 GitHub App 绑定不符"
+                );
+                Ok(Some(config))
+            }
+            Ok("gh" | "off") | Err(std::env::VarError::NotPresent) => Ok(None),
+            _ => anyhow::bail!("无效的 NONOCLAW_VM_GITHUB_AUTH"),
+        }
     }
-    struct HostGh;
+
+    pub(crate) fn validate(cwd: &Path) -> Result<()> {
+        if cloud(cwd)?.is_some() {
+            ensure!(
+                backend::vm_mode()
+                    && backend::load_vm_settings().workspace_mode.as_deref() == Some("isolated"),
+                "GitHub App 需要隔离 VM 执行模式"
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn panel_policy(cwd: &Path) -> Result<serde_json::Value> {
+        Ok(match cloud(cwd)? {
+            Some(c) => serde_json::json!({"repository":c.repository,"pushBranch":c.branch}),
+            None => serde_json::Value::Null,
+        })
+    }
+
+    fn scope(access: &Access) -> Scope {
+        match access {
+            Access::Git(Grant::Read) => Scope::Read,
+            Access::Git(Grant::Push { .. }) => Scope::Push,
+            Access::Api(_) => Scope::PullRead,
+        }
+    }
+
+    enum Credentials {
+        Gh,
+        App(&'static Cloud),
+    }
+    impl Credentials {
+        fn new(cwd: &Path, name: &str) -> Result<Self> {
+            if let Some(c) = cloud(cwd)? {
+                ensure!(
+                    c.repository.eq_ignore_ascii_case(name),
+                    "请求超出 GitHub App 仓库授权"
+                );
+                return Ok(Self::App(c));
+            }
+            Ok(Self::Gh)
+        }
+        async fn token(&self, scope: Scope) -> Result<String> {
+            match self {
+                Self::Gh => host_token().await,
+                Self::App(c) => c.app.token(scope).await,
+            }
+        }
+    }
     async fn gh(args: &[&str]) -> Result<String> {
         let output = timeout(
             Duration::from_secs(12),
@@ -172,23 +232,21 @@ mod unix {
             .trim()
             .into())
     }
-    #[async_trait::async_trait]
-    impl Credentials for HostGh {
-        async fn token(&self, _: &str, _: &Access) -> Result<String> {
-            let token = gh(&["auth", "token", "--hostname", "github.com"]).await?;
-            ensure!(
-                !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()),
-                LOGIN
-            );
-            Ok(token)
-        }
+    async fn host_token() -> Result<String> {
+        let token = gh(&["auth", "token", "--hostname", "github.com"]).await?;
+        ensure!(
+            !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()),
+            LOGIN
+        );
+        Ok(token)
     }
 
     struct Broker {
         project: Option<PathBuf>,
+        instance: VmInstance,
         name: String,
         access: Access,
-        provider: Box<dyn Credentials>,
+        provider: Credentials,
         client: reqwest::Client,
         verified: AtomicBool,
         used: AtomicBool,
@@ -197,13 +255,24 @@ mod unix {
     impl Broker {
         async fn forward(&self, request: Request<Incoming>) -> Result<Response<Body>, StatusCode> {
             use StatusCode as S;
-            if self
-                .project
-                .as_ref()
-                .is_some_and(|cwd| bound(cwd).as_deref() != Some(&self.name))
-            {
-                return Err(S::FORBIDDEN);
-            }
+            let unattended = match &self.provider {
+                Credentials::App(c) => {
+                    if !c.matches(&c.project, &self.name) {
+                        return Err(S::FORBIDDEN);
+                    }
+                    self.project.as_ref().and(c.branch.as_deref())
+                }
+                Credentials::Gh => {
+                    if self
+                        .project
+                        .as_ref()
+                        .is_some_and(|p| bound(p).as_deref() != Some(&self.name))
+                    {
+                        return Err(S::FORBIDDEN);
+                    }
+                    None
+                }
+            };
             let (parts, stream) = request.into_parts();
             let method = parts.method.as_str();
             let path = parts.uri.path_and_query().ok_or(S::BAD_REQUEST)?.as_str();
@@ -227,7 +296,7 @@ mod unix {
                         .ok_or(S::FORBIDDEN)?;
                     if method == "POST"
                         && suffix == "/git-receive-pack"
-                        && matches!(grant, Grant::Push { .. })
+                        && (matches!(grant, Grant::Push { .. }) || unattended.is_some())
                         && bytes == b"0000"[..]
                     {
                         return Ok(Response::builder()
@@ -250,13 +319,32 @@ mod unix {
                         }
                         *ancestor = self.ancestor.get().cloned();
                     }
-                    let service = github_wire::authorize(&grant, method, suffix, &bytes)
-                        .ok_or(S::FORBIDDEN)?;
-                    write = method == "POST" && service == "git-receive-pack";
-                    (
-                        format!("https://github.com/{}.git{suffix}", self.name),
-                        service,
-                    )
+                    let service = match (unattended, method, suffix) {
+                        (Some(_), "GET", "/info/refs?service=git-receive-pack")
+                            if bytes.is_empty() =>
+                        {
+                            "git-receive-pack"
+                        }
+                        (Some(branch), "POST", "/git-receive-pack") => {
+                            verify_push(
+                                self.project.as_ref().unwrap(),
+                                &self.instance,
+                                branch,
+                                &bytes,
+                            )
+                            .await
+                            .map_err(|_| S::FORBIDDEN)?;
+                            "git-receive-pack"
+                        }
+                        _ => github_wire::authorize(&grant, method, suffix, &bytes)
+                            .ok_or(S::FORBIDDEN)?,
+                    };
+                    write =
+                        unattended.is_none() && method == "POST" && service == "git-receive-pack";
+                    let base = "https://github.com".to_owned();
+                    #[cfg(test)]
+                    let base = std::env::var("NONOCLAW_TEST_GITHUB_URL").unwrap_or(base);
+                    (format!("{base}/{}.git{suffix}", self.name), service)
                 }
                 Access::Api(action) => {
                     let prefix = format!("/repos/{}", self.name);
@@ -279,19 +367,21 @@ mod unix {
             if write && self.used.swap(true, Ordering::AcqRel) {
                 return Err(S::FORBIDDEN);
             }
-            let token = self
-                .provider
-                .token(&self.name, &self.access)
-                .await
-                .map_err(|_| S::UNAUTHORIZED)?;
+            let scope = match kind {
+                "git-receive-pack" => Scope::Push,
+                "git-upload-pack" => Scope::Read,
+                _ => scope(&self.access),
+            };
+            let token = self.provider.token(scope).await.map_err(|err| {
+                tracing::warn!("GitHub authorization failed: {err}");
+                S::UNAUTHORIZED
+            })?;
             let mut upstream = self.client.request(parts.method.clone(), url);
             if is_api {
                 upstream = upstream
-                    .bearer_auth(token)
                     .header("Accept", "application/vnd.github+json")
                     .header("Content-Type", "application/json");
             } else {
-                upstream = upstream.basic_auth("x-access-token", Some(token));
                 if parts
                     .headers
                     .get("git-protocol")
@@ -313,7 +403,34 @@ mod unix {
             if method != "GET" {
                 upstream = upstream.body(bytes);
             }
-            let mut res = upstream.send().await.map_err(|_| S::BAD_GATEWAY)?;
+            let authorize = |req: reqwest::RequestBuilder, token: String| {
+                if is_api {
+                    req.bearer_auth(token)
+                } else {
+                    req.basic_auth("x-access-token", Some(token))
+                }
+            };
+            let retry = if method == "GET" || kind == "git-upload-pack" {
+                upstream.try_clone()
+            } else {
+                None
+            };
+            let mut res = authorize(upstream, token.clone())
+                .send()
+                .await
+                .map_err(|_| S::BAD_GATEWAY)?;
+            if res.status() == S::UNAUTHORIZED {
+                if let Credentials::App(c) = &self.provider {
+                    c.app.invalidate(scope, &token).await;
+                    if let Some(req) = retry {
+                        let renewed = c.app.token(scope).await.map_err(|_| S::UNAUTHORIZED)?;
+                        res = authorize(req, renewed)
+                            .send()
+                            .await
+                            .map_err(|_| S::BAD_GATEWAY)?;
+                    }
+                }
+            }
             if !res.status().is_success() {
                 return Err(if res.status().is_redirection() {
                     S::BAD_GATEWAY
@@ -404,7 +521,7 @@ mod unix {
         name: String,
         access: Access,
         setup: Option<String>,
-        provider: Box<dyn Credentials>,
+        provider: Credentials,
     ) -> Result<Bridge> {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::Builder::new()
@@ -453,6 +570,7 @@ mod unix {
         let broker = Broker {
             name: name.clone(),
             access,
+            instance: inst.clone(),
             project: setup.as_ref().map(|_| cwd.to_owned()),
             provider,
             client: reqwest::Client::builder()
@@ -498,7 +616,13 @@ mod unix {
         }
         let mut author = get("name");
         let mut email = get("email");
-        if author.is_none() || email.is_none() {
+        let mut push_branch = None;
+        if let Ok(Some(c)) = cloud(cwd) {
+            push_branch = c.branch.as_deref();
+            names.push(c.repository.clone());
+            author.get_or_insert_with(|| "NonoClaw".into());
+            email.get_or_insert_with(|| "nonoclaw@localhost.invalid".into());
+        } else if author.is_none() || email.is_none() {
             if let Some(login) = gh(&["api", "--hostname", "github.com", "user", "--jq", ".login"])
                 .await
                 .ok()
@@ -509,7 +633,7 @@ mod unix {
             }
         }
         let settings = serde_json::json!({
-            "name":author,
+            "name":author,"pushBranch":push_branch,
             "email":email,
             "repo":name,"names":names,"root":super::super::workspace::workspace_root(cwd),
             "base":format!("http://127.0.0.1:{READ_PORT}/{name}")
@@ -534,7 +658,16 @@ mod unix {
             stop(cwd, inst).await;
             return false;
         }
-        let Some(name) = bound(cwd) else {
+        let binding = match cloud(cwd) {
+            Ok(Some(c)) if inst.name == "default" => Some(c.repository.to_ascii_lowercase()),
+            Ok(Some(_)) => None,
+            Ok(None) => bound(cwd),
+            Err(err) => {
+                tracing::warn!("VM GitHub 配置不可用: {err}");
+                None
+            }
+        };
+        let Some(name) = binding else {
             stop(cwd, inst).await;
             return false;
         };
@@ -547,12 +680,10 @@ mod unix {
             return false;
         }
         active.remove(&key);
-        let provider = provider();
-        if provider
-            .token(&name, &Access::Git(Grant::Read))
-            .await
-            .is_err()
-        {
+        let Ok(provider) = Credentials::new(cwd, &name) else {
+            return false;
+        };
+        if matches!(provider, Credentials::Gh) && provider.token(Scope::Read).await.is_err() {
             return false;
         }
         match open(
@@ -587,9 +718,17 @@ mod unix {
         if !enabled() {
             return Ok(None);
         }
+        let app = cloud(cwd)?;
+        let binding = || {
+            app.map(|c| c.repository.to_ascii_lowercase())
+                .or_else(|| bound(cwd))
+        };
+        if let Some(c) = app {
+            c.check_action(action)?;
+        }
         let (remote, grant) = match action {
             Action::Connect { remote, .. } | Action::Init { remote, .. } => {
-                if let (Some(current), Some(name)) = (bound(cwd), repo(remote)) {
+                if let (Some(current), Some(name)) = (binding(), repo(remote)) {
                     ensure!(
                         current == name,
                         "GitHub 仓库与本机项目绑定不一致，已拒绝授权"
@@ -619,17 +758,22 @@ mod unix {
             _ => return Ok(None),
         };
         let Some(name) = repo(remote) else {
+            ensure!(
+                app.is_none() || remote.starts_with('/') || remote == ".nonoclaw/import.bundle",
+                "请刷新并核对 GitHub App 仓库地址"
+            );
             return Ok(None);
         };
-        if let Some(current) = bound(cwd) {
+        if let Some(current) = binding() {
             ensure!(
                 current == name,
                 "GitHub 仓库与本机项目绑定不一致，已拒绝授权"
             )
         }
-        let provider = provider();
-        if let Err(err) = provider.token(&name, &grant).await {
-            if matches!(grant, Access::Git(Grant::Read))
+        let provider = Credentials::new(cwd, &name)?;
+        if let Err(err) = provider.token(scope(&grant)).await {
+            if app.is_none()
+                && matches!(grant, Access::Git(Grant::Read))
                 && remote.starts_with("https://github.com/")
             {
                 return Ok(None);
@@ -671,7 +815,7 @@ mod unix {
         if repo(remote).as_ref() != Some(&name) {
             return false;
         }
-        if bound(cwd).is_none() && !cwd.join(".git").exists() {
+        if matches!(cloud(cwd), Ok(None)) && bound(cwd).is_none() && !cwd.join(".git").exists() {
             let Some(path) = binding_path(cwd) else {
                 return false;
             };

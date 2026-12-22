@@ -6,23 +6,6 @@ import sys
 from pathlib import Path
 
 
-def require(ok, reason):
-    if not ok:
-        raise ValueError(reason)
-
-
-def git(*args, optional=False, timeout=25, env=None, error="Git 操作失败，请检查 VM 仓库状态"):
-    result = subprocess.run(
-        ["git", "--no-pager", "--no-optional-locks", "--literal-pathspecs",
-         "-c", "core.fsmonitor=false", "-c", "http.followRedirects=false", *args],
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        timeout=timeout, env=env)
-    if optional and result.returncode == 1:
-        return ""
-    require(result.returncode == 0, error)
-    return result.stdout.decode().rstrip("\n")
-
-
 def fingerprint(path):
     target = Path(path)
     require(not target.is_symlink() and target.resolve() == Path.cwd() / target,
@@ -58,7 +41,7 @@ def fetch_origin(view):
     git("-c", "fetch.pruneTags=false", "fetch", "--atomic", "--no-tags", "--no-prune-tags",
         "--no-recurse-submodules", "--no-write-fetch-head", "--prune", "--refmap=",
         target, "+refs/heads/*:refs/remotes/origin/*", timeout=100, env=fetch_env,
-        error="获取失败，请检查宿主机 gh 登录、网络和 origin 权限")
+        error="获取失败，请检查GitHub 认证配置、网络和 origin 权限")
     return "已获取 origin 最新分支，工作文件未修改"
 
 
@@ -250,46 +233,12 @@ def prove_fast_forward(via, ref, head):
     require(target == ref and re.fullmatch("[0-9a-f]{40}", old), "请检查远端引用")
     if old == head:
         return
-    reason = "无法验证快进，请先获取远端并合并最新提交"
-    chain = git("rev-list", "--ancestry-path", "--parents", "--reverse", "--topo-order",
-                old + ".." + head, error=reason)
-    sizes = subprocess.run(["git", "cat-file", "--batch-check=%(objectname) %(objectsize)"],
-                           input="".join(row[:40] + "\n" for row in chain.splitlines()),
-                           text=True, capture_output=True, timeout=25)
-    require(sizes.returncode == 0, reason)
-    weights = {oid: int(size) + 44 for oid, size in (line.split() for line in sizes.stdout.splitlines())}
-    distance = {old: 0}
-    route = {}
-    for row in chain.splitlines():
-        commit, *parents = row.split()
-        parent = min((p for p in parents if p in distance), key=distance.get, default=None)
-        if parent:
-            distance[commit] = distance[parent] + weights[commit]
-            route[commit] = parent
-    require(head in route, reason)
-    proof = bytearray()
-    current = head
-    with subprocess.Popen(["git", "cat-file", "--batch"], stdin=subprocess.PIPE,
-                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as batch:
-        try:
-            while current != old:
-                batch.stdin.write(current.encode() + b"\n")
-                batch.stdin.flush()
-                info = batch.stdout.readline().split()
-                require(len(info) == 3 and info[1] == b"commit", reason)
-                size = int(info[2])
-                require(len(proof) + size + 44 <= 16 * 1024 * 1024, "提交历史过大，请分批推送")
-                raw = batch.stdout.read(size)
-                require(batch.stdout.read(1) == b"\n", reason)
-                current = route[current]
-                proof.extend(size.to_bytes(4, "big") + raw + current.encode())
-        finally:
-            batch.stdin.close()
+    proof = ancestry_proof(old, head)
     conn = http.client.HTTPConnection("127.0.0.1", int(os.environ["NONOCLAW_GITHUB_API"]), timeout=30)
     try:
         path = via.split("/", 3)[3]
         conn.request("POST", "/" + path + "/nonoclaw-ancestor/" + old, body=proof)
-        require(conn.getresponse().status == 200, reason)
+        require(conn.getresponse().status == 200, "远端快进校验失败，请先获取并核对最新提交")
     finally:
         conn.close()
 
@@ -309,7 +258,7 @@ def push(view):
         prove_fast_forward(via, ref, sha)
     git("-c", "push.followTags=false", "push", "--no-force", "--recurse-submodules=no",
         target, sha + ":" + ref, timeout=100,
-        error="推送未确认，请检查宿主机 gh 登录、网络及远端分支是否领先。请勿重复提交")
+        error="推送未确认，请检查GitHub 认证配置、网络及远端分支是否领先。请勿重复提交")
     result = git("ls-remote", "--refs", target, ref, timeout=30,
                  error="已执行推送，无法核实远端，请检查网络和远端历史")
     require(result == sha + "\t" + ref, "远端提交号未确认，请检查分支历史")

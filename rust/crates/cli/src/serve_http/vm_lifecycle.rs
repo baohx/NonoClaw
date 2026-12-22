@@ -28,6 +28,7 @@ impl VmLifecycle {
         let mut active = self.active.lock().await;
         let old = state.cwd();
         if !vm::same_dir(&old, next.cwd()) {
+            vm::validate_github_auth(next.cwd())?;
             vm::release_project_vms(&old, force).await?;
             *active = None;
         }

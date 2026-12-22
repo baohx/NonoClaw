@@ -21,6 +21,10 @@ pub mod git;
 pub mod git_action;
 mod github;
 mod github_api;
+#[cfg(unix)]
+mod github_app;
+#[cfg(unix)]
+mod github_cloud;
 mod github_wire;
 mod migration;
 pub mod qemu;
@@ -42,3 +46,14 @@ pub use tools::{
     VmTool,
 };
 pub use usage::ensure_user_vm_usage;
+
+pub fn validate_github_auth(cwd: &std::path::Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    github::validate(cwd)?;
+    #[cfg(not(unix))]
+    anyhow::ensure!(
+        std::env::var("NONOCLAW_VM_GITHUB_AUTH").as_deref() != Ok("app"),
+        "GitHub App requires a Unix backend"
+    );
+    Ok(())
+}

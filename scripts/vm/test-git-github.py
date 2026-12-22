@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 vm = Path(__file__).resolve().parents[2] / "rust/crates/tools/src/vm"
 guest = {}
-for name in ("git_import", "git_github", "git_action"):
+for name in ("git_import", "git_github", "git_proof", "git_action"):
     source = (vm / (name + ".py")).read_text().split("def main():")[0]
     exec(compile(source, str(vm / (name + ".py")), "exec"), guest)
 

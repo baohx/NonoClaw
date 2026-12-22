@@ -9,7 +9,7 @@
 - 隔离 VM 启动和重连时，NonoClaw 从宿主机项目的普通 `.git/config` 读取唯一的 GitHub origin。支持 `https://github.com/OWNER/REPO.git` 和 `git@github.com:OWNER/REPO.git`。推荐保留 `.git` 后缀。首次导入请用本机面板。仅在 VM 有仓库的项目，可在本机核对地址后点一次「获取远端」，保存该项目的绑定。宿主机已有 .git 时，以其 origin 为准。
 - VM 内的 Git 可通过只读通道访问绑定仓库。使用同一台 VM 的程序均能读取该仓库。不会复制宿主机的 token、SSH 私钥或转发 SSH agent。已有 Git 作者信息保留，缺失时优先补用宿主机 Git 姓名和邮箱。该通道不会登录 VM 内的 gh 命令行。
 - 推送和 PR 写入请在本机 Git 面板确认。宿主机仅为此次操作开通临时通道。对已有分支，宿主机会独立校验从确认的提交到远端旧提交的父提交链，远端改变时拒绝覆盖。Git 单个请求体上限 128 MiB，提交链证明上限 16 MiB。未配置宿主机登录时，公开 HTTPS 仓库仍可从 VM 直接导入或获取。登录失效时先在宿主机重新登录，勿把凭证发给 Agent。需要沿用 VM 自有凭证时，设置宿主机环境变量 `NONOCLAW_VM_GITHUB_AUTH=off` 后重启应用和 VM。
-- 认证代理依赖运行中的 NonoClaw 后端。宿主机关机后不能依靠这条通道继续访问 GitHub。当前提供者使用 GitHub CLI，后续可通过 `Credentials` 接入 GitHub App。
+- 本机模式依赖运行中的本机后端。需要在笔记本关机后继续工作时，请将后端和隔离 VM 部署到同一台常开的服务器，配置 [GitHub App 短期授权](CLOUD-GITHUB.md)。
 
 ## 从宿主机管理 VM 仓库
 

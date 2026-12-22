@@ -10,7 +10,7 @@ from pathlib import Path
 
 VM = Path(__file__).resolve().parents[2] / "rust/crates/tools/src/vm"
 SCRIPT = "\n".join((VM / f"git_{name}.py").read_text() for name in
-                   ("import", "flow", "diff", "repo", "github", "action"))
+                   ("import", "flow", "diff", "repo", "github", "proof", "action"))
 REMOTE = "git@github.com:Org/Example.git"
 
 
