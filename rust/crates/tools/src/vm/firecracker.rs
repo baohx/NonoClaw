@@ -58,8 +58,6 @@ impl VmSupervisor for FirecrackerBackend {
         let guest_ip = guest_ip_for(inst.slot);
         let tap_ip = host_tap_ip_for(inst.slot);
         ensure_forwarding_enabled().await;
-        let proxy = detect_host_proxy().await;
-        bridge_host_proxy(&tap_ip, proxy).await;
         // NFSv4 mounts the export's own root, so the guest must be handed the
         // full `<tap_ip>:<dir>` spec — not just the server.
         let nfs_spec = if crate::vm::backend::settings_for(cwd)
@@ -71,12 +69,6 @@ impl VmSupervisor for FirecrackerBackend {
             String::new()
         } else {
             export_workspace(&tap_ip, cwd).await
-        };
-        // Guest HTTP clients get the bridge (not the host's loopback port). Absent
-        // when no proxy runs, in which case the guest uses direct NAT.
-        let proxy_arg = match proxy {
-            Some(_) => format!(" nonoclaw.proxy={tap_ip}:{PROXY_BRIDGE_PORT}"),
-            None => String::new(),
         };
         // Empty when the export failed, so the guest simply skips /workspace.
         let nfs_arg = if nfs_spec.is_empty() {
@@ -103,7 +95,7 @@ impl VmSupervisor for FirecrackerBackend {
         // so root=/dev/vda1 would never find the partition node.
         let boot_args = format!(
             "console=ttyS0 reboot=k panic=1 random.trust_cpu=on root=/dev/vda rw\
-             {nfs_arg}{proxy_arg}"
+             {nfs_arg}"
         );
         let initrd_path = "/host-assets/initrd.img".to_string();
         let tap = format!("nclaw{}", inst.slot);
@@ -311,57 +303,6 @@ nsenter -t 1 -m -n exportfs -ra 2>&1 || echo EXPORTFS_FAILED"#
     }
 }
 
-/// Fixed port the host-side proxy bridge listens on (tap_ip side).
-pub(crate) const PROXY_BRIDGE_PORT: u16 = 20_172;
-
-/// Republish a loopback-only proxy on the tap address so the guest can use it.
-///
-/// Transparent-proxy firewalls (v2rayA) bind their inbound on 127.0.0.1 and
-/// redirect only loopback traffic, so they never see guest TAP packets — the guest is
-/// left with no egress at all, and sites that need the proxy stay unreachable.
-/// `socat` re-publishes the proxy at `tap_ip:20_172`; the guest points its HTTP
-/// client there. When no proxy is running the bridge is torn down and the guest
-/// uses plain NAT, so behaviour follows whatever the host is configured for.
-async fn bridge_host_proxy(tap_ip: &str, proxy: Option<u16>) {
-    // Kill any bridge left over from a previous boot; its target port may differ.
-    let _ = Command::new("pkill")
-        .args([
-            "-f",
-            &format!("TCP-LISTEN:{PROXY_BRIDGE_PORT},bind={tap_ip}"),
-        ])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .await;
-
-    let Some(port) = proxy else {
-        tracing::debug!("no host proxy detected; guest uses direct NAT");
-        return;
-    };
-    if !crate::vm::backend::have("socat").await {
-        tracing::warn!(
-            "host proxy on 127.0.0.1:{port} found but socat is missing; guest stays direct"
-        );
-        return;
-    }
-    // Detached: the bridge must outlive this call, and the guest container is
-    // stopped separately.
-    let spawned = Command::new("socat")
-        .args([
-            &format!("TCP-LISTEN:{PROXY_BRIDGE_PORT},bind={tap_ip},fork,reuseaddr"),
-            &format!("TCP:127.0.0.1:{port}"),
-        ])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
-    match spawned {
-        Ok(_) => {
-            tracing::info!("bridged host proxy 127.0.0.1:{port} -> {tap_ip}:{PROXY_BRIDGE_PORT}")
-        }
-        Err(e) => tracing::warn!("failed to bridge host proxy: {e}"),
-    }
-}
-
 /// The runtime container shares the host netns, so `ip_forward` must be on for
 /// guest egress — but /proc/sys is read-only inside the container and the
 /// container's stderr only reaches `docker logs`. Ensure it from the host side
@@ -386,40 +327,6 @@ async fn ensure_forwarding_enabled() {
              Run: sudo sysctl -w net.ipv4.ip_forward=1"
         ),
     }
-}
-
-/// Port a local HTTP/SOCKS proxy listens on, if the host runs one.
-///
-/// Guests cannot reach a loopback-bound proxy directly, and the usual
-/// transparent-proxy setups (v2rayA/tproxy) redirect *loopback* traffic only, so
-/// they never see packets arriving from the guest TAP — without a bridge a guest has no
-/// egress at all while such a firewall is active. Bridging is also what makes
-/// blocked sites (pypi, raw.githubusercontent) reachable, so the guest follows
-/// whatever the host is configured to use: proxy when one is up, plain NAT when
-/// it is not.
-async fn detect_host_proxy() -> Option<u16> {
-    // Loopback HTTP proxies, most-common-conventional first.
-    for port in [20171, 20170, 7890, 10809, 8889] {
-        let ok = Command::new("curl")
-            .args([
-                "-sS",
-                "-o",
-                "/dev/null",
-                "--max-time",
-                "2",
-                "-x",
-                &format!("http://127.0.0.1:{port}"),
-                "http://www.gstatic.com/generate_204",
-            ])
-            .output()
-            .await
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-        if ok {
-            return Some(port);
-        }
-    }
-    None
 }
 
 /// Script run inside the runtime container: tap up + NAT + exec firecracker.
@@ -458,8 +365,7 @@ iptables -C FORWARD -o {tap} -j ACCEPT 2>/dev/null || iptables -A FORWARD -o {ta
 # and die there -- the guest loses ALL DNS and direct TCP. Those rules honour mark
 # 0x80 as "bypass", so tag guest traffic (and dnsmasq's own upstream queries,
 # which leave with saddr=tap_ip) at mangle priority, which runs before dstnat-5.
-# Guest traffic therefore goes direct by default; when the host runs a proxy the
-# guest is pointed at the bridge instead (see HOST_PROXY in vmconfig/guest env).
+# Managed SSH commands receive the current proxy per invocation.
 iptables -t mangle -C PREROUTING -i {tap} -j MARK --set-mark 0x80 2>/dev/null || \
   iptables -t mangle -A PREROUTING -i {tap} -j MARK --set-mark 0x80
 iptables -t mangle -C OUTPUT -s {tap_ip} -j MARK --set-mark 0x80 2>/dev/null || \

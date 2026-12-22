@@ -400,7 +400,7 @@ fn validate_base_url(base_url: &str) -> Result<()> {
 }
 
 pub struct Client {
-    http: reqwest::Client,
+    http: crate::network::RoutedClient,
     api_key: Option<String>,
     auth_token: Option<String>,
     base_url: String,
@@ -426,7 +426,7 @@ impl Client {
             ));
         }
         validate_base_url(&base_url)?;
-        let http = reqwest::Client::builder()
+        let http = crate::network::RoutedClient::new(|builder| builder
             .user_agent(concat!("nonoclaw/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(std::time::Duration::from_secs(30))
             // Read (inactivity) timeout, not a total request deadline: an
@@ -434,8 +434,7 @@ impl Client {
             // run well past 300s while chunks keep arriving; a total timeout
             // kills it mid-flight ("error decoding response body").
             .read_timeout(std::time::Duration::from_secs(STREAM_READ_TIMEOUT_SECS))
-            .build()
-            .map_err(|e| Error::Network(e.to_string()))?;
+        );
         Ok(Client {
             http,
             api_key,
@@ -571,7 +570,7 @@ impl Client {
     /// Liveness probes have no turn parameters.
     fn request(&self, url: String, params: Option<&RequestParams>) -> reqwest::RequestBuilder {
         let mut req = self
-            .http
+            .http.current()
             .post(url)
             .header("content-type", "application/json");
         match self.format {

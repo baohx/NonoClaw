@@ -106,7 +106,7 @@ enum Transport {
         child: std::sync::Arc<Mutex<Option<Child>>>,
     },
     Http {
-        http: reqwest::Client,
+        http: nonoclaw_api::network::RoutedClient,
         url: String,
         headers: Vec<(String, String)>,
         session_id: std::sync::Arc<AsyncMutex<Option<String>>>,
@@ -140,12 +140,7 @@ impl McpClient {
             Transport::Http {
                 // Per-request timeout so even unwrapped notifications
                 // (initialized) cannot hang spawn forever.
-                http: reqwest::Client::builder()
-                    .timeout(CALL_TIMEOUT)
-                    .build()
-                    .map_err(|e| {
-                        Error::Config(format!("mcp server `{server_name}`: http client: {e}"))
-                    })?,
+                http: nonoclaw_api::network::RoutedClient::new(|b| b.timeout(CALL_TIMEOUT)),
                 url: expand_placeholders(url),
                 headers: cfg
                     .headers
@@ -159,6 +154,7 @@ impl McpClient {
             let expanded_args: Vec<String> =
                 cfg.args.iter().map(|a| expand_placeholders(a)).collect();
             command.args(&expanded_args);
+            nonoclaw_api::network::configure_command(&mut command);
             for (k, v) in &cfg.env {
                 command.env(k, expand_placeholders(v));
             }
@@ -461,7 +457,7 @@ impl McpClient {
                 message: "http_post on non-http transport".into(),
             });
         };
-        let mut builder = http
+        let mut builder = http.current()
             .post(url)
             .header("Content-Type", "application/json")
             .header("Accept", "application/json, text/event-stream")

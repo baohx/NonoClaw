@@ -436,16 +436,13 @@ impl VideoGenerateTool {
         prompt: &str,
         images: &[String],
     ) -> std::result::Result<PathBuf, String> {
-        let client = reqwest::Client::builder()
-            .timeout(SUBMIT_TIMEOUT)
-            .build()
-            .map_err(|error| format!("client: {error}"))?;
+        let client = nonoclaw_api::network::RoutedClient::new(|b| b.timeout(SUBMIT_TIMEOUT));
         let base = profile.base_url.trim_end_matches('/');
         let url = format!("{base}/api/v3/contents/generations/tasks");
 
         // Submit.
         let payload = build_payload(&profile.name, prompt, images);
-        let response = client
+        let response = client.current()
             .post(&url)
             .header("Authorization", format!("Bearer {}", profile.api_key))
             .json(&payload)
@@ -493,7 +490,7 @@ impl VideoGenerateTool {
                     POLL_BUDGET.as_secs()
                 ));
             }
-            let response = client
+            let response = client.current()
                 .get(&query_url)
                 .header("Authorization", format!("Bearer {}", profile.api_key))
                 .timeout(SUBMIT_TIMEOUT)
@@ -542,7 +539,7 @@ impl VideoGenerateTool {
 
         // Download.
         let _ = update_status(ctx.cwd, task_id, "downloading", None);
-        let bytes = client
+        let bytes = client.current()
             .get(&video_url)
             .timeout(DOWNLOAD_TIMEOUT)
             .send()

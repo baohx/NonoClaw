@@ -231,7 +231,7 @@ pub(super) async fn prepare_native(
         script.replace('\'', "'\\''"),
         args.to_string().replace('\'', "'\\''")
     );
-    let (code, _) = ssh::exec(cwd, inst, &command, 210)
+    let (code, _) = ssh::exec_network(cwd, inst, &command, 210)
         .await
         .map_err(anyhow::Error::msg)?;
     if code != 0 {
@@ -478,10 +478,9 @@ async fn run(
         .map(|bridge| format!("env NONOCLAW_GITHUB_API={} ", bridge.port))
         .unwrap_or_default();
     let mut child = Command::new("ssh")
-        .args(ssh::base_ssh_args(cwd, inst))
-        .arg(format!(
+        .args(ssh::network_args(cwd, inst, &format!(
             "cd '{root}' && test \"$(pwd -P)\" = '{root}' && exec {env}python3 -I -c '{script}'"
-        ))
+        )))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

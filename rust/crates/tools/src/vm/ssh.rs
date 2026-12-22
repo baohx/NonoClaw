@@ -105,6 +105,74 @@ pub(super) fn ssh_port_for(inst: &VmInstance) -> u16 {
     }
 }
 
+// Never embed host credentials, paths or query parameters in guest commands.
+fn guest_network(
+    backend: &super::backend::VmBackend,
+    route: nonoclaw_api::network::Route,
+) -> (Vec<String>, String) {
+    use nonoclaw_api::network::Route;
+    let mut args = vec![];
+    let blocked = "http://127.0.0.1:0".to_string();
+    let address = match route {
+        Route::Environment => return (args, String::new()),
+        Route::Direct => {
+            return (
+                args,
+                "unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY; ".into(),
+            )
+        }
+        Route::Blocked => blocked,
+        Route::Proxy(url) => {
+            let host = url.host_str().unwrap_or_default();
+            let port = url.port_or_known_default().unwrap_or(0);
+            let local = matches!(host, "localhost" | "127.0.0.1" | "[::1]");
+            if !url.username().is_empty()
+                || url.password().is_some()
+                || port == 0
+                || !host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-_:[]".contains(&b))
+            {
+                blocked
+            } else if !local {
+                format!("{}://{host}:{port}", url.scheme())
+            } else if url.scheme() == "https" {
+                // Rewriting the hostname would invalidate TLS verification.
+                blocked
+            } else if matches!(backend, super::backend::VmBackend::Qemu) && host != "[::1]" {
+                format!("{}://10.0.2.2:{port}", url.scheme())
+            } else {
+                let guest_port = 30000 + (uuid::Uuid::new_v4().as_u128() % 30000);
+                args.extend([
+                    "-o".into(),
+                    "ExitOnForwardFailure=yes".into(),
+                    "-R".into(),
+                    format!("127.0.0.1:{guest_port}:{host}:{port}"),
+                ]);
+                format!("{}://127.0.0.1:{guest_port}", url.scheme())
+            }
+        }
+    };
+    let bypass = "localhost,127.0.0.1,::1";
+    (args,format!("export http_proxy={address} https_proxy={address} all_proxy={address} HTTP_PROXY={address} HTTPS_PROXY={address} ALL_PROXY={address} NO_PROXY={bypass} no_proxy={bypass}; "))
+}
+
+pub(super) fn network_args(cwd: &Path, inst: &VmInstance, script: &str) -> Vec<String> {
+    let (mut args, prefix) = guest_network(&inst.backend, nonoclaw_api::network::route());
+    args.extend(base_ssh_args(cwd, inst));
+    args.push(format!("{prefix}{script}"));
+    args
+}
+
+pub(super) async fn exec_network(
+    cwd: &Path,
+    inst: &VmInstance,
+    command: &str,
+    timeout_secs: u64,
+) -> Result<(i32, String), String> {
+    run(network_args(cwd, inst, command), timeout_secs).await
+}
+
 /// Run a command inside the guest, returning (exit_code, combined_output).
 pub async fn exec(
     cwd: &Path,
@@ -112,9 +180,14 @@ pub async fn exec(
     command: &str,
     timeout_secs: u64,
 ) -> Result<(i32, String), String> {
+    let mut args = base_ssh_args(cwd, inst);
+    args.push(command.to_owned());
+    run(args, timeout_secs).await
+}
+
+async fn run(args: Vec<String>, timeout_secs: u64) -> Result<(i32, String), String> {
     let mut cmd = Command::new("ssh");
-    cmd.args(base_ssh_args(cwd, inst))
-        .arg(command)
+    cmd.args(args)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
@@ -217,6 +290,25 @@ mod tests {
             started_project: None,
             pending_migration: None,
         }
+    }
+
+    #[test]
+    fn guest_proxy_is_scoped_and_credential_free() {
+        use nonoclaw_api::network::Route;
+        let local = Route::Proxy("http://127.0.0.1:20171".parse().unwrap());
+        let (args, script) = guest_network(&VmBackend::Qemu, local.clone());
+        assert!(args.is_empty() && script.contains("https_proxy=http://10.0.2.2:20171"));
+        let (args, script) = guest_network(&VmBackend::Firecracker, local);
+        assert!(
+            args.last().unwrap().ends_with(":127.0.0.1:20171")
+                && script.contains("https_proxy=http://127.0.0.1:")
+        );
+        let secret = Route::Proxy("http://user:pass@localhost:8080".parse().unwrap());
+        let (args, script) = guest_network(&VmBackend::Qemu, secret);
+        assert!(args.is_empty() && !script.contains("pass") && script.contains("127.0.0.1:0"));
+        assert!(guest_network(&VmBackend::Qemu, Route::Direct)
+            .1
+            .starts_with("unset "));
     }
 
     #[test]

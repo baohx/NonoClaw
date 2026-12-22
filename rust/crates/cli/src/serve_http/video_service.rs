@@ -569,7 +569,7 @@ async fn run_task(state: Arc<AppState>, mut task: VideoTask) {
     );
     loop {
         tokio::time::sleep(Duration::from_secs(5)).await;
-        let response = client
+        let response = reqwest_client()
             .get(&query_url)
             .header("Authorization", format!("Bearer {}", profile.api_key))
             .timeout(ARK_TIMEOUT)
@@ -604,7 +604,7 @@ async fn run_task(state: Arc<AppState>, mut task: VideoTask) {
                     .and_then(|u| u.as_str())
                     .map(str::to_string);
                 if let Some(url) = url {
-                    task.file = persist_mp4(&state, &cwd, &task.id, &url, &client).await;
+                    task.file = persist_mp4(&state, &cwd, &task.id, &url, &reqwest_client()).await;
                 }
                 let _ = append_ledger(&cwd, &task);
                 return;
@@ -684,8 +684,10 @@ async fn persist_mp4(
     None
 }
 
-fn reqwest_client() -> reqwest::Client {
-    reqwest::Client::builder().build().unwrap_or_default()
+fn reqwest_client() -> Arc<reqwest::Client> {
+    static HTTP: std::sync::LazyLock<nonoclaw_api::network::RoutedClient> =
+        std::sync::LazyLock::new(|| nonoclaw_api::network::RoutedClient::new(|b| b));
+    HTTP.current()
 }
 
 /// GET /api/video/tasks — ledger view; refreshes in-flight remote statuses.

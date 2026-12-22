@@ -192,6 +192,7 @@ impl Tool for BashTool {
             cmd.arg(arg).arg(command);
             cmd
         };
+        nonoclaw_api::network::configure_command(&mut cmd);
         // Close stdin so interactive commands (sudo, ssh, passwd, etc.)
         // fail-fast with EOF instead of hanging until the timeout. The agent
         // should use non-interactive flags (-n, --yes, --non-interactive) or

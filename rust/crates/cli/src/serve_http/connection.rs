@@ -1410,14 +1410,18 @@ async fn handle_ws(
     let tx_ping = Arc::clone(&tx);
     let ping_handle = tokio::spawn(async move {
         let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(8));
+        let mut updates = nonoclaw_engine::proxy_updates();
         interval.tick().await; // skip immediate first tick
         loop {
-            interval.tick().await;
-            let mut guard = tx_ping.lock().await;
-            if guard
-                .send(WsMessage::Text(r#"{"type":"ping"}"#.to_string()))
-                .await
-                .is_err()
+            let frame = tokio::select! {
+                _ = interval.tick() => r#"{"type":"ping"}"#.to_string(),
+                changed = updates.changed() => {
+                    if changed.is_err() { break; }
+                    let proxy = updates.borrow_and_update().clone();
+                    serde_json::json!({"type":"proxy_status","proxy":proxy}).to_string()
+                }
+            };
+            if tx_ping.lock().await.send(WsMessage::Text(frame)).await.is_err()
             {
                 break;
             }
@@ -1715,16 +1719,15 @@ async fn handle_ws(
                 // provider and every configured video model.
                 // Bounded: a hung OCR/video endpoint must not park the
                 // startup probe task forever (bead 5d7827fa).
-                let http = reqwest::Client::builder()
-                    .connect_timeout(std::time::Duration::from_secs(10))
-                    .timeout(std::time::Duration::from_secs(30))
-                    .build()
-                    .unwrap_or_else(|_| reqwest::Client::new());
+                let http = nonoclaw_api::network::RoutedClient::new(|b| {
+                    b.connect_timeout(std::time::Duration::from_secs(10))
+                        .timeout(std::time::Duration::from_secs(30))
+                });
                 if let Some(doc) = config
                     .doc_model()
                     .filter(|d| d.provider == "baidu_unlimited")
                 {
-                    let http = http.clone();
+                    let http = http.current();
                     tasks.spawn(async move {
                         let (ok, latency_ms, error) = probe_baidu_ocr(&http, &doc).await;
                         super::protocol::ModelHealthEntry {
@@ -1736,7 +1739,7 @@ async fn handle_ws(
                     });
                 }
                 for video in config.video_models() {
-                    let http = http.clone();
+                    let http = http.current();
                     tasks.spawn(async move {
                         let (ok, latency_ms, error) =
                             probe_video_model(&http, &video.base_url, &video.api_key).await;

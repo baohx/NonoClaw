@@ -15,7 +15,7 @@ import time
 ROOT = Path.cwd()
 SKIP = {".git", "release", ".nonoclaw", "node_modules", "target", ".cache", "coverage", ".next", ".code-review-graph"}
 DEADLINE = time.monotonic() + 155
-ENV = {k: os.environ[k] for k in ("HOME", "PATH", "LANG") if k in os.environ}
+ENV = {k: os.environ[k] for k in ("HOME", "PATH", "LANG", "http_proxy", "https_proxy", "all_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY") if k in os.environ}
 ENV.update(ELECTRON_SKIP_BINARY_DOWNLOAD="1", NPM_CONFIG_USERCONFIG="/dev/null",
            CARGO_HTTP_TIMEOUT="15", CARGO_NET_RETRY="1",
            CARGO_NET_GIT_FETCH_WITH_CLI="true", GIT_ALLOW_PROTOCOL="")

@@ -61,6 +61,10 @@ function resetStore(): void {
   const info = { cwd: "/one", git: { source: "vm", state: "ready", head: sha } } as ProjectInfo;
   store().setFileTree("/one", []);
   store().setProjectInfo(info);
+  const previousGit = store().projectInfo?.git;
+  const proxy = { mode: "auto", active: false, endpoint: "localhost:20171", probe: "failed", message: "直连" };
+  dispatchServerMessage({ type: "proxy_status", proxy });
+  assert(store().projectInfo?.proxy.probe === "failed" && store().projectInfo?.git === previousGit, "live proxy updates preserve project data");
   dispatchServerMessage({ type: "git_status", cwd: "/two", git: { ...info.git!, head: "stale" } });
   assert(store().projectInfo?.git?.head === sha, "ignore Git updates for other projects");
   dispatchServerMessage({ type: "git_status", cwd: "/one", git: { ...info.git!, branch: "guest-only" } });

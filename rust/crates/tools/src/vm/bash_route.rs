@@ -54,7 +54,7 @@ pub async fn maybe_run_in_vm(
     let translated = translate_to_workspace(command, &cwd.to_string_lossy(), &workdir);
     let dir = shell_quote(&workdir);
     let script = format!("cd {dir} || exit 1\n[ \"$(pwd -P)\" = {dir} ] || exit 1\n{translated}");
-    let run = ssh::exec(cwd, &inst, &script, timeout_secs);
+    let run = ssh::exec_network(cwd, &inst, &script, timeout_secs);
     let result = tokio::select! {
         r = run => r,
         _ = cancel.cancelled() => return Some(Err(Error::Cancelled)),
