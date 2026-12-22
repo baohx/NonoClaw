@@ -194,6 +194,7 @@ async fn cloud_github_vm() -> Result<()> {
     let policy = Cloud::load()?;
     ensure!(policy
         .check_action(&Action::Push {
+            first: false,
             remote: "https://github.com/Org/Example.git".into(),
             branch: "main".into(),
             sha: "1".repeat(40),

@@ -483,7 +483,7 @@ pub async fn prewarm_default(cwd: &Path) {
                 if super::backend::load_vm_settings().workspace_mode.as_deref()
                     == Some("isolated") =>
             {
-                super::align::run(cwd, &inst).await;
+                super::align::run(cwd, &inst, false).await;
             }
             Err(error) => tracing::warn!(%error,"VM prewarm failed"),
             _ => {}

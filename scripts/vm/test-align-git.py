@@ -48,6 +48,56 @@ class AlignTest(unittest.TestCase):
         self.assertNotIn("backup", self.align(send_pack=False))
         self.assertEqual(self.git("show", ":a"), "unsaved")
 
+    def test_cursor_origin_is_local_only_and_provider_scoped(self):
+        cursor = "https://origin.cursor.com/Org/Project.git"
+        self.align(origin=cursor)
+        self.assertEqual(self.git("remote", "get-url", "origin"), cursor)
+        self.align(send_pack=False, origin=cursor.removesuffix(".git"))
+        for other in ["https://github.com/Org/Project.git", cursor.lower(),
+                      cursor.replace("https://", "https://token@"), cursor + "?secret",
+                      cursor.replace("cursor.com/", "cursor.com.invalid/")]:
+            self.align(ok=False, send_pack=False, origin=other)
+        self.git("config", "remote.origin.pushurl", "git@github.com:Org/Project.git")
+        self.align(ok=False, send_pack=False, origin=cursor)
+
+    def test_only_clean_tracked_docs_can_seed_an_absent_directory(self):
+        root = self.host / ".nonoclaw"
+        docs = ["NONOCLAW.md", "artifacts/f1-add/plan.md"]
+        for name in docs + ["local.md"]:
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"content\n\n")
+        self.git("add", ".", host=True)
+        self.git("commit", "-qm", "tracked docs", host=True)
+        self.align(documents=docs)
+        target = self.guest / ".nonoclaw"
+        for name in docs:
+            self.assertEqual((target / name).read_bytes(), b"content\n\n")
+        self.assertFalse((target / "local.md").exists())
+        (target / docs[0]).write_text("VM edit")
+        (target / docs[1]).unlink()
+        self.align(send_pack=False, documents=docs)
+        self.assertEqual((target / docs[0]).read_text(), "VM edit")
+        self.assertFalse((target / docs[1]).exists())
+
+    def test_existing_repo_repairs_only_on_request_and_preserves_staging(self):
+        root = self.host / ".nonoclaw"
+        root.mkdir()
+        (root / "NONOCLAW.md").write_text("original")
+        self.git("add", ".", host=True)
+        self.git("commit", "-qm", "docs", host=True)
+        self.align()
+        guest = self.guest / ".nonoclaw"
+        self.align(send_pack=False)
+        self.assertFalse(guest.exists())
+        self.align(ok=False, send_pack=False, documents=["../private"])
+        self.git("rm", "--cached", ".nonoclaw/NONOCLAW.md")
+        self.align(send_pack=False, documents=["NONOCLAW.md"])
+        self.assertFalse(guest.exists())
+        self.git("restore", "--staged", ".nonoclaw")
+        self.align(send_pack=False, documents=["NONOCLAW.md"])
+        self.assertEqual((guest / "NONOCLAW.md").read_text(), "original")
+
     def test_incremental_pack_requires_previous_history(self):
         self.git("commit", "--allow-empty", "-qm", "next", host=True)
         self.align(ok=False, history=b"HEAD\n^HEAD~1\n")

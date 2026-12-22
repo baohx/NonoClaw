@@ -3,6 +3,7 @@
 pub(super) enum Grant {
     Read,
     Push {
+        first: bool,
         branch: String,
         sha: String,
         ancestor: Option<String>,
@@ -25,6 +26,7 @@ pub(super) fn authorize(
         }
         ("POST", "/git-receive-pack") => {
             let Grant::Push {
+                first,
                 branch,
                 sha,
                 ancestor,
@@ -33,7 +35,7 @@ pub(super) fn authorize(
                 return None;
             };
             let (old, new) = update(body, branch)?;
-            if new != sha {
+            if new != sha || (*first && ancestor.is_some()) {
                 return None;
             }
             if old
@@ -165,6 +167,7 @@ mod tests {
 
     fn grant() -> Grant {
         Grant::Push {
+            first: false,
             branch: "test".into(),
             sha: SHA.into(),
             ancestor: None,
@@ -223,6 +226,7 @@ mod tests {
         let update = body.replacen(ZERO, &"b".repeat(40), 1);
         assert_eq!(post(&grant(), update.as_bytes()), None);
         let approved = Grant::Push {
+            first: false,
             branch: "test".into(),
             sha: SHA.into(),
             ancestor: Some("b".repeat(40)),

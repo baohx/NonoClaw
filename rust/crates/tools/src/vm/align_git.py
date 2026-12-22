@@ -22,25 +22,59 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def git(*args, data=None, stream=None, index=None, optional=False, error="无法验证 VM Git 状态"):
+def git(*args, data=None, stream=None, index=None, optional=False, output=None, error="无法验证 VM Git 状态"):
     env = ENV if index is None else dict(ENV, GIT_INDEX_FILE=str(index.absolute()))
     result = subprocess.run(
         ["git", "--literal-pathspecs", "-c", "core.hooksPath=/dev/null",
          "-c", "core.fsmonitor=false", *args],
         input=data, stdin=stream if data is None else None,
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=90, env=env)
+        stdout=output if output is not None else subprocess.PIPE,
+        stderr=subprocess.DEVNULL, timeout=90, env=env)
     if optional and result.returncode == 1:
         return b""
     require(result.returncode == 0, error)
-    return result.stdout.rstrip(b"\n")
+    return result.stdout.rstrip(b"\n") if output is None else b""
 
 
 def repository(url):
-    match = re.fullmatch(r"(?:https://github\.com/|git@github\.com:)"
-                         r"([A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100})", url)
-    require(match and match[1].removesuffix(".git").split("/")[1] not in ("", ".", ".."),
-            "仅支持不含凭据的 GitHub 仓库地址")
-    return match[1].removesuffix(".git").lower()
+    cursor = url.startswith("https://origin.cursor.com/")
+    prefix = r"https://origin\.cursor\.com/" if cursor else r"(?:https://github\.com/|git@github\.com:)"
+    owner = r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}" if cursor else r"[A-Za-z0-9][A-Za-z0-9-]{0,38}"
+    match = re.fullmatch(prefix + f"({owner})/" + r"([A-Za-z0-9_.-]{1,100})", url.removesuffix(".git"))
+    require(match and match[2] not in (".", ".."),
+            "仅支持不含凭据的 GitHub 或 Cursor Origin 仓库地址")
+    slug = match[1] + "/" + match[2]
+    return ("origin.cursor.com", slug) if cursor else ("github.com", slug.lower())
+
+
+def restore_documents(request, result):
+    # Publish only an entirely absent directory. Never overlay VM edits or
+    # staged changes, run checkout filters, or copy the host's private state.
+    docs = request.get("documents")
+    if not docs or os.path.lexists(".nonoclaw"):
+        return result
+    head = request["head"]
+    if git("diff", "--cached", "--name-only", "--no-ext-diff", "--no-textconv",
+           head, "--", ".nonoclaw"):
+        return result
+    with tempfile.TemporaryDirectory(dir=GIT) as tmp:
+        folder = Path(tmp) / "documents"
+        for relative in docs:
+            require(re.fullmatch(r"NONOCLAW\.md|artifacts/[A-Za-z0-9][A-Za-z0-9_-]*/(?:intent|plan|spec)\.md",
+                                 relative), "无效的项目文档路径")
+            path = ".nonoclaw/" + relative
+            entry = git("ls-tree", "-z", head, "--", path)
+            require(entry.startswith(b"100644 blob "), "项目文档不是普通文件")
+            oid = entry.split(b"\t", 1)[0].split()[2].decode()
+            dest = folder / relative
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with dest.open("xb") as stream:
+                git("cat-file", "blob", oid, output=stream, error="无法读取项目文档")
+        if ctypes.CDLL(None).renameat2(-100, os.fsencode(folder), -100, b".nonoclaw", 1) == 0:
+            result["message"] += f"，已补齐 {len(docs)} 份已跟踪的项目文档"
+        else:
+            require(os.path.lexists(".nonoclaw"), "无法写入项目文档，请检查 VM 工作区")
+    return result
 
 
 def ref_tip(ref):
@@ -193,7 +227,7 @@ def align(request, pack):
             rename = ctypes.CDLL(None).renameat2
             require(rename(-100, os.fsencode(Path(sibling) / GIT), -100, b".git", 1) == 0,
                     "无法发布 VM 仓库，请检查是否已有 .git")
-        return dict(ok=True, message=f"已导入 {branch} · {head[:10]}，保留现有工作文件")
+        return restore_documents(request, dict(ok=True, message=f"已导入 {branch} · {head[:10]}，保留现有工作文件"))
     check_repo(origin, target)
     index_lock = GIT / "index.lock"
     with index_lock.open("x"):
@@ -206,7 +240,7 @@ def align(request, pack):
                     "VM 提交或分支已变化，请重新对齐")
             tip = ref_tip(target)
             if old_ref == target and old == head:
-                return dict(ok=True, message=f"Git 已对齐 {branch} · {head[:10]}")
+                return restore_documents(request, dict(ok=True, message=f"Git 已对齐 {branch} · {head[:10]}"))
             import_pack(pack, head)
             return align_existing(request, old_ref, old, target, tip, head)
         finally:
