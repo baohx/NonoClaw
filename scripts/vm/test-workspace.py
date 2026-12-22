@@ -44,6 +44,9 @@ class WorkspaceTest(unittest.TestCase):
         (config / "APPEND_SYSTEM.md").write_text("append")
         self.assertEqual(self.call("instructions", "", limit=0)["files"],
                          {"SYSTEM.md": "override", "APPEND_SYSTEM.md": "append"})
+        for index in range(65):
+            (rules / f"{index}.md").write_text("x")
+        self.assertEqual(len(self.call("instructions", "", limit=512)["files"]), 66)
         self.call("instructions", "", native=False, limit=8, ok=False)
 
     def test_guest_only_files_and_stale_edits(self):

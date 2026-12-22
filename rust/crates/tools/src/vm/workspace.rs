@@ -227,11 +227,25 @@ pub async fn native_instructions(
     if cancel.is_cancelled() {
         return Err(Error::Cancelled);
     }
-    let (inst, _guard) = tokio::select! {
+    let _transfer = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(Error::Cancelled),
-        result = prepare(cwd, "default", true) => result?,
+        guard = TRANSFER.lock() => guard,
     };
+    let inst = {
+        let _lifecycle = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(Error::Cancelled),
+            guard = backend::VM_LIFECYCLE_LOCK.lock() => guard,
+        };
+        // Once startup begins, finish the transition before releasing its locks.
+        super::tools::ready_instance_locked(cwd, "default")
+            .await
+            .map_err(unavailable)?
+    };
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
     let root = workspace_root(cwd);
     let request = serde_json::json!({"version":1, "op":"instructions","native":true,
         "root":root,"path":root,"relative":"","limit":limit.saturating_mul(4)});

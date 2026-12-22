@@ -563,6 +563,13 @@ pub async fn ready_instance(cwd: &Path, name: &str) -> std::result::Result<VmIns
         return Err("invalid VM name".into());
     }
     let _guard = VM_LIFECYCLE_LOCK.lock().await;
+    ready_instance_locked(cwd, name).await
+}
+
+pub(super) async fn ready_instance_locked(
+    cwd: &Path,
+    name: &str,
+) -> std::result::Result<VmInstance, String> {
     if name == "default" && super::backend::vm_mode_for(cwd) {
         return ensure_locked(cwd, name, None)
             .await

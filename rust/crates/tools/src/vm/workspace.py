@@ -95,6 +95,7 @@ def instructions(q):
     check(q.get("native") and q["relative"] == "", "requires native root")
     remaining = min(max(0, int(q["limit"])), 512 * 1024)
     files = {}
+    overrides = {}
 
     def collect(parent, name, prefix=""):
         nonlocal remaining
@@ -122,6 +123,7 @@ def instructions(q):
                 for name in ("SYSTEM.md", "APPEND_SYSTEM.md"):
                     remaining = 128 * 1024
                     collect(config, name)
+                overrides, files = files, {}
                 remaining = project_budget
                 for name in ("NONOCLAW.md", "NONOCLAW.local.md"):
                     collect(config, name)
@@ -131,7 +133,7 @@ def instructions(q):
                             collect(rules, name, "rules/")
         except (FileNotFoundError, NotADirectoryError):
             pass
-    return dict(ok=True, files=files)
+    return dict(ok=True, files={**overrides, **files})
 
 
 def run(q):
