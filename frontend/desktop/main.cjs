@@ -274,6 +274,25 @@ function resolveNonoclawBin() {
 // Server lifecycle
 // ---------------------------------------------------------------------------
 let serverProc = null;
+let mobileTunnel;
+
+// Check that the public WebSocket reaches this exact backend. The probe
+// returns a non-secret instance ID and never sees a session or access token.
+function reachesBackend(origin, id, signal) {
+  return new Promise(resolve => {
+    const socket = new WebSocket(origin.replace(/^http/, "ws") + "/api/mobile/probe");
+    const cancel = () => finish(false);
+    function finish(ok) {
+      signal.removeEventListener("abort", cancel);
+      socket.onmessage = socket.onclose = socket.onerror = null;
+      resolve(ok);
+      socket.close();
+    }
+    signal.addEventListener("abort", cancel, { once: true });
+    socket.onmessage = event => finish(event.data === id);
+    socket.onclose = socket.onerror = cancel;
+  });
+}
 let lastBackendExit = null;
 let mainWindow;
 let guardQuit;
@@ -336,11 +355,34 @@ function startServer(port) {
     const seeded = fs.existsSync(path.join(home, "settings.json"));
     console.log(`[desktop] settings.json seeded=${seeded}`);
   }
+  const probeId = crypto.randomUUID();
   serverProc = spawn(bin, ["--serve-http", `127.0.0.1:${port}`, "--no-open"], {
     cwd,
-    env: { ...env, NONOCLAW_DESKTOP_PIPE: "1" },
+    env: { ...env, NONOCLAW_DESKTOP_PIPE: "1", NONOCLAW_DESKTOP_PROBE: probeId },
     stdio: ["pipe", "pipe", "pipe"],
   });
+
+  const target = `http://127.0.0.1:${port}`;
+  const control = require("./mobile-tunnel.cjs").createMobileTunnel({
+    target, env, probe: (origin, signal) => reachesBackend(origin, probeId, signal),
+  });
+  // Older or overridden binaries may still allow anonymous REST on loopback.
+  // Never expose them. Check once, after the listener starts serving.
+  let generation = 0;
+  mobileTunnel = async action => {
+    if (action === "status") return control(action);
+    const ticket = ++generation;
+    if (action === "stop") return control("stop");
+    if (action === "restart") control("stop");
+    const ok = await reachesBackend(target, probeId, AbortSignal.timeout(4000)).catch(() => false);
+    if (ticket !== generation) return control("status");
+    if (!ok || !serverProc) {
+      control("stop");
+      return { state: "error", message: "本机服务验证失败，请检查桌面端与后端版本后重连。" };
+    }
+    return control("start");
+  };
+  app.once("will-quit", () => mobileTunnel("stop"));
 
   const forward = (buf) => process.stderr.write(`[nonoclaw] ${buf}`);
   serverProc.stdout.on("data", forward);
@@ -352,6 +394,7 @@ function startServer(port) {
     console.log(`[desktop] nonoclaw exited code=${code} signal=${signal}`);
     lastBackendExit = { code, signal, stderr: backendErrChunks.join("").slice(-4000) };
     serverProc = null;
+    void mobileTunnel("stop");
   });
   guardQuit = require("./quit.cjs")(serverProc, require("electron"), () => mainWindow);
   return serverProc;
@@ -471,6 +514,14 @@ function createWindow(url) {
   const appOrigin = new URL(url).origin;
   const env = PORTABLE_ROOT ? portableBackendEnv(resolvePortableHome()) : backendEnv();
   const configHome = env.NONOCLAW_HOME || path.join(env.HOME || app.getPath("home"), ".nonoclaw");
+  win.webContents.ipc.handle("mobile-tunnel", (event, action) => {
+    if (!event.senderFrame || event.senderFrame !== win.webContents.mainFrame ||
+        new URL(event.senderFrame.url).origin !== appOrigin ||
+        !["start", "status", "restart", "stop"].includes(action)) {
+      throw Error("无效的手机访问请求");
+    }
+    return mobileTunnel(action);
+  });
   mainWindow = win;
   win.once("closed", () => { mainWindow = null; });
   if (process.platform !== "darwin") win.on("close", event => guardQuit(event, true));

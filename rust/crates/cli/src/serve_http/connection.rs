@@ -756,7 +756,13 @@ pub async fn serve(
 
     let auth_token = Uuid::new_v4().to_string().replace('-', "");
     let local_ws_ticket = Uuid::new_v4().to_string().replace('-', "");
-    let require_auth = listener_requires_auth(addr, tunnel, public_url.as_deref());
+    // Desktop may publish this listener after startup. Protect legacy REST
+    // routes from the first request, even while the tunnel is still closed.
+    let desktop_probe = std::env::var("NONOCLAW_DESKTOP_PROBE")
+        .ok()
+        .filter(|id| Uuid::parse_str(id).is_ok());
+    let require_auth =
+        desktop_probe.is_some() || listener_requires_auth(addr, tunnel, public_url.as_deref());
     if open_browser {
         if let Ok(local) = listener.local_addr() {
             let url = browser_url(local, require_auth, &auth_token);
@@ -962,6 +968,29 @@ pub async fn serve(
         .route("/manifest.json", get(super::static_service::serve_manifest))
         .route("/sw.js", get(super::static_service::serve_sw))
         .with_state(Arc::clone(&state));
+
+    // A separate handshake checks WebSocket forwarding without a credential
+    // or opening a chat session. This identifier grants no access.
+    let app = if let Some(id) = desktop_probe {
+        app.route(
+            "/api/mobile/probe",
+            get(move |ws: WebSocketUpgrade| async move {
+                ws.max_message_size(128)
+                    .on_upgrade(move |mut socket| async move {
+                        // Let the client close first so proxies finish delivering the frame.
+                        if socket.send(WsMessage::Text(id)).await.is_ok() {
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_secs(10),
+                                socket.recv(),
+                            )
+                            .await;
+                        }
+                    })
+            }),
+        )
+    } else {
+        app
+    };
 
     // Optionally serve the built frontend from frontend/dist/.
     let app = if let Some(fe_dir) = super::static_service::frontend_dir() {

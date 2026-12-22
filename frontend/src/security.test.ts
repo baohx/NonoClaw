@@ -3,6 +3,7 @@ import {
   clearMobileAccessToken,
   getBrowserAccessToken,
   getMobileAccessToken,
+  mobileAccessUrl,
   sanitizeBrowserText,
   sanitizeBrowserValue,
   sanitizeMediaAttachment,
@@ -70,6 +71,14 @@ check(
   getBrowserAccessToken("?token=launch-token") === "launch-token",
   "an explicit launch token must take precedence over the runtime token",
 );
+for (const origin of ["http://127.0.0.1:8799", "http://localhost", "http://[::1]", "file:///bad", "invalid"]) {
+  check(!mobileAccessUrl(origin, "session"), "unusable origins must never receive the QR token");
+}
+check(mobileAccessUrl("http://192.168.1.2:8123", "") ===
+  "http://192.168.1.2:8123/?token=0123456789abcdef0123456789abcdef", "preserve LAN sharing");
+check(mobileAccessUrl("https://hello.trycloudflare.com/?token=old", "a&b") ===
+  "https://hello.trycloudflare.com/?token=0123456789abcdef0123456789abcdef&session=a%26b",
+  "use one current credential and the selected session");
 check(!setMobileAccessToken("Bearer unsafe token"), "unsafe mobile token format must be rejected");
 check(getMobileAccessToken() === "", "rejected credentials must clear the vault");
 clearMobileAccessToken();
@@ -92,3 +101,4 @@ check(
   sanitizeBrowserText("provider failed with Bearer token") === "[REDACTED]",
   "re-enabling must restore redaction",
 );
+check(!mobileAccessUrl("https://hello.trycloudflare.com", "abc"), "never share without a credential");
