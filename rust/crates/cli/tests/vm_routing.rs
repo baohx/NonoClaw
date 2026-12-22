@@ -12,16 +12,27 @@ fn unavailable_guest_never_runs_shell_or_writes_on_host() {
     let physical_root = root.path().canonicalize().unwrap();
     let home = physical_root.join(".nonoclaw");
     let project = physical_root.join("project");
+    let native = home.join("native-workspaces/app");
+    let storage = home.join("native-vms/app");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&native).unwrap();
+    std::fs::create_dir_all(&storage).unwrap();
+    std::fs::write(
+        storage.join("workspace.json"),
+        r#"{"state":"initializing","source":"","branch":""}"#,
+    )
+    .unwrap();
     let project_settings = project.join(".nonoclaw/settings.json");
     std::fs::create_dir_all(project_settings.parent().unwrap()).unwrap();
     std::fs::write(&project_settings, r#"{"vm":{"defaultExecution":"host"}}"#).unwrap();
-    for (global, explicit, mode) in [
-        ("vm", None, "vm"),
-        ("host", Some("vm"), "vm"),
-        ("vm", Some("host"), "host"),
-        ("host", None, "host"),
+    for (project, global, explicit, mode) in [
+        (&project, "vm", None, "vm"),
+        (&project, "host", Some("vm"), "vm"),
+        (&project, "vm", Some("host"), "host"),
+        (&project, "host", None, "host"),
+        (&native, "host", None, "vm"),
+        (&native, "vm", Some("host"), "vm"),
     ] {
         let settings =
             json!({"vm":{"defaultExecution":global, "backend":"qemu","workspaceMode":"isolated"}});
@@ -34,7 +45,7 @@ fn unavailable_guest_never_runs_shell_or_writes_on_host() {
         }
         let mut child = command
             .arg("--mcp-serve")
-            .current_dir(&project)
+            .current_dir(project)
             .env("HOME", &physical_root)
             .env("NONOCLAW_HOME", &home)
             .env("NONOCLAW_VM_DIR", physical_root.join("missing"))
@@ -65,7 +76,7 @@ fn unavailable_guest_never_runs_shell_or_writes_on_host() {
             let reply: Value = serde_json::from_str(line).unwrap();
             assert_eq!(reply["result"]["isError"], mode == "vm", "{line}");
             if mode == "vm" {
-                assert!(line.contains("copy rootfs"), "{line}");
+                assert!(line.contains("未找到 VM 基础镜像"), "{line}");
             }
         }
         for marker in ["shell-marker", "write-marker"] {
