@@ -214,6 +214,17 @@ pub fn project_path(cwd: &Path, raw: &str) -> Result<String> {
     )
 }
 
+async fn instruction_lock<'a>(
+    lock: &'a tokio::sync::Mutex<()>,
+    cancel: &CancellationToken,
+) -> Result<tokio::sync::MutexGuard<'a, ()>> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(Error::Cancelled),
+        guard = lock.lock() => Ok(guard),
+    }
+}
+
 /// Fetch project guidance only from the active guest. Never fall back to
 /// files left in the old checkout after migration.
 pub async fn native_instructions(
@@ -224,20 +235,9 @@ pub async fn native_instructions(
     if !backend::is_native(cwd) {
         return Err(unavailable("requires native workspace"));
     }
-    if cancel.is_cancelled() {
-        return Err(Error::Cancelled);
-    }
-    let _transfer = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return Err(Error::Cancelled),
-        guard = TRANSFER.lock() => guard,
-    };
+    let _transfer = instruction_lock(&TRANSFER, cancel).await?;
     let inst = {
-        let _lifecycle = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(Error::Cancelled),
-            guard = backend::VM_LIFECYCLE_LOCK.lock() => guard,
-        };
+        let _lifecycle = instruction_lock(&backend::VM_LIFECYCLE_LOCK, cancel).await?;
         // Once startup begins, finish the transition before releasing its locks.
         super::tools::ready_instance_locked(cwd, "default")
             .await
@@ -395,12 +395,9 @@ mod tests {
 
     #[tokio::test]
     async fn native_rules_cancel_while_waiting_for_transfer() {
-        let cwd = nonoclaw_core::nonoclaw_data_dir()
-            .unwrap()
-            .join("native-workspaces/testcancel");
         let _guard = TRANSFER.lock().await;
         let cancel = CancellationToken::new();
-        let load = native_instructions(&cwd, 0, &cancel);
+        let load = instruction_lock(&TRANSFER, &cancel);
         tokio::pin!(load);
         tokio::select! {
             biased;
