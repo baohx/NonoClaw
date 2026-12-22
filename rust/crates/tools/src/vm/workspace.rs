@@ -214,6 +214,28 @@ pub fn project_path(cwd: &Path, raw: &str) -> Result<String> {
     )
 }
 
+/// Fetch project guidance only from the active guest. Never fall back to
+/// files left in the old checkout after migration.
+pub async fn native_instructions(
+    cwd: &Path,
+    limit: usize,
+    cancel: &CancellationToken,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    if !backend::is_native(cwd) {
+        return Err(unavailable("requires native workspace"));
+    }
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    let (inst, _guard) = prepare(cwd, "default", true).await?;
+    let root = workspace_root(cwd);
+    let request = serde_json::json!({"version":1, "op":"instructions","native":true,
+        "root":root,"path":root,"relative":"","limit":limit.saturating_mul(4)});
+    let response = execute(cwd, &inst, &request, cancel).await?;
+    serde_json::from_value(response["files"].clone())
+        .map_err(|_| unavailable("failed to load VM project rules"))
+}
+
 pub async fn run(
     cwd: &Path,
     mut request: Value,

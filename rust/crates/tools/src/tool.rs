@@ -266,6 +266,11 @@ pub struct ToolDefinition {
 /// are required.
 #[async_trait]
 pub trait Tool: Send + Sync {
+    /// A host-local integration must not become a second execution environment.
+    fn requires_host_process(&self) -> bool {
+        false
+    }
+
     /// Primary tool name (e.g. `"Read"`). Borrows from `self` so dynamically
     /// named tools (MCP) can return a composed name.
     fn name(&self) -> &str;

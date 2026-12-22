@@ -30,6 +30,18 @@ class WorkspaceTest(unittest.TestCase):
         self.assertEqual(value["ok"], ok, value.get("error"))
         return value
 
+    def test_native_instructions_are_bounded_and_guest_only(self):
+        config = self.root / ".nonoclaw"
+        rules = config / "rules"
+        rules.mkdir(parents=True)
+        (config / "NONOCLAW.md").write_text("guest")
+        (rules / "safe.md").write_text("abcdef")
+        (rules / "link.md").symlink_to(config / "NONOCLAW.md")
+        (config / "settings.json").write_text("private")
+        result = self.call("instructions", "", limit=8)
+        self.assertEqual(result["files"], {"NONOCLAW.md": "guest", "rules/safe.md": "abc"})
+        self.call("instructions", "", native=False, limit=8, ok=False)
+
     def test_guest_only_files_and_stale_edits(self):
         relative = "src/文档.txt"
         path = self.root / relative

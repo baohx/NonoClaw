@@ -248,13 +248,18 @@ impl ToolExecutor {
                 false,
                 "tool not found",
             ));
-            self.hooks
-                .post_tool_use(&call.name, &call.input, false)
-                .await;
+            // A stale native tool call must not trigger host command hooks.
+            if !self.registry.is_native_workspace() {
+                self.hooks.post_tool_use(&call.name, &call.input, false).await;
+            }
             return ToolExecutionResult {
                 id: call.id.clone(),
                 name: call.name.clone(),
-                content: format!("Unknown tool: {}", call.name),
+                content: if self.registry.is_native_workspace() {
+                    "Unavailable in this VM. Use Bash for commands, project tools for files and VmBrowser or VmDesktop for UI.".into()
+                } else {
+                    format!("Unknown tool: {}", call.name)
+                },
                 is_error: true,
                 task_changes: Vec::new(),
                 metadata: None,

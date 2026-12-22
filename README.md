@@ -99,6 +99,8 @@ Select the project at the bottom of the sidebar and choose **New project** (新�
 
 VM-native mode checks out the repository inside the guest. It skips host alignment, dependency synchronization and file mirroring. Click a file to open it in the VM desktop terminal editor. Removing a project from the list preserves its disk. To restore the entry, add the existing `~/.nonoclaw/native-workspaces/<name>` directory. Back up the stopped VM before deleting any private data. Push commits regularly to preserve them outside the VM.
 
+In native mode the agent uses Bash in `/workspace/<project>` and reads project rules from the VM. Browser screenshots go to private temporary files in the guest. Host file transfers, VM lifecycle controls, duplicate shells, host stdio MCP and loopback MCP endpoints are hidden from the agent. Use the project panel for VM management.
+
 In VM mode, selecting a project starts its default VM. Switching projects or exiting the backend stops the previous guest while retaining its disk. Native instances live in `~/.nonoclaw/native-vms/<name>/default/`. Hybrid instances remain in `~/.nonoclaw/projects/<project-key>/vm/default/`. The VM Screen Viewer shows the guest desktop, including browser, terminal, and file manager when those apps are open. Browser and desktop tools can operate in that guest.
 
 ![Hybrid workspace synchronization](docs/assets/vm-workspace.svg)
@@ -215,6 +217,8 @@ Lean 默认只带 ToolSearch、Read、Edit、Bash、Grep、Glob，额外工具�
 | 本地 | 文件、命令和 Git 均在宿主机 | 无需运行 VM |
 
 **VM 原生**在 VM 内使用源码，不执行宿主机对齐、依赖同步或文件回传。点击文件可在 VM 桌面的终端编辑器中打开。新建原生项目默认存放在 `~/.nonoclaw/native-vms/<项目名>/default/`，请及时推送提交，并在停机后备份磁盘。从项目列表移除会保留磁盘，重新添加已有目录 `~/.nonoclaw/native-workspaces/<项目名>` 可恢复入口。
+
+原生模式下，智能体通过 Bash 在 `/workspace/<项目名>` 执行命令，从 VM 读取项目规则。浏览器截图保存在 VM 的临时目录中。智能体的工具列表不提供跨机文件传输、VM 生命周期管理、重复的命令入口、宿主机 stdio MCP 和回环地址 MCP。需要管理 VM 时请使用项目面板。
 
 **已有混合项目**可在本机打开左下角项目列表，点击当前项目旁的「迁移到 VM 原生」。保存文件并确认后，NonoClaw 会同步、关闭 VM 并复制系统盘，保留原项目路径、会话和原盘。请预留一份 VM 磁盘的空间。要恢复混合工作区，在同一位置选择「回滚到混合模式」。原生期间的提交和文件保留在独立归档盘中，不自动合入混合工作区。详见[迁移与回滚](VM-GIT.md#迁移与回滚)。
 

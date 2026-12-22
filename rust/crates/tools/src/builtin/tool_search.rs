@@ -117,7 +117,76 @@ mod tests {
         }
 
         assert!(activated_tools(scope).contains("DeferredTool"));
+
         assert!(!activated_tools(other_scope).contains("DeferredTool"));
+    }
+
+    #[tokio::test]
+    async fn native_discovery_and_dispatch_share_the_same_tools() {
+        let scope = "native-discovery-test";
+        let options = ToolOptions {
+            video_models: Default::default(),
+            model: "test".into(),
+            permission_mode: PermissionMode::Default,
+            is_non_interactive: true,
+            max_budget_usd: None,
+        };
+        let cancel = CancellationToken::new();
+        let context = ToolCtx {
+            cwd: Path::new("/tmp"),
+            options: &options,
+            cancel: &cancel,
+            tool_use_id: "tool-search-call",
+            task_scope: Some(scope),
+            subagent: None,
+            graph_runner: None,
+            question: None,
+            background_registry: None,
+            environment: &crate::environment::LocalEnvironment,
+            session_reader: None,
+        };
+
+        let (mut registry, _) = crate::register_all();
+        registry.register(std::sync::Arc::new(ToolSearchTool::new(
+            registry.search_entries(),
+        )));
+        let native = registry.native_workspace();
+        let search = native.find("ToolSearch").unwrap();
+        for name in ["VmFs", "VmExec", "Vm", "TaskStop", "TaskOutput"] {
+            assert!(registry.find(name).is_some());
+            assert!(native.find(name).is_none());
+            let result = search
+                .call(
+                    json!({"query":format!("select:{name}")}),
+                    &context,
+                    cancel.clone(),
+                )
+                .await
+                .unwrap();
+            assert!(result.data.contains("no tool named"));
+            assert!(!activated_tools(scope).contains(name));
+        }
+        let result = search
+            .call(json!({"query":"vm"}), &context, cancel.clone())
+            .await
+            .unwrap();
+        assert!(!result.data.contains("VmFs") && !result.data.contains("VmExec"));
+        let defs = native.definitions(None);
+        let bash = defs.iter().find(|d| d.name == "Bash").unwrap();
+        assert!(bash.description.contains("Linux VM"));
+        assert!(bash.input_schema["properties"]
+            .get("run_in_background")
+            .is_none());
+        assert!(defs
+            .iter()
+            .find(|d| d.name == "VmBrowser")
+            .unwrap()
+            .input_schema["properties"]
+            .get("vm")
+            .is_none());
+        assert!(registry.find("Bash").unwrap().input_schema()["properties"]
+            .get("run_in_background")
+            .is_some());
     }
 
     #[test]

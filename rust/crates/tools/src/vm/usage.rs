@@ -20,6 +20,18 @@ pub fn vm_usage_section() -> String {
     format!("{BEGIN}\n{BODY}{END}\n")
 }
 
+/// Keep user-authored notes while replacing the managed cross-mode instructions
+/// only in the native model context. Never rewrite the global file here.
+pub fn native_notes(text: &str) -> String {
+    if !text
+        .split_once(BEGIN)
+        .is_some_and(|(_, rest)| rest.contains(END))
+    {
+        return text.to_owned();
+    }
+    upsert_section(text, "Use Git in the project VM. Respect repository permissions. Confirm pushes and PR changes through the Git panel. Never request or copy credentials.\n")
+}
+
 /// Insert or replace the managed VM section in `data_dir/NONOCLAW.md`.
 /// Other text in the file is left in place. A second call with the same
 /// section does not rewrite the file.
@@ -65,6 +77,15 @@ fn upsert_section(existing: &str, section: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_notes_preserve_user_text_and_drop_mixed_mode_advice() {
+        let original = format!("before\n{}after", vm_usage_section());
+        let native = native_notes(&original);
+        assert!(native.starts_with("before") && native.ends_with("after"));
+        assert!(!native.contains("VmExec") && !native.contains("hybrid mode"));
+        assert_eq!(native_notes("user notes"), "user notes");
+    }
 
     #[test]
     fn ensure_writes_vm_usage_and_keeps_user_notes() {
