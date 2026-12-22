@@ -12,6 +12,7 @@ use tokio::{
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
     Inspect,
+    Align,
     Advanced {
         version: String,
         op: String,
@@ -172,10 +173,24 @@ async fn execute(cwd: &Path, action: Action, request_id: Option<String>) -> Resu
     let inst = backend::load_instance(cwd, "default")
         .filter(|i| backend::guest_ready_for_project(cwd, i))
         .context("当前项目的 VM 尚未就绪")?;
-    sync::reconcile(cwd, &inst)
-        .await
-        .map_err(|err| anyhow::anyhow!("同步尚未完成，已停止 Git 操作。{err}"))?;
-    let mut result = run(cwd, &inst, &action, request_id).await?;
+    let mut result = if matches!(action, Action::Align) {
+        let status = super::align::run(cwd, &inst).await;
+        let view = run(cwd, &inst, &Action::Inspect, None)
+            .await
+            .ok()
+            .and_then(|r| r.view);
+        Outcome {
+            ok: status.ok,
+            message: status.message,
+            view,
+            preview: None,
+        }
+    } else {
+        sync::reconcile(cwd, &inst)
+            .await
+            .map_err(|err| anyhow::anyhow!("同步尚未完成，已停止 Git 操作。{err}"))?;
+        run(cwd, &inst, &action, request_id).await?
+    };
     if result.ok && result.preview.is_none() {
         if let Some(view) = &result.view {
             if super::github::remember(cwd, &inst, &action, &view.remote).await {
@@ -198,9 +213,12 @@ async fn execute(cwd: &Path, action: Action, request_id: Option<String>) -> Resu
             }
         }
     }
-    #[cfg(unix)]
     if let Some(view) = result.view.as_mut() {
         if let Some(extra) = view.extra.as_object_mut() {
+            if let Some(status) = super::align::last(cwd) {
+                extra.insert("hostAlignment".into(), status);
+            }
+            #[cfg(unix)]
             extra.insert("githubApp".into(), super::github::panel_policy(cwd)?);
         }
     }
@@ -358,7 +376,17 @@ async fn run(
 }
 
 pub async fn apply(cwd: &Path, action: Action, request_id: Option<String>) -> Outcome {
-    match tokio::time::timeout(Duration::from_secs(300), execute(cwd, action, request_id)).await {
+    let seconds = if matches!(action, Action::Align | Action::Inspect) {
+        600
+    } else {
+        300
+    };
+    match tokio::time::timeout(
+        Duration::from_secs(seconds),
+        execute(cwd, action, request_id),
+    )
+    .await
+    {
         Ok(Ok(result)) => result,
         Ok(Err(error)) => Outcome::failed(&error.to_string()),
         Err(_) => Outcome::failed("操作超时，请先核对历史和远端状态，避免重复操作"),

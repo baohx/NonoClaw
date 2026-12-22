@@ -63,7 +63,7 @@ fn config(path: &Path, section: &str, key: &str) -> Option<String> {
     value
 }
 
-fn local(cwd: &Path, section: &str, key: &str) -> Option<String> {
+pub(super) fn local(cwd: &Path, section: &str, key: &str) -> Option<String> {
     let dir = cwd.join(".git");
     if !dir.symlink_metadata().ok()?.is_dir() {
         return None;

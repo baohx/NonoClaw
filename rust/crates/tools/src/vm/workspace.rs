@@ -45,6 +45,7 @@ pub(super) const SYNC_EXCLUDED_DIRS: &[&str] = &[
     ".cache",
     "coverage",
     ".next",
+    ".code-review-graph",
 ];
 
 pub(super) fn is_sync_excluded(name: &std::ffi::OsStr) -> bool {

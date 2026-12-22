@@ -33,6 +33,7 @@ reqwest = { workspace = true }
 axum = { workspace = true }
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+git2 = { version = "0.20.4", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 ring = "0.17"

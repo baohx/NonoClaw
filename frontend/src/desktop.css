@@ -200,8 +200,13 @@
 .vm-git header, .vm-git footer, .vm-git fieldset > div:not(.vm-git-files), .vm-git-file {
   display: flex; align-items: center; gap: 8px;
 }
+.vm-git header { flex-wrap: wrap; }
 .vm-git header strong { font-size: 17px; }
 .vm-git header span, .vm-git-file bdi { flex: 1; min-width: 0; }
+.vm-git header span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 520px) {
+  .vm-git header span { flex-basis: calc(100% - 90px); }
+}
 .vm-git span, .vm-git p { color: var(--muted); }
 .vm-git .vm-git-error { color: var(--rose); }
 .vm-git summary { cursor: pointer; }

@@ -1,0 +1,159 @@
+"""Exercise the guest alignment protocol with real temporary Git repositories."""
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+SCRIPT = (Path(__file__).resolve().parents[2] / "rust/crates/tools/src/vm/align_git.py").read_text()
+
+
+class AlignTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.host = Path(temp.name) / "host"
+        self.guest = Path(temp.name) / "guest"
+        self.host.mkdir()
+        self.guest.mkdir()
+        self.git("init", "-qb", "main", host=True)
+        for name in ["a", "b", "c"]:
+            (self.host / name).write_text("base")
+        self.git("add", ".", host=True)
+        self.git("commit", "-qm", "base", host=True)
+        self.base = self.git("rev-parse", "HEAD", host=True)
+
+    def git(self, *args, host=False):
+        return subprocess.check_output(["git", "-c", "user.name=Tester", "-c", "user.email=test@test",
+                                        *args], cwd=self.host if host else self.guest).decode().strip()
+
+    def align(self, ok=True, send_pack=True, history=b"HEAD\n", **args):
+        payload = dict(branch="main", head=self.git("rev-parse", "HEAD", host=True),
+                       origin="https://github.com/Org/Project.git")
+        pack = subprocess.check_output(["git", "pack-objects", "--revs", "--stdout"], cwd=self.host,
+                                       input=history) if send_pack else b""
+        payload.update(bytes=len(pack))
+        payload.update(args)
+        result = json.loads(subprocess.check_output(["python3", "-I", "-c", SCRIPT], cwd=self.guest,
+                                                   input=json.dumps(payload).encode() + b"\n" + pack))
+        self.assertEqual(result["ok"], ok, result)
+        return result
+
+    def test_create_and_repeat(self):
+        (self.guest / "a").write_text("unsaved")
+        self.align(expected_head="", expected_branch="")
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.base)
+        self.assertEqual(self.git("config", "remote.origin.url"), "https://github.com/Org/Project.git")
+        self.assertFalse((self.guest / "b").exists())
+        self.git("add", "a")
+        self.assertNotIn("backup", self.align(send_pack=False))
+        self.assertEqual(self.git("show", ":a"), "unsaved")
+
+    def test_incremental_pack_requires_previous_history(self):
+        self.git("commit", "--allow-empty", "-qm", "next", host=True)
+        self.align(ok=False, history=b"HEAD\n^HEAD~1\n")
+        self.assertFalse((self.guest / ".git").exists())
+        self.align(head=self.base, history=b"HEAD~1\n")
+        self.align(history=b"HEAD\n^HEAD~1\n")
+        self.assertEqual(self.git("rev-parse", "HEAD~1"), self.base)
+
+    def test_staged_conflict_and_untracked(self):
+        self.align()
+        (self.host / "a").write_text("host")
+        self.git("commit", "-qam", "host", host=True)
+        for name in ("a", "b"):
+            (self.guest / name).write_text("staged")
+        self.git("add", "a", "b")
+        self.git("rm", "-q", "c")
+        (self.guest / "a").write_text("host")
+        (self.guest / "b").write_text("unstaged")
+        (self.guest / "other").write_text("untouched")
+        before = (self.guest / ".git/index").read_bytes()
+        result = self.align(expected_head=self.base, expected_branch="main")
+        self.assertIn("1 个暂存冲突", result["message"])
+        stamp = result["backup"]
+        self.assertEqual((self.guest / ".git/nonoclaw-align" / stamp / "index").read_bytes(), before)
+        self.assertEqual(self.git("show", ":a"), "host")
+        self.assertEqual(self.git("show", ":b"), "staged")
+        self.assertEqual(self.git("diff", "--cached", "--name-only"), "b\nc")
+        self.assertEqual((self.guest / "b").read_text(), "unstaged")
+        self.assertEqual((self.guest / "other").read_text(), "untouched")
+        self.git("gc", "--prune=now")
+        self.assertEqual(self.git("show", f"refs/nonoclaw/align/{stamp}/index:a"), "staged")
+
+    def test_divergent_and_existing_target(self):
+        self.align()
+        self.git("commit", "--allow-empty", "-qm", "local")
+        target = self.git("rev-parse", "main")
+        self.git("switch", "-qc", "topic")
+        self.git("commit", "--allow-empty", "-qm", "topic")
+        topic = self.git("rev-parse", "HEAD")
+        self.git("commit", "--allow-empty", "-qm", "remote", host=True)
+        stamp = self.align()["backup"]
+        self.assertEqual(self.git("symbolic-ref", "--short", "HEAD"), "main")
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.git("rev-parse", "HEAD", host=True))
+        self.assertEqual(self.git("rev-parse", "topic"), topic)
+        self.assertEqual(self.git("rev-parse", f"nonoclaw-backup/{stamp}/current"), topic)
+        self.assertEqual(self.git("rev-parse", f"nonoclaw-backup/{stamp}/target"), target)
+
+    def test_unborn_then_branch_only_with_hooks_disabled(self):
+        self.git("init", "-qb", "unused")
+        (self.guest / "extra").write_text("local")
+        self.git("add", "extra")
+        hook = self.guest / ".git/hooks/reference-transaction"
+        hook.write_text("#!/bin/sh\ntouch called\nexit 1\n")
+        hook.chmod(0o755)
+        self.align(expected_branch="unused", expected_head="")
+        self.assertEqual(self.git("show", ":extra"), "local")
+        self.align(branch="topic", send_pack=False)
+        self.assertEqual(self.git("symbolic-ref", "--short", "HEAD"), "topic")
+        self.assertEqual(self.git("show", ":extra"), "local")
+        self.assertFalse((self.guest / "called").exists())
+
+    def test_reject_linked_metadata_and_unsupported_flags(self):
+        self.align()
+        index = self.guest / ".git/index"
+        saved = self.host / "outside"
+        index.rename(saved)
+        index.symlink_to(saved)
+        self.align(ok=False, branch="new")
+        index.unlink()
+        saved.rename(index)
+        self.git("update-index", "--split-index")
+        self.align(ok=False, branch="new")
+        self.git("update-index", "--no-split-index")
+        self.git("update-index", "--skip-worktree", "a")
+        self.align(ok=False, branch="new")
+        self.assertEqual(self.git("symbolic-ref", "--short", "HEAD"), "main")
+
+    def test_refuse_mismatches_and_busy_state(self):
+        self.align()
+        self.git("commit", "--allow-empty", "-qm", "host", host=True)
+        for args in [dict(origin="https://github.com/Other/Repo"), dict(expected_branch="topic"),
+                     dict(expected_head=""), dict(send_pack=False), dict(bytes=1)]:
+            self.align(ok=False, **args)
+        for item in ("index.lock", "MERGE_HEAD", "nonoclaw-integration.json"):
+            marker = self.guest / ".git" / item
+            marker.touch()
+            self.align(ok=False)
+            self.assertTrue(marker.exists())
+            marker.unlink()
+        self.git("worktree", "add", "-q", "-b", "other", "../other")
+        self.align(ok=False, branch="other")
+        self.assertEqual(self.git("rev-parse", "main"), self.base)
+        self.assertEqual(self.git("rev-parse", "other"), self.base)
+
+    def test_failed_ref_transaction_keeps_head_and_index(self):
+        self.align()
+        self.git("add", "-u")
+        before = (self.guest / ".git/index").read_bytes()
+        self.git("branch", "topic")
+        self.align(ok=False, branch="topic/child")
+        self.assertEqual(self.git("symbolic-ref", "--short", "HEAD"), "main")
+        self.assertEqual((self.guest / ".git/index").read_bytes(), before)
+        for lock in ("HEAD.lock", "index.lock"):
+            self.assertFalse((self.guest / ".git" / lock).exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

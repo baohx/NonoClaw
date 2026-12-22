@@ -47,6 +47,14 @@ def verify(home, binary, port):
     }))
     for name in ["gui", "both", "gone", "delconf", "reverse", "last", "safe", "removed", "legacy", "preflight", ".env"]:
         (project / name).write_text("base")
+    # Only the fixture uses host Git. Check automatic import without an origin
+    # and ensure the host's uncommitted work is not replaced by the Git tree.
+    subprocess.run(["git", "init", "-qb", "fixture"], cwd=project, check=True)
+    subprocess.run(["git", "add", "gui"], cwd=project, check=True)
+    subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                    "-c", "commit.gpgsign=false", "commit", "-qm", "base"], cwd=project, check=True)
+    expected = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=project, text=True).strip()
+    (project / "gui").write_text("pending")
     assets = os.environ.get("NONOCLAW_VM_DIR", str(Path.home() / ".nonoclaw/vm"))
     env = dict(os.environ, HOME=str(home), NONOCLAW_HOME=str(data),
                NONOCLAW_VM_DIR=assets, ANTHROPIC_API_KEY="test")
@@ -67,7 +75,15 @@ def verify(home, binary, port):
                 "root@127.0.0.1", "export DISPLAY=:99; cd /workspace/sync-test || exit 1; " + command
             ], text=True, timeout=20).strip()
 
-        assert guest("test ! -e .env && cat gui") == "base"
+        alignment = instance / "host-alignment.json"
+        wait(alignment.exists)
+        status = json.loads(alignment.read_text())
+        assert status["ok"] and status["head"] == expected and status["branch"] == "fixture", status
+        assert guest("git rev-parse HEAD") == expected
+        assert guest("git branch --show-current") == "fixture"
+        assert guest("test ! -e .env && cat gui") == "pending"
+        assert guest("git show HEAD:gui") == "base"
+        print("Automatic alignment preserved uncommitted work", flush=True)
         guest("nohup python3 -c " + shlex.quote(EDITOR) + " >/tmp/term.log 2>&1 </dev/null &")
         wait(lambda: guest("xdotool search --name VerifySync || true"))
         guest("w=$(xdotool search --name VerifySync | head -1); "

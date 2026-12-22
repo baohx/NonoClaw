@@ -7,7 +7,7 @@ import type { GitAction, GitInfo, GitResult } from "../types";
 import { sanitizeBrowserText } from "../security";
 
 const actions = { create: "新建并切换", switch: "切换", advance: "快进", merge: "合并" };
-type Plan = { kind: keyof typeof actions; target: string };
+type Plan = { kind: keyof typeof actions; target: string } | { kind: "align" } | { kind: "push" };
 const label = (ref: string) => ref.replace(/^refs\/heads\//, "本地 · ").replace(/^refs\/remotes\//, "");
 
 type Props = {
@@ -18,8 +18,8 @@ type Props = {
 export default function VmGitManager({ git, onAction }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [result, setResult] = useState<GitResult | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [confirm, setConfirm] = useState(false);
+  const [pending, setPending] = useState<GitAction["kind"] | null>(null);
+  const busy = pending !== null;
   const [mode, setMode] = useState<"init" | "import">("import");
   const [source, setSource] = useState("");
   const [branch, setBranch] = useState("");
@@ -32,6 +32,7 @@ export default function VmGitManager({ git, onAction }: Props) {
   const [plan, setPlan] = useState<Plan | null>(null);
   const [partial, setPartial] = useState(false);
   const view = result?.view;
+  const alignment = view?.extra?.hostAlignment;
   const app = view?.remote.startsWith("/") ? null : view?.extra?.githubApp;
   const clean = !!view?.head && view.files.length === 0;
   const staged = view?.files.filter(({ x }) => x !== " " && x !== "?") ?? [];
@@ -44,17 +45,16 @@ export default function VmGitManager({ git, onAction }: Props) {
 
   async function run(action: GitAction) {
     if (busy) return;
-    setConfirm(false);
     setPlan(null);
     setTarget("");
-    setBusy(true);
+    setPending(action.kind);
     setPartial(false);
     const next = await onAction(action);
     setResult(next);
     if (next.preview) setPreviewKey(importKey);
     if (next.ok && action.kind === "create") setNewBranch("");
     if (next.ok && action.kind === "commit") setMessage("");
-    setBusy(false);
+    setPending(null);
   }
 
   return <>
@@ -62,7 +62,7 @@ export default function VmGitManager({ git, onAction }: Props) {
       onClick={() => {
         setResult(null);
         setPlan(null);
-        setConfirm(false);
+        setPreviewKey("");
         dialog.current?.showModal();
         if (git.state === "ready") void run({ kind: "inspect" });
       }}>{git.state === "no_repo" ? "导入 / 新建" : "管理"}</button>
@@ -71,20 +71,40 @@ export default function VmGitManager({ git, onAction }: Props) {
       <header>
         <strong>VM Git</strong>
         <span>{view && `${view.branch || "分离 HEAD"} · ${view.head.slice(0, 10) || "尚无提交"}`}</span>
+        <button disabled={busy || !!plan || !!view?.extra?.flow}
+          onClick={() => { setPreviewKey(""); setPlan({ kind: "align" }); }}>与宿主机对齐</button>
         {!setup && <button disabled={busy} onClick={() => run({ kind: "inspect" })}>同步检查</button>}
         <button disabled={busy} onClick={() => dialog.current?.close()}>关闭</button>
       </header>
       <p role="status" className={!busy && result?.ok === false ? "vm-git-error" : ""}>
-        {busy ? "正在同步文件并处理请求…" : sanitizeBrowserText(result?.message ?? "")}
+        {pending === "align" ? "正在对齐 Git 历史并检查 VM 依赖，可能需要几分钟…"
+          : busy ? "正在同步文件并处理请求…" : sanitizeBrowserText(result?.message ?? "")}
       </p>
       <fieldset disabled={busy}>
-        {setup && <>
+        {alignment && !busy && !plan && alignment.message !== result?.message && <details open={!alignment.ok}>
+          <summary className={alignment.ok ? "" : "vm-git-error"}>
+            上次对齐{alignment.ok ? "" : "未完成"}
+            {alignment.branch && <> · <bdi>{alignment.branch}</bdi></>}
+            {alignment.head && <> · {alignment.head.slice(0, 10)}</>}
+          </summary>
+          <p>{sanitizeBrowserText(alignment.message)}</p>
+        </details>}
+        {plan?.kind === "align" && <>
+          <strong>将 VM 对齐到宿主机当前分支和提交？</strong>
+          <p>保留未提交的修改，为 VM 独有提交创建备份分支。文件冲突时会备份双方内容，再采用宿主机版本。</p>
+          <p>按锁文件在 VM 内更新依赖，不会推送到远端。</p>
+          <footer>
+            <button onClick={() => setPlan(null)}>取消</button>
+            <button className="primary" onClick={() => run({ kind: "align" })}>确认对齐</button>
+          </footer>
+        </>}
+        {setup && !plan && <>
           <div>
             <button aria-pressed={mode === "import"} onClick={() => setMode("import")}>已有仓库</button>
             <button aria-pressed={mode === "init"} onClick={() => setMode("init")}>新建仓库</button>
           </div>
           {mode === "import" && <>
-            <p>导入历史会保留现有工作文件。请核对文件差异后再暂存。未推送的提交需要从 bundle 导入。</p>
+            <p>导入历史会保留现有工作文件。宿主机当前分支有未推送的提交时，可直接选择「与宿主机对齐」。</p>
             <label>GitHub HTTPS / SSH 地址或 bundle 路径
               <input name="source" placeholder="https://github.com/owner/repo.git" value={source} onChange={e => setSource(e.target.value)} />
             </label>
@@ -106,7 +126,7 @@ export default function VmGitManager({ git, onAction }: Props) {
             ? <button className="primary" disabled={!source.trim()} onClick={() => run({ kind: "import", preview: !expected, expected, source: source.trim(), branch: branch.trim(), remote: bundle ? remote.trim() : "" })}>{expected ? "确认导入历史" : "预览导入"}</button>
             : <button className="primary" onClick={() => run({ kind: "init", branch: branch.trim() || "main", remote: remote.trim() })}>初始化</button>}
         </>}
-        {view && plan && <>
+        {view && plan && "target" in plan && <>
           <strong>{actions[plan.kind]} · {plan.kind === "create" ? plan.target : label(plan.target)}</strong>
           <code>{view.branch} · {view.head.slice(0, 12)} → {plan.kind === "create" ? plan.target : view.refs[plan.target].slice(0, 12)}</code>
           <p>操作将在 VM 执行，变更的文件会同步到宿主机。{plan.kind === "merge" && "分叉时会创建合并提交，有冲突则停止。"}</p>
@@ -122,7 +142,7 @@ export default function VmGitManager({ git, onAction }: Props) {
           </footer>
         </>}
         {view && !!view.extra?.flow && <VmGitFlow key={view.version} view={view} run={run} />}
-        {view && !Boolean(view.extra?.flow) && !confirm && !plan && <>
+        {view && !view.extra?.flow && !plan && <>
           {app && <p>GitHub App · {app.repository} · {app.pushBranch ? `仅允许推送到 ${app.pushBranch}` : "只读"}</p>}
           <details className="vm-branches">
             <summary>分支与远端 · {view.branch}</summary>
@@ -180,7 +200,7 @@ export default function VmGitManager({ git, onAction }: Props) {
           <footer>
             <button className="primary" disabled={!staged.length || (changed && !partial) || !message.trim() || !(name ?? view.name).trim() || !(email ?? view.email).trim()}
               onClick={() => run({ kind: "commit", partial, version: view.version, message: message.trim(), name: (name ?? view.name).trim(), email: (email ?? view.email).trim() })}>提交已暂存</button>
-            <button disabled={!view.head || !view.branch || !view.remote || view.remote === "不支持的 origin 地址" || (!!app && app.pushBranch !== view.branch)} onClick={() => setConfirm(true)}>推送</button>
+            <button disabled={!view.head || !view.branch || !view.remote || view.remote === "不支持的 origin 地址" || (!!app && app.pushBranch !== view.branch)} onClick={() => setPlan({ kind: "push" })}>推送</button>
           </footer>
           {view.remote === "不支持的 origin 地址" && <span>请在 VM 内检查 origin 地址，使用不带凭证的 GitHub HTTPS 或 SSH 地址。</span>}
           {!view.remote && <div>
@@ -188,13 +208,13 @@ export default function VmGitManager({ git, onAction }: Props) {
             <button disabled={!remote.trim()} style={{ flexShrink: 0 }} onClick={() => run({ kind: "connect", version: view.version, remote: remote.trim() })}>绑定 origin</button>
           </div>}
         </>}
-        {view && confirm && <>
+        {view && plan?.kind === "push" && <>
           <strong>将 VM 提交推送到 origin/{view.branch}</strong>
           <code>{view.remote}</code>
           <code>HEAD {view.head}</code>
           <p>仅推送已提交的历史，未提交的工作文件不会上传。</p>
           <footer>
-            <button onClick={() => setConfirm(false)}>取消</button>
+            <button onClick={() => setPlan(null)}>取消</button>
             <button className="primary" onClick={() => run({ kind: "push", version: view.version, remote: view.remote, branch: view.branch, sha: view.head })}>确认推送</button>
           </footer>
         </>}

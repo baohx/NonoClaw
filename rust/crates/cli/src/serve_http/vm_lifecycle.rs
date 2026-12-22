@@ -94,7 +94,7 @@ impl VmLifecycle {
                     return;
                 }
                 match (active.as_ref(), vm::vm_mode()) {
-                    (None, true) => {
+                    (None, true) if !state.session_hub.has_active_runs().await => {
                         let cwd = state.projects.snapshot().cwd().to_owned();
                         vm::prewarm_default(&cwd).await;
                         vm::desktop_sync(&cwd).await;
