@@ -815,23 +815,30 @@ impl McpTool {
     }
 }
 
+fn host_endpoint(url: &str) -> bool {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .map_or(true, |host| {
+            let host = host.trim_end_matches('.');
+            host == "localhost"
+                || host.ends_with(".localhost")
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| {
+                        let ip = ip.to_canonical();
+                        ip.is_loopback() || ip.is_unspecified()
+                    })
+        })
+}
+
 #[async_trait]
 impl Tool for McpTool {
     fn requires_host_process(&self) -> bool {
         match &self.client.transport {
             Transport::Stdio { .. } => true,
-            Transport::Http { url, .. } => reqwest::Url::parse(url)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_owned))
-                .map_or(true, |host| {
-                    let host = host.trim_end_matches('.');
-                    host == "localhost"
-                        || host.ends_with(".localhost")
-                        || host
-                            .trim_matches(['[', ']'])
-                            .parse::<std::net::IpAddr>()
-                            .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
-                }),
+            Transport::Http { url, .. } => host_endpoint(url),
         }
     }
 
@@ -978,6 +985,22 @@ fn mcp_failure(name: &str, source: &str, error: &Error) -> ExtensionDiagnostic {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_host_endpoints() {
+        for addr in [
+            "127.0.0.1",
+            "0.0.0.0",
+            "[::1]",
+            "[::]",
+            "[::ffff:127.0.0.1]",
+            "[::ffff:0.0.0.0]",
+            "localhost.",
+        ] {
+            assert!(host_endpoint(&format!("http://{addr}:8080")));
+        }
+        assert!(!host_endpoint("https://example.org"));
+    }
 
     #[test]
     fn external_ui_matches_known_servers_and_renamed_browser_tools() {

@@ -227,7 +227,11 @@ pub async fn native_instructions(
     if cancel.is_cancelled() {
         return Err(Error::Cancelled);
     }
-    let (inst, _guard) = prepare(cwd, "default", true).await?;
+    let (inst, _guard) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(Error::Cancelled),
+        result = prepare(cwd, "default", true) => result?,
+    };
     let root = workspace_root(cwd);
     let request = serde_json::json!({"version":1, "op":"instructions","native":true,
         "root":root,"path":root,"relative":"","limit":limit.saturating_mul(4)});
@@ -374,6 +378,26 @@ fn unavailable(message: impl Into<String>) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn native_rules_cancel_while_waiting_for_transfer() {
+        let cwd = nonoclaw_core::nonoclaw_data_dir()
+            .unwrap()
+            .join("native-workspaces/testcancel");
+        let _guard = TRANSFER.lock().await;
+        let cancel = CancellationToken::new();
+        let load = native_instructions(&cwd, 0, &cancel);
+        tokio::pin!(load);
+        tokio::select! {
+            biased;
+            _ = &mut load => panic!("must wait for transfer"),
+            _ = tokio::task::yield_now() => cancel.cancel(),
+        }
+        assert!(matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), load).await,
+            Ok(Err(Error::Cancelled))
+        ));
+    }
 
     #[test]
     fn native_paths_do_not_probe_the_host_or_strip_real_directory_names() {

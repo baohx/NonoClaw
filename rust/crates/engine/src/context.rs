@@ -149,24 +149,30 @@ pub(crate) async fn native_user_context(
 ) -> UserContext {
     let home = nonoclaw_core::nonoclaw_data_dir();
     let mut instructions = String::new();
-    if limit > 0 {
-        match nonoclaw_tools::vm::workspace::native_instructions(cwd, limit, cancel).await {
-            Ok(files) => {
-                for (name, text) in files {
-                    append_md_bounded(&mut instructions, &format!(".nonoclaw/{name}"), text, limit);
-                }
-            }
-            Err(err) => tracing::warn!("VM project instructions unavailable: {err}"),
-        }
+    let mut files = nonoclaw_tools::vm::workspace::native_instructions(cwd, limit, cancel)
+        .await
+        .unwrap_or_else(|err| {
+            tracing::warn!("VM project instructions unavailable: {err}");
+            Default::default()
+        });
+    let mut system = |name: &str| {
+        files
+            .remove(name)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| home.as_ref().and_then(|dir| read_optional(&dir.join(name))))
+    };
+    let system_md_override = system("SYSTEM.md");
+    let append_system_md = system("APPEND_SYSTEM.md");
+    for (name, text) in files {
+        append_md_bounded(&mut instructions, &format!(".nonoclaw/{name}"), text, limit);
     }
     append_global_rules(cwd, home.as_deref(), &mut instructions, limit, true);
     close_project_context(&mut instructions);
-    let global = |name: &str| home.as_ref().and_then(|dir| read_optional(&dir.join(name)));
     UserContext {
         nonoclaw_md: instructions,
         date: chrono::Local::now().format("%Y/%m/%d").to_string(),
-        system_md_override: global("SYSTEM.md"),
-        append_system_md: global("APPEND_SYSTEM.md"),
+        system_md_override,
+        append_system_md,
     }
 }
 

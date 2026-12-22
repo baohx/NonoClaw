@@ -40,6 +40,10 @@ class WorkspaceTest(unittest.TestCase):
         (config / "settings.json").write_text("private")
         result = self.call("instructions", "", limit=8)
         self.assertEqual(result["files"], {"NONOCLAW.md": "guest", "rules/safe.md": "abc"})
+        (config / "SYSTEM.md").write_text("override")
+        (config / "APPEND_SYSTEM.md").write_text("append")
+        self.assertEqual(self.call("instructions", "", limit=0)["files"],
+                         {"SYSTEM.md": "override", "APPEND_SYSTEM.md": "append"})
         self.call("instructions", "", native=False, limit=8, ok=False)
 
     def test_guest_only_files_and_stale_edits(self):

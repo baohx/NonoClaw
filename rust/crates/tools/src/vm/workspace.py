@@ -118,6 +118,11 @@ def instructions(q):
     with directory(WORKSPACE) as (workspace, _), directory(os.path.basename(q["root"]), workspace) as (project, _):
         try:
             with directory(".nonoclaw", project) as (config, _):
+                project_budget = remaining
+                for name in ("SYSTEM.md", "APPEND_SYSTEM.md"):
+                    remaining = 128 * 1024
+                    collect(config, name)
+                remaining = project_budget
                 for name in ("NONOCLAW.md", "NONOCLAW.local.md"):
                     collect(config, name)
                 with directory("rules", config) as (rules, _):
