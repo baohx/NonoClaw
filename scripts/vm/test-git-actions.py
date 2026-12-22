@@ -115,9 +115,29 @@ class PanelTest(unittest.TestCase):
 
     def test_publish_accepts_variable_references_in_history(self):
         self.prepare_flow()
-        self.code.write_text("token = response.json\npassword = user.password\napi_key = config_value\n")
+        source = self.cwd / "module.py"
+        source.write_text("token = response.json\npassword = user.password\napi_key = config_value\n")
+        self.git("add", "module.py")
         self.git("commit", "-qam", "read credentials from config")
         self.assertEqual(self.preview()["extra"]["publishScan"]["commits"], 2)
+        (self.cwd / "config.ini").write_bytes(source.read_bytes())
+        self.git("add", "config.ini")
+        self.git("commit", "-qm", "same content as config")
+        self.git("rm", "-q", "config.ini")
+        self.git("commit", "-qm", "remove config")
+        self.preview(ok=False)
+
+    def test_publish_rejects_unquoted_config_credentials(self):
+        self.prepare_flow()
+        for path, data in [("app.yaml", "password: SuperSecret123"),
+                           ("app.properties", "api_key=abcdef1234567890"),
+                           ("settings.sh", "export token=SuperSecret123")]:
+            with self.subTest(path=path):
+                (self.cwd / path).write_text(data)
+                self.git("add", path)
+                self.git("commit", "-qm", "config")
+                self.preview(ok=False)
+                self.git("reset", "--hard", "HEAD~1")
 
     def test_publish_rejects_historical_tokens_and_commit_messages_without_echo(self):
         self.prepare_flow()

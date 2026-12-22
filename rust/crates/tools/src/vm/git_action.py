@@ -323,12 +323,22 @@ PUBLISH_SECRET = re.compile(
     rb"|\b(?:gh[pousr]_[A-Za-z0-9]{16}|github_pat_[A-Za-z0-9_]{16}|sk-[A-Za-z0-9_-]{16}"
     rb"|xox[baprs]-[A-Za-z0-9-]{8}|AIza[0-9A-Za-z_-]{25}|(?:AKIA|ASIA)[0-9A-Z]{16}"
     rb"|ya29\.[A-Za-z0-9_-]{20}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10}"
-    rb"|Bearer[ \t]+[A-Za-z0-9._~+/=-]{12}|[a-z]{2,10}://[^:\s/@]{1,128}:[^@\s/]{1,256}@)"
-    rb"""|(?i:\b(?:password|passwd|secret|client_secret|api[_-]?key|token|secret_key|access[_-]?token)"""
-    # Bare identifiers and attribute lookups are common in source code.
-    # Keep quoted literals and unquoted values that cannot be such references.
-    rb"""["']?[ \t]*[:=][ \t]*(?:["'][\w./+=-]{8,}["']"""
-    rb"|(?!(?:[A-Za-z_]\w*\.)*[A-Za-z_]\w*(?=[ \t\r\n]|$))[\w./+=-]{8,}(?=[ \t\r\n]|$)))")
+    rb"|Bearer[ \t]+[A-Za-z0-9._~+/=-]{12}|[a-z]{2,10}://[^:\s/@]{1,128}:[^@\s/]{1,256}@)")
+PUBLISH_ASSIGNMENT = re.compile(
+    rb"""\b(?:password|passwd|secret|client_secret|api[_-]?key|token|secret_key|access[_-]?token)"""
+    rb"""["']?[ \t]*[:=][ \t]*(?:["'][\w./+=-]{8,}["']|([\w./+=-]{8,})(?=[ \t\r\n]|$))""", re.I)
+SOURCE_SUFFIXES = (b".py", b".js", b".jsx", b".ts", b".tsx", b".mjs", b".cjs",
+                   b".rs", b".go", b".java", b".c", b".cpp", b".cs", b".kt", b".swift")
+
+
+def contains_secret(data, source=False):
+    if PUBLISH_SECRET.search(data):
+        return True
+    for match in PUBLISH_ASSIGNMENT.finditer(data):
+        # Only unquoted variable references in code may be expressions.
+        if not source or not re.fullmatch(rb"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", match[1] or b""):
+            return True
+    return False
 
 
 @contextlib.contextmanager
@@ -350,7 +360,7 @@ def publish_listing(*args):
         return data
 
 
-def scan_publish_objects(head):
+def scan_publish_objects(head, source_blobs):
     objects = publish_listing("rev-list", "--objects", "--no-object-names", head)
     commits = 0
     remaining = 256 * 1024 * 1024
@@ -368,7 +378,7 @@ def scan_publish_objects(head):
                 data = stream.read(size)
                 require(len(data) == size and stream.read(1) == b"\n", "读取 Git 对象失败")
                 if row[1] != b"tree":
-                    require(not PUBLISH_SECRET.search(data),
+                    require(not contains_secret(data, row[1] == b"blob" and oid in source_blobs),
                             "历史含疑似密钥或凭据，请先检查提交信息及文件内容")
                 commits += row[1] == b"commit"
     require(commits, "历史检查未完成")
@@ -386,14 +396,24 @@ def publish_scan(view):
     signal.signal(signal.SIGALRM, expired)
     signal.alarm(90)
     try:
-        paths = publish_listing("log", "--full-history", "--root", "--diff-merges=first-parent",
-                                "--no-show-signature", "--no-notes", "--no-color",
-                                "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only",
-                                "--format=", "-z", head)
-        for path in paths.split(b"\0"):
-            require(not SENSITIVE_PATH.search(path) and not PUBLISH_SECRET.search(path),
+        changes = publish_listing("log", "--full-history", "--root", "--diff-merges=first-parent",
+                                  "--no-show-signature", "--no-notes", "--no-color",
+                                  "--no-ext-diff", "--no-textconv", "--no-renames", "--raw",
+                                  "--no-abbrev", "--format=", "-z", head).split(b"\0")
+        require(changes.pop() == b"" and len(changes) % 2 == 0, "历史文件清单不完整")
+        # The same object can have several paths, including deleted config files.
+        # One non-source use anywhere in history requires strict literal checks.
+        source, other = set(), set()
+        rows = iter(changes)
+        for header, path in zip(rows, rows):
+            require(not SENSITIVE_PATH.search(path) and not contains_secret(path),
                     "历史含敏感文件名，请先清理提交历史再发布")
-        commits = scan_publish_objects(head)
+            _, mode, _, oid, _ = header.split()
+            if mode in (b"100644", b"100755") and path.endswith(SOURCE_SUFFIXES):
+                source.add(oid)
+            else:
+                other.add(oid)
+        commits = scan_publish_objects(head, source - other)
         files = publish_listing("ls-tree", "-rz", "--name-only", head).split(b"\0")[:-1]
         return dict(commits=commits, fileCount=len(files), files=[p.decode() for p in files[:100]],
                     origin=origin)
