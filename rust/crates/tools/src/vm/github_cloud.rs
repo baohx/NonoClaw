@@ -237,6 +237,7 @@ cd /workspace/project
 git clone -q --single-branch https://github.com/Org/Example.git .
 test "$(cat seed)" = seed
 test ! -e incoming
+test "$(git config --get nonoclaw.githubAuth)" = app
 test "$(git config --get nonoclaw.pushBranch)" = bot/test"#;
     let (code, out) = ssh::exec(project, &inst, init, 80)
         .await

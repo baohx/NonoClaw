@@ -590,7 +590,7 @@ mod unix {
         })
     }
 
-    async fn setup(cwd: &Path, name: &str) -> String {
+    async fn setup(cwd: &Path, name: &str, provider: &Credentials) -> String {
         let get = |key: &str| {
             local(cwd, "[user]", key)
                 .or_else(|| {
@@ -617,7 +617,7 @@ mod unix {
         let mut author = get("name");
         let mut email = get("email");
         let mut push_branch = None;
-        if let Ok(Some(c)) = cloud(cwd) {
+        if let Credentials::App(c) = provider {
             push_branch = c.branch.as_deref();
             names.push(c.repository.clone());
             author.get_or_insert_with(|| "NonoClaw".into());
@@ -633,7 +633,8 @@ mod unix {
             }
         }
         let settings = serde_json::json!({
-            "name":author,"pushBranch":push_branch,
+            "name":author,"githubAuth":if matches!(provider, Credentials::App(_)) { "app" } else { "gh" },
+            "pushBranch":push_branch,
             "email":email,
             "repo":name,"names":names,"root":super::super::workspace::workspace_root(cwd),
             "base":format!("http://127.0.0.1:{READ_PORT}/{name}")
@@ -691,7 +692,7 @@ mod unix {
             inst,
             name.clone(),
             Access::Git(Grant::Read),
-            Some(setup(cwd, &name).await),
+            Some(setup(cwd, &name, &provider).await),
             provider,
         )
         .await
@@ -835,7 +836,10 @@ mod unix {
             .get(&key(cwd, inst))
             .is_some_and(|b| b.name == name && !b.task.is_finished())
         {
-            let command = setup(cwd, &name).await;
+            let Ok(provider) = Credentials::new(cwd, &name) else {
+                return false;
+            };
+            let command = setup(cwd, &name, &provider).await;
             return matches!(ssh::exec(cwd, inst, &command, 15).await, Ok((0, _)));
         }
         false
