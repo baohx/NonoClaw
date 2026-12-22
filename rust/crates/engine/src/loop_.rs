@@ -572,8 +572,50 @@ fn foreign_git_snapshot(message: &Message) -> bool {
         && !summary.starts_with("Git source: vm\n")
 }
 
+// Only project tool metadata is translated. File contents, edit literals,
+// user text, signed reasoning and the stored transcript must stay byte-exact.
+fn project_native_history(messages: &mut [Message], cwd: &Path) {
+    let root = nonoclaw_tools::vm::workspace::workspace_root(cwd);
+    let host = cwd.to_string_lossy();
+    for msg in messages {
+        let MessageContent::Blocks(blocks) = &mut msg.content else {
+            continue;
+        };
+        for block in blocks {
+            match block {
+                ContentBlock::ToolUse { name, input, .. } => {
+                    let keys: &[&str] = match name.as_str() {
+                        "Read" | "Edit" | "Write" | "LSP" => &["file_path", "path"],
+                        "Glob" | "Grep" => &["path"],
+                        "Bash" | "VmExec" => &["command"],
+                        "VmFs" => &["hostPath", "localPath"],
+                        _ => continue,
+                    };
+                    for key in keys {
+                        if let Some(Value::String(value)) = input.get_mut(*key) {
+                            if value.contains(host.as_ref()) {
+                                *value = nonoclaw_tools::vm::bash_route::translate_to_workspace(
+                                    value, &host, &root,
+                                );
+                            }
+                        }
+                    }
+                }
+                ContentBlock::ToolResult {
+                    content: ToolResultContent::Text(text),
+                    ..
+                } if text.starts_with("screenshot saved: ") && text.contains("/.nonoclaw/vm/") => {
+                    *text = "Previous browser screenshot is unavailable. Capture a new VM screenshot if needed.".into();
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 fn prepare_messages_for_request(
     vm_mode: bool,
+    native_cwd: Option<&Path>,
     messages: &[Message],
     supports_images: bool,
     history_max_chars: usize,
@@ -595,6 +637,9 @@ fn prepare_messages_for_request(
     let original_len = canonical.len();
     if vm_mode {
         canonical.retain(|message| !foreign_git_snapshot(message));
+    }
+    if let Some(cwd) = native_cwd {
+        project_native_history(&mut canonical, cwd);
     }
     let frozen_idx = if original_len == canonical.len() {
         frozen_idx
@@ -1071,15 +1116,27 @@ fn build_tool_payload(
     let prompts = schemas
         .iter()
         .filter_map(|schema| registry.find(&schema.name))
-        .map(|tool| crate::prompt::ToolPromptEntry {
-            name: tool.name().to_string(),
-            prompt: tool.prompt().to_string(),
-            snippet: tool.snippet(),
-            guidelines: tool
-                .prompt_guidelines()
-                .iter()
-                .map(|guideline| guideline.to_string())
-                .collect(),
+        .map(|tool| {
+            if registry.is_native_workspace() {
+                if let Some(desc) = nonoclaw_tools::registry::native_description(tool.name()) {
+                    return crate::prompt::ToolPromptEntry {
+                        name: tool.name().into(),
+                        prompt: desc.into(),
+                        snippet: desc.into(),
+                        guidelines: Vec::new(),
+                    };
+                }
+            }
+            crate::prompt::ToolPromptEntry {
+                name: tool.name().to_string(),
+                prompt: tool.prompt().to_string(),
+                snippet: tool.snippet(),
+                guidelines: tool
+                    .prompt_guidelines()
+                    .iter()
+                    .map(|guideline| guideline.to_string())
+                    .collect(),
+            }
         })
         .collect();
     (schemas, prompts)
@@ -1988,11 +2045,21 @@ impl QueryEngine {
             self.cache.push_history_chars(&self.messages);
             self.persist(git_msg).await;
         }
-        let user_ctx = get_user_context_with_limit(
-            cwd,
-            &self.options.add_dirs,
-            prompt_limits.project_context_chars,
-        );
+        let native = nonoclaw_tools::vm::backend::is_native(cwd);
+        let user_ctx = if native {
+            crate::context::native_user_context(
+                cwd,
+                prompt_limits.project_context_chars,
+                &context.cancel,
+            )
+            .await
+        } else {
+            get_user_context_with_limit(
+                cwd,
+                &self.options.add_dirs,
+                prompt_limits.project_context_chars,
+            )
+        };
         let memory = load_memory_prompt_with_partitions(
             cwd,
             prompt_limits.memory_beads_chars,
@@ -2021,18 +2088,19 @@ impl QueryEngine {
         } else {
             plain_user_texts(&self.messages)
         };
+        let registry = if native {
+            Arc::new(self.registry.native_workspace())
+        } else {
+            Arc::clone(&self.registry)
+        };
+        let native_cwd = native.then_some(cwd);
         let (mut visible_tools, extras_order) =
-            sticky_selected_tools(&self.registry, &self.options, &texts, &activated_tools);
+            sticky_selected_tools(&registry, &self.options, &texts, &activated_tools);
         drop(texts);
         let mut run_prompt = self.options.append_system_prompt.clone();
         let mut core_tools = self.options.core_tools.clone();
         let vm_mode = nonoclaw_tools::vm::backend::vm_mode_for(cwd);
         if vm_mode {
-            if nonoclaw_tools::vm::backend::is_native(cwd) {
-                run_prompt.get_or_insert_with(String::new).push_str(&format!(
-                    "\nVM-native project: the only worktree and Git repository live in {} on the persistent default VM. Use relative paths. The host project path is a session identifier only. Do not sync or align with the host.",
-                    nonoclaw_tools::vm::workspace::workspace_root(cwd)));
-            }
             for name in ["VmBrowser", "VmDesktop"] {
                 visible_tools.insert(name.into());
                 if !core_tools.iter().any(|t| t == name) {
@@ -2045,15 +2113,15 @@ impl QueryEngine {
         }
         // Static MCP contract (AutoGenesis borrow): refresh the disk-cached
         // inventory only when registry content changed; hash-gated no-op.
-        if context.parent_run_id.is_none() {
-            crate::tool_selector::refresh_mcp_contract(cwd, &self.registry.search_entries());
+        if !native && context.parent_run_id.is_none() {
+            crate::tool_selector::refresh_mcp_contract(cwd, &registry.search_entries());
         }
         let priority = tool_payload_priority(&core_tools, &activated_order, &extras_order);
         let tool_schema_max_chars =
             crate::budget::ContextBudget::chars(context_budget.tool_schema_tokens, chars_per_token);
         let (mut tool_defs, tool_prompts) = build_tool_payload(
             vm_mode,
-            &self.registry,
+            &registry,
             &visible_tools,
             allow_filter,
             &priority,
@@ -2118,7 +2186,7 @@ impl QueryEngine {
                 on_event(&RunEvent::ExtensionDiagnostic { diagnostic });
             }
         }
-        for descriptor in self.registry.extension_descriptors() {
+        for descriptor in registry.extension_descriptors() {
             if descriptor.kind == nonoclaw_core::ExtensionKind::Mcp {
                 on_event(&RunEvent::McpDiagnostic {
                     server: descriptor.name.clone(),
@@ -2137,7 +2205,7 @@ impl QueryEngine {
                 });
             }
         }
-        for diagnostic in self.registry.extension_diagnostics() {
+        for diagnostic in registry.extension_diagnostics() {
             on_event(&RunEvent::ExtensionDiagnostic {
                 diagnostic: diagnostic.clone(),
             });
@@ -2159,7 +2227,7 @@ impl QueryEngine {
                 .subagent_client
                 .clone()
                 .unwrap_or_else(|| Arc::clone(&self.client)),
-            registry: Arc::clone(&self.registry),
+            registry: Arc::clone(&registry),
             options: self.options.clone(),
             cwd: cwd.to_path_buf(),
             hook_runtime: hook_runtime.clone(),
@@ -2172,7 +2240,7 @@ impl QueryEngine {
             Arc::new(EnginePermissionResolver(resolver)) as Arc<dyn ToolPermissionResolver>
         });
         let tool_executor = ToolExecutor::from_env(
-            Arc::clone(&self.registry),
+            Arc::clone(&registry),
             gate,
             Arc::new(EngineToolHooks {
                 runtime: hook_runtime.clone(),
@@ -2355,7 +2423,7 @@ impl QueryEngine {
                 let priority = tool_payload_priority(&core_tools, &next_activated, &extras_order);
                 let (next_defs, next_prompts) = build_tool_payload(
                     vm_mode,
-                    &self.registry,
+                    &registry,
                     &visible_tools,
                     refreshed_allow_filter,
                     &priority,
@@ -2813,6 +2881,7 @@ impl QueryEngine {
                 .is_supported();
             let mut request_messages = prepare_messages_for_request(
                 vm_mode,
+                native_cwd,
                 &self.messages,
                 supports_images,
                 crate::budget::ContextBudget::chars(history_budget, chars_per_token),
@@ -3032,6 +3101,7 @@ impl QueryEngine {
                                 let params2 = RequestParams {
                                     messages: prepare_messages_for_request(
                                         vm_mode,
+                                        native_cwd,
                                         &self.messages,
                                         supports_images,
                                         crate::budget::ContextBudget::chars(
@@ -4698,6 +4768,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_history_preserves_edit_literals_and_transcript() {
+        let path = "/home/dev/app/index.html";
+        let original = Message::assistant(MessageContent::Blocks(vec![ContentBlock::ToolUse {
+            id: "edit".into(),
+            name: "Edit".into(),
+            input: serde_json::json!({"file_path":path, "old_string":path}),
+            cache_control: None,
+        }]));
+        let messages = vec![
+            original,
+            Message::user(MessageContent::Blocks(vec![ContentBlock::tool_result(
+                "edit".into(),
+                "screenshot saved: /home/dev/app/.nonoclaw/vm/default/spool/shot-1.png",
+                false,
+            )])),
+        ];
+        let projected = prepare_messages_for_request(
+            true,
+            Some(Path::new("/home/dev/app")),
+            &messages,
+            true,
+            10000,
+            10000,
+            0,
+        );
+        let input = &projected[0].tool_uses()[0].2;
+        assert_eq!(input["file_path"], "/workspace/app/index.html");
+        assert_eq!(input["old_string"], path);
+        assert_eq!(messages[0].tool_uses()[0].2["file_path"], path);
+        assert!(!serde_json::to_string(&projected)
+            .unwrap()
+            .contains("shot-1.png"));
+    }
+
+    #[test]
     fn vm_projection_recognizes_only_foreign_git_envelopes() {
         let check = |s: &str| {
             let msgs =
@@ -5102,7 +5207,7 @@ mod tests {
                 false,
             )])),
         ];
-        let prepared = prepare_messages_for_request(true, &messages, true, 1_000_000, 10_000, 0);
+        let prepared = prepare_messages_for_request(true, None, &messages, true, 1_000_000, 10_000, 0);
         let serialized = serde_json::to_string(&prepared).unwrap();
         assert!(!serialized.contains("hunter2"), "kv secret leaked");
         assert!(!serialized.contains("MIIEow"), "private key body leaked");
@@ -5142,13 +5247,14 @@ mod tests {
             image(&"a".repeat(100)),
             image(&"b".repeat(100)),
         ]))];
-        let projected = prepare_messages_for_request(true, &messages, true, 10_000, 120, 0);
+        let projected = prepare_messages_for_request(true, None, &messages, true, 10_000, 120, 0);
         assert_eq!(count_images(&projected), 0);
 
         // A budget covering two image estimates keeps both — image count is
         // the budget dimension now, not base64 size.
         let projected = prepare_messages_for_request(
             true,
+            None,
             &messages,
             true,
             10_000,

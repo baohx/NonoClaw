@@ -112,6 +112,70 @@ pub fn get_user_context_with_limit(
     )
 }
 
+fn append_global_rules(
+    cwd: &Path,
+    data_dir: Option<&Path>,
+    nonoclaw_md: &mut String,
+    project_max_chars: usize,
+    native: bool,
+) {
+    if let Some(home) = data_dir {
+        let user_md = home.join("NONOCLAW.md");
+        if user_md != cwd.join(".nonoclaw/NONOCLAW.md") {
+            if let Some(content) = read_optional(&user_md) {
+                append_md_bounded(
+                    nonoclaw_md,
+                    "~/.nonoclaw/NONOCLAW.md",
+                    if native {
+                        nonoclaw_tools::vm::usage::native_notes(&content)
+                    } else {
+                        content
+                    },
+                    project_max_chars,
+                );
+            }
+        }
+        let user_rules = home.join("rules");
+        if user_rules != cwd.join(".nonoclaw/rules") {
+            load_rules(&user_rules, nonoclaw_md, project_max_chars);
+        }
+    }
+}
+
+pub(crate) async fn native_user_context(
+    cwd: &Path,
+    limit: usize,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> UserContext {
+    let home = nonoclaw_core::nonoclaw_data_dir();
+    let mut instructions = String::new();
+    let mut files = nonoclaw_tools::vm::workspace::native_instructions(cwd, limit, cancel)
+        .await
+        .unwrap_or_else(|err| {
+            tracing::warn!("VM project instructions unavailable: {err}");
+            Default::default()
+        });
+    let mut system = |name: &str| {
+        files
+            .remove(name)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| home.as_ref().and_then(|dir| read_optional(&dir.join(name))))
+    };
+    let system_md_override = system("SYSTEM.md");
+    let append_system_md = system("APPEND_SYSTEM.md");
+    for (name, text) in files {
+        append_md_bounded(&mut instructions, &format!(".nonoclaw/{name}"), text, limit);
+    }
+    append_global_rules(cwd, home.as_deref(), &mut instructions, limit, true);
+    close_project_context(&mut instructions);
+    UserContext {
+        nonoclaw_md: instructions,
+        date: chrono::Local::now().format("%Y/%m/%d").to_string(),
+        system_md_override,
+        append_system_md,
+    }
+}
+
 fn user_context_with_home(
     cwd: &Path,
     add_dirs: &[PathBuf],
@@ -185,24 +249,13 @@ fn user_context_with_home(
         }
     }
 
-    if let Some(home) = data_dir.as_ref() {
-        let user_md = home.join("NONOCLAW.md");
-        if user_md != cwd.join(".nonoclaw/NONOCLAW.md") {
-            if let Some(content) = read_optional(&user_md) {
-                append_md_bounded(
-                    &mut nonoclaw_md,
-                    "~/.nonoclaw/NONOCLAW.md",
-                    content,
-                    project_max_chars,
-                );
-            }
-        }
-        let user_rules = home.join("rules");
-        if user_rules != cwd.join(".nonoclaw/rules") {
-            load_rules(&user_rules, &mut nonoclaw_md, project_max_chars);
-        }
-    }
-
+    append_global_rules(
+        cwd,
+        data_dir.as_deref(),
+        &mut nonoclaw_md,
+        project_max_chars,
+        false,
+    );
     let date = chrono::Local::now().format("%Y/%m/%d").to_string();
     close_project_context(&mut nonoclaw_md);
 

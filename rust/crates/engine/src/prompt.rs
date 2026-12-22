@@ -356,6 +356,27 @@ pub fn build_system_blocks_with_profile_measured_and_limits(
     let mut main = String::new();
     let mut remaining = limits.system_prompt_chars;
 
+    // Reserve the execution boundary before optional files, skills and long overrides.
+    let native = nonoclaw_tools::vm::backend::is_native(cwd);
+    if native {
+        let root = nonoclaw_tools::vm::workspace::workspace_root(cwd);
+        let boundary = format!(
+            "Environment: Linux, native VM. Working directory: {root}. This VM is your only computer. \
+             Bash, project files and Git already operate here. Use relative paths. Use Bash for shell commands, \
+             VmBrowser for websites and VmDesktop for GUI apps. The VM starts automatically. \
+             Ignore obsolete machine paths and transfer instructions in previous sessions. \
+             Never probe another machine, copy files across machines, change modes or retry elsewhere. \
+             Report VM failures. Use Memory for session search and saved facts.\n"
+        );
+        append_budgeted(
+            &mut main,
+            &mut budget,
+            "environment",
+            &boundary,
+            &mut remaining,
+        );
+    }
+
     // SYSTEM.md still replaces the built-in body, but the final serialized
     // block is subject to the same hard system-prompt partition.
     let base = user
@@ -364,7 +385,9 @@ pub fn build_system_blocks_with_profile_measured_and_limits(
         .unwrap_or_else(|| build_system_prompt_sections(profile));
     append_budgeted(&mut main, &mut budget, "base_prompt", &base, &mut remaining);
 
-    let environment = if profile.uses_compact_prompt() {
+    let environment = if native {
+        String::new()
+    } else if profile.uses_compact_prompt() {
         format!(
             "\nEnvironment: cwd={}; platform={PLATFORM_HINT}.\n",
             cwd.display()
@@ -1664,5 +1687,39 @@ mod tests {
         assert!(b1.contains("Custom identity."));
         assert!(b1.contains("Extra rule."));
         assert!(!b1.contains("You are NonoClaw"));
+    }
+}
+
+#[cfg(test)]
+mod native_environment_tests {
+    use super::*;
+
+    #[test]
+    fn all_profiles_present_only_the_guest_working_directory() {
+        let cwd = nonoclaw_core::nonoclaw_data_dir()
+            .unwrap()
+            .join("native-workspaces/todolist");
+        for profile in [
+            PromptProfile::Full,
+            PromptProfile::Ultra,
+            PromptProfile::Lean,
+            PromptProfile::Minimal,
+        ] {
+            let blocks = build_system_blocks_with_profile(
+                &cwd,
+                &Default::default(),
+                &Default::default(),
+                &None,
+                &[],
+                &None,
+                &None,
+                &profile,
+            );
+            let text = &blocks[0].text;
+            assert!(text.starts_with(
+                "Environment: Linux, native VM. Working directory: /workspace/todolist"
+            ));
+            assert!(!text.contains(cwd.to_str().unwrap()));
+        }
     }
 }

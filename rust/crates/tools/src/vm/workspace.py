@@ -90,10 +90,58 @@ def search(q, p):
     return dict(ok=True, paths=sorted(paths, key=os.path.getmtime, reverse=True))
 
 
+def instructions(q):
+    """Read bounded native project guidance without following links or opening devices."""
+    check(q.get("native") and q["relative"] == "", "requires native root")
+    remaining = min(max(0, int(q["limit"])), 512 * 1024)
+    files = {}
+    overrides = {}
+
+    def collect(parent, name, prefix=""):
+        nonlocal remaining
+        if remaining <= 0 or len(files) >= 64:
+            return
+        try:
+            if not stat.S_ISREG(os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode):
+                return
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            with os.fdopen(fd, "rb") as f:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    return
+                data = f.read(remaining)
+            text = data.decode("utf8", "ignore")
+            if text and "\0" not in text:
+                files[prefix + name] = text
+                remaining -= len(data)
+        except OSError:
+            pass
+
+    with directory(WORKSPACE) as (workspace, _), directory(os.path.basename(q["root"]), workspace) as (project, _):
+        try:
+            with directory(".nonoclaw", project) as (config, _):
+                project_budget = remaining
+                for name in ("SYSTEM.md", "APPEND_SYSTEM.md"):
+                    remaining = 128 * 1024
+                    collect(config, name)
+                overrides, files = files, {}
+                remaining = project_budget
+                for name in ("NONOCLAW.md", "NONOCLAW.local.md"):
+                    collect(config, name)
+                with directory("rules", config) as (rules, _):
+                    for name in sorted(os.listdir(rules)):
+                        if name.endswith(".md") and all(c.isalnum() or c in "_.- " for c in name):
+                            collect(rules, name, "rules/")
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+    return dict(ok=True, files={**overrides, **files})
+
+
 def run(q):
     check(q["version"] == 1, "unsupported VmWorkspace protocol version")
     p = checked_path(q)
     op = q["op"]
+    if op == "instructions":
+        return instructions(q)
     if op in ("glob", "grep"):
         return search(q, p)
     if q.get("native"):

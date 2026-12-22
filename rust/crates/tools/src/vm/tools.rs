@@ -563,6 +563,13 @@ pub async fn ready_instance(cwd: &Path, name: &str) -> std::result::Result<VmIns
         return Err("invalid VM name".into());
     }
     let _guard = VM_LIFECYCLE_LOCK.lock().await;
+    ready_instance_locked(cwd, name).await
+}
+
+pub(super) async fn ready_instance_locked(
+    cwd: &Path,
+    name: &str,
+) -> std::result::Result<VmInstance, String> {
     if name == "default" && super::backend::vm_mode_for(cwd) {
         return ensure_locked(cwd, name, None)
             .await
@@ -918,6 +925,10 @@ impl Tool for VmBrowserTool {
         _cancel: CancellationToken,
     ) -> Result<ToolResult> {
         let name = input["vm"].as_str().unwrap_or("default");
+        let native = is_native(ctx.cwd);
+        if native && name != "default" {
+            return Err(Error::Other("Only the project browser is available".into()));
+        }
         let action = input["type"].as_str().unwrap_or_default();
         let isolated = settings_for(ctx.cwd).workspace_mode.as_deref() == Some("isolated");
         let (inst, _transfer) = super::workspace::prepare(ctx.cwd, name, isolated).await?;
@@ -941,6 +952,16 @@ impl Tool for VmBrowserTool {
                 let full = input["fullPage"].as_bool().unwrap_or(false);
                 match super::cdp::screenshot(&inst, full).await {
                     Ok(b64) => {
+                        if native {
+                            let bytes = crate::base64_decode(&b64).map_err(Error::Other)?;
+                            let path = ssh::save_screenshot(ctx.cwd, &inst, &bytes)
+                                .await
+                                .map_err(Error::Other)?;
+                            return Ok(ToolResult::ok(format!(
+                                "VM screenshot: {path} ({} bytes). Use Bash for image processing or snapshot for DOM details.",
+                                bytes.len()
+                            )).in_vm());
+                        }
                         let spool = ssh::spool_dir(ctx.cwd, name);
                         let _ = tokio::fs::create_dir_all(&spool).await;
                         let n = SHOT_SEQ.fetch_add(1, Ordering::SeqCst);

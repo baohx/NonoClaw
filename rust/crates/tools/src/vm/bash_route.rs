@@ -96,7 +96,7 @@ fn vm_required(message: impl Into<String>) -> Error {
 /// absolute paths) still find the files in the guest. Only literal matches of
 /// the project root are translated — `~` is left alone (the guest home is a
 /// different directory).
-pub(super) fn translate_to_workspace(command: &str, host_cwd: &str, workdir: &str) -> String {
+pub fn translate_to_workspace(command: &str, host_cwd: &str, workdir: &str) -> String {
     let cwd = host_cwd.trim_end_matches('/');
     if cwd.len() < 2 || !command.contains(cwd) {
         return command.to_string();
@@ -110,7 +110,7 @@ pub(super) fn translate_to_workspace(command: &str, host_cwd: &str, workdir: &st
         let boundary_ok = after
             .chars()
             .next()
-            .map(|c| !c.is_alphanumeric() && c != '-' && c != '_')
+            .map(|c| !c.is_alphanumeric() && !matches!(c, '-' | '_' | '.'))
             .unwrap_or(true);
         out.push_str(&rest[..idx]);
         if boundary_ok {
@@ -170,6 +170,10 @@ mod tests {
         assert_eq!(
             translate_to_workspace("ls /home/baohx/NonoClaw2", cwd, WORKSPACE),
             "ls /home/baohx/NonoClaw2"
+        );
+        assert_eq!(
+            translate_to_workspace("ls /home/baohx/NonoClaw.old", cwd, WORKSPACE),
+            "ls /home/baohx/NonoClaw.old"
         );
         // no match -> unchanged; relative paths and ~ are untouched
         assert_eq!(

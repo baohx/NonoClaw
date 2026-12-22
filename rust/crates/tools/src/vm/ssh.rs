@@ -205,6 +205,51 @@ async fn run(args: Vec<String>, timeout_secs: u64) -> Result<(i32, String), Stri
     Ok((out.status.code().unwrap_or(-1), text))
 }
 
+// Use a private guest temporary file. No shared directory or host path is exposed.
+const SAVE_SCREENSHOT: &str = r#"set -eu
+umask 077
+file=$(mktemp /tmp/nonoclaw-shot-XXXXXXXX.png)
+trap 'rm -f "$file"' EXIT
+cat > "$file"
+test "$(wc -c < "$file")" -eq SIZE
+printf '%s' "$file"
+trap - EXIT"#;
+
+pub(super) async fn save_screenshot(
+    cwd: &Path,
+    inst: &VmInstance,
+    bytes: &[u8],
+) -> Result<String, String> {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+    let output = tokio::time::timeout(Duration::from_secs(20), async {
+        let mut child = Command::new("ssh")
+            .args(base_ssh_args(cwd, inst))
+            .arg(SAVE_SCREENSHOT.replace("SIZE", &bytes.len().to_string()))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        child.stdin.take().unwrap().write_all(bytes).await?;
+        child.wait_with_output().await
+    })
+    .await
+    .map_err(|_| "VM screenshot transfer timed out".to_string())?
+    .map_err(|e| e.to_string())?;
+    let path = String::from_utf8(output.stdout).map_err(|e| e.to_string())?;
+    if output.status.success()
+        && path
+            .strip_prefix("/tmp/nonoclaw-shot-")
+            .and_then(|s| s.strip_suffix(".png"))
+            .is_some_and(|id| id.len() == 8 && id.bytes().all(|c| c.is_ascii_alphanumeric()))
+    {
+        Ok(path)
+    } else {
+        Err("Could not save screenshot in VM".into())
+    }
+}
+
 /// Upload a file/dir via `scp -r` (or `ssh cat >` for single small files).
 pub async fn put(cwd: &Path, inst: &VmInstance, local: &Path, remote: &str) -> Result<(), String> {
     let local_str = local.to_string_lossy().to_string();

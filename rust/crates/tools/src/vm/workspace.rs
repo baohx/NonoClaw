@@ -214,6 +214,46 @@ pub fn project_path(cwd: &Path, raw: &str) -> Result<String> {
     )
 }
 
+async fn instruction_lock<'a>(
+    lock: &'a tokio::sync::Mutex<()>,
+    cancel: &CancellationToken,
+) -> Result<tokio::sync::MutexGuard<'a, ()>> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(Error::Cancelled),
+        guard = lock.lock() => Ok(guard),
+    }
+}
+
+/// Fetch project guidance only from the active guest. Never fall back to
+/// files left in the old checkout after migration.
+pub async fn native_instructions(
+    cwd: &Path,
+    limit: usize,
+    cancel: &CancellationToken,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    if !backend::is_native(cwd) {
+        return Err(unavailable("requires native workspace"));
+    }
+    let _transfer = instruction_lock(&TRANSFER, cancel).await?;
+    let inst = {
+        let _lifecycle = instruction_lock(&backend::VM_LIFECYCLE_LOCK, cancel).await?;
+        // Once startup begins, finish the transition before releasing its locks.
+        super::tools::ready_instance_locked(cwd, "default")
+            .await
+            .map_err(unavailable)?
+    };
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    let root = workspace_root(cwd);
+    let request = serde_json::json!({"version":1, "op":"instructions","native":true,
+        "root":root,"path":root,"relative":"","limit":limit.saturating_mul(4)});
+    let response = execute(cwd, &inst, &request, cancel).await?;
+    serde_json::from_value(response["files"].clone())
+        .map_err(|_| unavailable("failed to load VM project rules"))
+}
+
 pub async fn run(
     cwd: &Path,
     mut request: Value,
@@ -352,6 +392,23 @@ fn unavailable(message: impl Into<String>) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn native_rules_cancel_while_waiting_for_transfer() {
+        let _guard = TRANSFER.lock().await;
+        let cancel = CancellationToken::new();
+        let load = instruction_lock(&TRANSFER, &cancel);
+        tokio::pin!(load);
+        tokio::select! {
+            biased;
+            _ = &mut load => panic!("must wait for transfer"),
+            _ = tokio::task::yield_now() => cancel.cancel(),
+        }
+        assert!(matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), load).await,
+            Ok(Err(Error::Cancelled))
+        ));
+    }
 
     #[test]
     fn native_paths_do_not_probe_the_host_or_strip_real_directory_names() {
