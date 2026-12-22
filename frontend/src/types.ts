@@ -705,6 +705,14 @@ export interface RegisteredProject {
   name: string;
   added_at: string;
   mode?: ProjectMode | "shared";
+  can_rollback?: boolean;
+}
+
+export interface WorkspaceMigrationMsg {
+  type: "workspace_migration";
+  cwd: string;
+  mode: "native" | "hybrid";
+  archive: string;
 }
 
 export interface ProjectsListMsg {
@@ -739,6 +747,7 @@ export type ServerMsg =
   | GitShowMsg
   | ModelsHealthMsg
   | ProjectsListMsg
+  | WorkspaceMigrationMsg
   | ProjectSwitchNotice;
 
 // ── Browser → Server messages ─────────────────────────────────────────────
@@ -837,6 +846,11 @@ export type CreateProjectRequest =
   | { type: "create_project"; mode: "native"; name: string; source?: string; branch?: string }
   | { type: "create_project"; mode: "hybrid" | "local"; name: ""; path: string };
 
+export type ProjectChangeRequest = CreateProjectRequest
+  | { type: "migrate_workspace"; cwd: string; action: "migrate" | "rollback" };
+
+export type ProjectChangeResult = WorkspaceMigrationMsg | { type: "created" } | { type: "error"; message: string };
+
 export interface RemoveProjectRequest {
   type: "remove_project";
   path: string;
@@ -883,7 +897,7 @@ export type ClientMsg =
   | SwitchProjectRequest
   | ListProjectsRequest
   | AddProjectRequest
-  | CreateProjectRequest
+  | ProjectChangeRequest
   | RemoveProjectRequest
   | ProjectInfoRefreshRequest
   | ModelsHealthCheckRequest

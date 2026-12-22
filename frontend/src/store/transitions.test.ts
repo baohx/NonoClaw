@@ -52,6 +52,15 @@ function connection(): ConnectionState {
     refused = true;
   }
   assert(refused && state.outboundQueue.length === 0, "never replay project creation after reconnect");
+  for (const action of ["migrate", "rollback"] as const) {
+    refused = false;
+    try {
+      enqueueClientMessage(state, { type: "migrate_workspace", cwd: "/one", action });
+    } catch {
+      refused = true;
+    }
+    assert(refused && state.outboundQueue.length === 0, "never replay a workspace transition after reconnect");
+  }
   assert(enqueueClientMessage(state, { type: "file_tree" }).added, "file reads still queue");
 }
 

@@ -370,6 +370,9 @@ async fn perform(cwd: &Path, inst: &VmInstance, status: &mut Status, manual: boo
         .message
         .push_str(deps["message"].as_str().context("依赖检查响应异常")?);
     ensure!(host(cwd)? == target, "宿主机版本已变化，请重新对齐");
+    if manual && super::workspace_migration::restored(cwd) {
+        super::workspace_migration::resume_alignment(cwd)?;
+    }
     Ok(())
 }
 

@@ -468,6 +468,41 @@ pub(super) async fn reconcile(cwd: &Path, inst: &VmInstance) -> nonoclaw_core::R
         })
 }
 
+// The offline copy may take minutes. An editor outside NonoClaw can still
+// change the host during that window. Compare against the final shared
+// baseline, including deletions and permission changes, before publication.
+pub(super) fn verify_migration(cwd: &Path, dir: &Path) -> Result<()> {
+    let state: State = serde_json::from_slice(&fs::read(dir.join("sync-v2.json"))?)?;
+    ensure!(
+        !dir.join("sync-pending").try_exists()?
+            && state.checkout.is_empty()
+            && state.pending.is_empty()
+            && state.conflicts.is_empty(),
+        "项目仍有待同步的改动，请完成同步后重试"
+    );
+    let local = host::scan(cwd)?;
+    let modes = state.executable.context("请先完成一次文件同步")?;
+    let included = |path: &str| {
+        !path
+            .split('/')
+            .any(|part| workspace::is_sync_excluded(part.as_ref()))
+            && !crate::sensitive::is_sensitive_path(&cwd.join(path))
+    };
+    if let Some(path) = local.blocked.iter().find(|p| included(p)) {
+        bail!("宿主机存在无法安全同步的文件 {path}，请核对后重试");
+    }
+    for path in state.base.keys().chain(local.files.keys()) {
+        if included(path) {
+            ensure!(
+                local.files.get(path) == state.base.get(path)
+                    && local.executable.contains(path) == modes.contains(path),
+                "迁移期间文件发生变化或尚未同步 {path}，请重试"
+            );
+        }
+    }
+    Ok(())
+}
+
 // Callers hold TRANSFER then VM_LIFECYCLE_LOCK until the guest stops.
 pub(super) async fn flush(cwd: &Path, inst: &VmInstance, force: bool) -> Result<()> {
     if backend::is_native(cwd) {
@@ -571,6 +606,46 @@ pub fn sync_conflicts(cwd: &Path) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn migration_only_accepts_the_final_shared_versions() {
+        let project = tempfile::tempdir().unwrap();
+        let cwd = project.path();
+        let vm = tempfile::tempdir().unwrap();
+        let dir = vm.path();
+        let path = cwd.join("file");
+        fs::write(&path, b"v1").unwrap();
+        let mut state = State {
+            base: host::scan(cwd).unwrap().files,
+            executable: Some(BTreeSet::new()),
+            ..Default::default()
+        };
+        // Old manifests can include paths that are no longer synchronized.
+        state
+            .base
+            .insert(".code-review-graph/old.db".into(), "old".into());
+        let manifest = dir.join("sync-v2.json");
+        save(&manifest, &state).unwrap();
+        verify_migration(cwd, dir).unwrap();
+        fs::write(&path, b"v2").unwrap();
+        assert!(verify_migration(cwd, dir).is_err());
+        fs::remove_file(&path).unwrap();
+        assert!(verify_migration(cwd, dir).is_err());
+        fs::write(&path, b"v1").unwrap();
+        fs::write(cwd.join("new"), b"new").unwrap();
+        assert!(verify_migration(cwd, dir).is_err());
+        fs::remove_file(cwd.join("new")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(verify_migration(cwd, dir).is_err());
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        verify_migration(cwd, dir).unwrap();
+        fs::write(dir.join("sync-pending"), "").unwrap();
+        assert!(verify_migration(cwd, dir).is_err());
+    }
+
     #[test]
     fn recovery_reuse_checks_both_content_and_deletion() {
         let folder = tempfile::tempdir().unwrap();

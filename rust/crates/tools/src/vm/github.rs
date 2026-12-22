@@ -79,7 +79,7 @@ pub(super) fn local(cwd: &Path, section: &str, key: &str) -> Option<String> {
 }
 
 #[cfg(unix)]
-fn binding_path(cwd: &Path) -> Option<PathBuf> {
+pub(super) fn binding_path(cwd: &Path) -> Option<PathBuf> {
     use std::os::unix::fs::MetadataExt;
     let meta = cwd.metadata().ok()?;
     let birth = meta

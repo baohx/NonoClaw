@@ -11,6 +11,17 @@
     "created_path": "/demo",
     "projects": [{ "path": "/demo", "name": "demo", "mode": "native", "added_at": "" }]
   },
+  "migrate_workspace": {
+    "type": "migrate_workspace",
+    "cwd": "/home/me/course",
+    "action": "migrate"
+  },
+  "workspace_migration": {
+    "type": "workspace_migration",
+    "cwd": "/home/me/course",
+    "mode": "native",
+    "archive": "/data/projects/course/vm/default/rootfs.img"
+  },
   "event": {
     "type": "event",
     "protocol_version": 1,

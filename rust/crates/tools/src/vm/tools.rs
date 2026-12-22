@@ -99,13 +99,6 @@ across sessions. QEMU is the default (Linux KVM, macOS HVF). Firecracker is opti
         if !instance_name_ok(&name) {
             return Err(Error::Other("invalid VM name".into()));
         }
-        if is_native(cwd)
-            && (name != "default" || action == "destroy" || input["image"].is_string())
-        {
-            return Err(Error::Other(
-                "原生项目仅使用持久化的 default VM，禁止销毁或替换其系统盘".into(),
-            ));
-        }
         let _transfer = if action == "stop" || is_native(cwd) {
             Some(super::workspace::TRANSFER.lock().await)
         } else {
@@ -117,6 +110,14 @@ across sessions. QEMU is the default (Linux KVM, macOS HVF). Firecracker is opti
         } else {
             None
         };
+        // Migration can change policy while we wait for the lifecycle lock.
+        if is_native(cwd)
+            && (name != "default" || action == "destroy" || input["image"].is_string())
+        {
+            return Err(Error::Other(
+                "原生项目仅使用持久化的 default VM，禁止销毁或替换其系统盘".into(),
+            ));
+        }
         match action.as_str() {
             "list" => {
                 let insts = scan_instances(cwd);
@@ -433,14 +434,88 @@ pub async fn release_project_vms(cwd: &Path, force: bool) -> anyhow::Result<()> 
         super::sync::flush(cwd, &inst, force).await?;
         guests.push((lock, inst));
     }
-    for (_lock, mut inst) in guests {
-        retire_guest(cwd, &inst).await?;
-        inst.state = VmState::Stopped;
-        inst.started_project = None;
-        inst.updated_at = chrono::Utc::now().timestamp();
-        save_instance(cwd, &inst)?;
+    for (_lock, inst) in guests {
+        stop_and_save(cwd, inst).await?;
     }
     Ok(())
+}
+
+async fn stop_and_save(cwd: &Path, mut inst: VmInstance) -> anyhow::Result<()> {
+    retire_guest(cwd, &inst).await?;
+    inst.state = VmState::Stopped;
+    inst.started_project = None;
+    inst.updated_at = chrono::Utc::now().timestamp();
+    Ok(save_instance(cwd, &inst)?)
+}
+
+/// Serialize the final sync, shutdown and cold copy with tools, desktop sync
+/// and other VM supervisors. The caller fences project switches and runs.
+pub async fn migrate_workspace(
+    cwd: &Path,
+    action: super::workspace_migration::MigrationAction,
+) -> anyhow::Result<PathBuf> {
+    use super::workspace_migration::{self, MigrationAction};
+    use anyhow::{ensure, Context};
+
+    let transfer = super::workspace::TRANSFER.lock().await;
+    let lifecycle = VM_LIFECYCLE_LOCK.lock().await;
+    let lock = migration::lock(cwd, "default")?;
+    let migrate = action == MigrationAction::Migrate;
+    ensure!(
+        if migrate {
+            super::project::project_mode(cwd) == super::project::ProjectMode::Hybrid
+        } else {
+            workspace_migration::can_rollback(cwd)
+        },
+        "工作区模式已变化或不支持此操作，请刷新项目列表"
+    );
+    ensure!(
+        !super::backend::other_owner_live(cwd, "default")
+            && !instances_on_disk(cwd).iter().any(|i| i.name != "default"
+                && (supervisor_owned_by(cwd, &i.name)
+                    || super::backend::supervisor_process_up(cwd, i))),
+        "还有其他 VM 在运行，请先停止后重试"
+    );
+    let mut inst = load_instance(cwd, "default").context("找不到原有 VM，已取消工作区切换")?;
+    ensure!(
+        !foreign_guest_live(cwd, &inst) && inst.pending_migration.is_none(),
+        "VM 被其他项目占用或后端迁移尚未完成"
+    );
+    if !guest_running_for_project(cwd, &inst) {
+        ensure!(
+            !super::backend::supervisor_process_up(cwd, &inst) && inst.state == VmState::Stopped,
+            "VM 尚未安全停机"
+        );
+        // A stopped native image can be rolled back even if it cannot boot.
+        // Hybrid always requires a final live reconciliation. Never create
+        // a replacement image when the source is missing.
+        if migrate {
+            start_instance(cwd, inst).await?;
+            inst = load_instance(cwd, "default").context("无法读取启动后的 VM 状态")?;
+        }
+    }
+    let mut files = None;
+    if guest_running_for_project(cwd, &inst) {
+        super::sync::flush(cwd, &inst, false).await?;
+        if migrate {
+            files = super::sync::lock_files(cwd, &inst, true).await?;
+            ensure!(files.is_some(), "项目仍在同步，请稍后重试");
+            ensure!(
+                matches!(ssh::exec(cwd, &inst, "sync", 15).await, Ok((0, _))),
+                "无法确认混合工作区已写入 VM 磁盘"
+            );
+        }
+        stop_and_save(cwd, inst).await?;
+    } else {
+        ensure!(!migrate, "VM 尚未就绪，无法完成最终同步");
+    }
+    let path = cwd.to_owned();
+    tokio::task::spawn_blocking(move || {
+        // Keep ownership in the blocking task even if the socket disconnects.
+        let _guards = (transfer, lifecycle, lock, files);
+        workspace_migration::change_mode(&path, action)
+    })
+    .await?
 }
 
 async fn retire_guest(cwd: &Path, inst: &VmInstance) -> Result<()> {
@@ -505,6 +580,7 @@ pub async fn prewarm_default(cwd: &Path) {
         match ensure_locked(cwd, "default", None).await {
             Ok(inst)
                 if !is_native(cwd)
+                    && !super::workspace_migration::restored(cwd)
                     && settings_for(cwd).workspace_mode.as_deref() == Some("isolated") =>
             {
                 super::align::run(cwd, &inst, false).await;

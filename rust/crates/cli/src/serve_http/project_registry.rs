@@ -53,6 +53,7 @@ impl ProjectRegistry {
         let mut projects = doc.projects.clone();
         for entry in &mut projects {
             entry.mode = Some(nonoclaw_tools::vm::project::project_mode(&entry.path));
+            entry.can_rollback = nonoclaw_tools::vm::workspace_migration::can_rollback(&entry.path);
         }
         projects.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
         projects
@@ -85,6 +86,7 @@ impl ProjectRegistry {
         let mut doc = self.state.lock().await;
         if !doc.projects.iter().any(|p| p.path == canonical) {
             doc.projects.push(RegisteredProject {
+                can_rollback: false,
                 mode: None,
                 name: project_name(&canonical),
                 path: canonical,
