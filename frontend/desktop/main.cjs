@@ -282,10 +282,7 @@ function startServer(port) {
   lastBackendExit = null;
   const backendErrChunks = [];
   const bin = resolveNonoclawBin();
-  // static_service.rs resolves the SPA from cwd/frontend/dist first, so run
-  // from the repo root in dev; when packaged we ship dist next to the binary
-  // and set cwd to its parent. --project overrides the cwd so the backend
-  // loads that project's .nonoclaw/ config, sessions, and git context.
+  // --project selects the working directory for config, sessions and Git.
   // Packaged default working directory (user's project context, NOT the
   // install dir — .nonoclaw/ sessions/config/git context live here):
   //   Linux:   ~/NonoClaw (created on first launch)

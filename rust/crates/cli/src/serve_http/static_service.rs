@@ -8,13 +8,30 @@ use axum::response::{IntoResponse, Response};
 
 const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; script-src-attr 'none'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob: https:; connect-src 'self' ws: wss:; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-src 'none'; frame-ancestors 'none'";
 
-pub(super) fn frontend_dir(cwd: &Path) -> Option<PathBuf> {
-    let exe_parent = std::env::current_exe()
-        .ok()
-        .and_then(|path| path.parent().map(Path::to_path_buf));
-    let mut candidates = vec![cwd.join("frontend/dist"), cwd.join("../frontend/dist")];
+// The selected project can itself contain a web app. Never serve that app
+// (or a sibling project's bundle) on the backend's authenticated origin.
+fn bundled_frontend(exe: &Path) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    let parent = dir.parent()?;
+    if dir.ends_with("bin") && parent.ends_with("nonoclaw") {
+        return Some(parent.join("frontend/dist"));
+    }
+    if parent.ends_with("rust/target") {
+        return Some(parent.parent()?.parent()?.join("frontend/dist"));
+    }
+    Some(dir.join("frontend/dist"))
+}
+
+pub(super) fn frontend_dir() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
     if let Some(data) = std::env::var_os("NONOCLAW_DATA_DIR") {
         candidates.push(PathBuf::from(data).join("frontend/dist"));
+    }
+    if let Some(path) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| bundled_frontend(&exe))
+    {
+        candidates.push(path);
     }
     if let Some(data) = std::env::var_os("XDG_DATA_HOME") {
         candidates.push(PathBuf::from(data).join("nonoclaw/frontend/dist"));
@@ -23,14 +40,8 @@ pub(super) fn frontend_dir(cwd: &Path) -> Option<PathBuf> {
         candidates.push(home.join(".local/share/nonoclaw/frontend/dist"));
         candidates.push(home.join(".nonoclaw/frontend/dist"));
     }
-    if let Some(directory) = exe_parent {
-        // Portable layout: nonoclaw.exe sits next to frontend/dist/
-        candidates.push(directory.join("frontend/dist"));
-        // Dev layout: target/debug/nonoclaw → ../../../frontend/dist
-        candidates.push(directory.join("../../../frontend/dist"));
-    }
     candidates.into_iter().find(|path| {
-        let found = path.join("index.html").exists();
+        let found = path.join("index.html").is_file();
         if found {
             tracing::info!(path = %path.display(), "serving frontend");
         }
@@ -199,6 +210,21 @@ fn stage_isolated_config() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frontend_is_relative_to_the_distribution_not_the_selected_project() {
+        for (exe, root) in [
+            ("resources/nonoclaw/bin/nonoclaw", "resources/nonoclaw"),
+            ("src/rust/target/debug/nonoclaw", "src"),
+            ("src/rust/target/release/nonoclaw", "src"),
+            ("portable/nonoclaw.exe", "portable"),
+        ] {
+            assert_eq!(
+                bundled_frontend(Path::new(exe)),
+                Some(Path::new(root).join("frontend/dist"))
+            );
+        }
+    }
 
     #[test]
     fn tunnel_args_routes_through_isolated_config_when_available() {

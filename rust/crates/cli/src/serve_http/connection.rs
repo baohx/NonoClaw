@@ -964,7 +964,7 @@ pub async fn serve(
         .with_state(Arc::clone(&state));
 
     // Optionally serve the built frontend from frontend/dist/.
-    let app = if let Some(fe_dir) = super::static_service::frontend_dir(&cwd) {
+    let app = if let Some(fe_dir) = super::static_service::frontend_dir() {
         let index_path = fe_dir.join("index.html");
         app.route(
             "/",
