@@ -190,24 +190,53 @@ def incoming_execute(action, view):
     if not undo:
         point = incoming_backup(view, head if changes else target, tree, changes)
     # Prepare locks for both refs before touching the index or worktree.
-    with subprocess.Popen(["git", "-c", "core.hooksPath=/dev/null", "update-ref",
-                           "--create-reflog", "--stdin"], stdin=subprocess.PIPE,
-                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as txn:
-        def send(command):
-            txn.stdin.write(command + "\n")
-            txn.stdin.flush()
-            require(txn.stdout.readline().strip() == command + ": ok", "无法锁定或更新恢复点，请检查仓库")
-        send("start")
-        txn.stdin.write(f"{'delete' if undo else 'update'} {INCOMING_REF} {point}\n")
-        if not changes:
-            txn.stdin.write(f"update refs/heads/{view['branch']} {target} {head}\n")
-        send("prepare")
-        if changes:
-            result = subprocess.run(["git", "apply", "--binary", "--whitespace=nowarn", "-"],
-                                    input=patch, capture_output=True, timeout=90)
-            require(result.returncode == 0, "应用补丁失败，请核对 VM 文件和恢复点")
-        else:
-            git("read-tree", "-u", "-m", head, target, error="工作树有冲突，已停止更新")
-        send("commit")
-    require(all(incoming_file(p, changes) == rows[p][1] for p in files), "应用后文件与预览不一致，请检查恢复点")
+    previous = git("rev-parse", "-q", "--verify", INCOMING_REF, optional=True)
+    applied = False
+    try:
+        with subprocess.Popen(["git", "-c", "core.hooksPath=/dev/null", "update-ref",
+                               "--create-reflog", "--stdin"], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as txn:
+            def send(command):
+                txn.stdin.write(command + "\n")
+                txn.stdin.flush()
+                require(txn.stdout.readline().strip() == command + ": ok", "无法锁定或更新恢复点，请检查仓库")
+            send("start")
+            txn.stdin.write(f"{'delete' if undo else 'update'} {INCOMING_REF} {point}\n")
+            if not changes:
+                txn.stdin.write(f"update refs/heads/{view['branch']} {target} {head}\n")
+            send("prepare")
+            if changes:
+                result = subprocess.run(["git", "apply", "--binary", "--whitespace=nowarn", "-"],
+                                        input=patch, capture_output=True, timeout=90)
+                require(result.returncode == 0, "应用补丁失败，请核对 VM 文件和恢复点")
+            else:
+                git("read-tree", "-u", "-m", head, target, error="工作树有冲突，已停止更新")
+            applied = True
+            require(all(incoming_file(p, changes) == rows[p][1] for p in files),
+                    "应用后文件与预览不一致，请检查工作树")
+            send("commit")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        if not applied:
+            raise
+        # The writer has exited. Check actual refs before compensating a late failure.
+        active = git("rev-parse", "-q", "--verify", INCOMING_REF, optional=True)
+        actual = git("rev-parse", "refs/heads/" + view["branch"])
+        wanted = "" if undo else point
+        if (changes and active != wanted) or (not changes and actual == head):
+            if changes:
+                require(all(incoming_file(p, True) == rows[p][1] for p in files),
+                        "文件已被再次修改，已停止自动恢复，请核对工作树")
+                reverse = subprocess.run(["git", "apply", "--reverse", "--binary", "--whitespace=nowarn", "-"],
+                                         input=patch, capture_output=True, timeout=90)
+                require(not reverse.returncode, "恢复补丁失败，请检查工作树")
+            else:
+                git("read-tree", "-u", "-m", target, head, error="恢复失败，请核对索引和工作树")
+            if active == wanted and previous != active:
+                if previous:
+                    git("update-ref", INCOMING_REF, previous, active or "0" * 40)
+                else:
+                    git("update-ref", "-d", INCOMING_REF, active)
+        elif not changes and actual == target and active != wanted and not undo:
+            git("update-ref", INCOMING_REF, point, active or "0" * 40)
+        raise
     return ("已回滚" if undo else "已应用，已保存恢复点") + " · " + summary

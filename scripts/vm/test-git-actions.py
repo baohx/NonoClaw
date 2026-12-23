@@ -100,6 +100,21 @@ class PanelTest(unittest.TestCase):
             self.assertEqual(self.git("rev-parse", "HEAD"), base)
         finally:
             lock.unlink()
+        log = self.cwd / ".git/logs/refs/heads/main"
+        if log.is_file():
+            backup = log.with_suffix(".bak")
+            log.rename(backup)
+            log.mkdir()
+            (log / "block").touch()
+            try:
+                self.incoming("commits", head=tip, expected=preview["token"], ok=False)
+                self.assertEqual(self.git("rev-parse", "HEAD"), base)
+                self.assertFalse(bat.exists())
+                self.assertFalse(self.git("status", "--porcelain"))
+            finally:
+                (log / "block").unlink()
+                log.rmdir()
+                backup.rename(log)
         self.incoming("commits", head=tip, expected=preview["token"])
         self.assertEqual(bat.read_bytes(), b"echo hello\r\n")
         point = self.git("rev-parse", "refs/nonoclaw/incoming")
