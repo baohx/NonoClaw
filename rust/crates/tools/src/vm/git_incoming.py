@@ -68,7 +68,7 @@ def incoming_file(path):
     return mode, git("hash-object", "--path=" + path, "--", path)
 
 
-def incoming_merge(base, local, remote):
+def incoming_merge(path, base, local, remote):
     if local == base or local == remote:
         return remote
     if remote == base:
@@ -83,6 +83,11 @@ def incoming_merge(base, local, remote):
     if remote[1] == base[1]:
         return mode, local[1]
 
+    driver = git("check-attr", "-z", "merge", "--", path).split("\0")[2]
+    if driver == "unspecified":
+        driver = git("config", "--get", "merge.default", optional=True) or "text"
+    if driver not in ("set", "text"):
+        return None
     with tempfile.TemporaryDirectory(dir=".git") as tmp:
         inputs = []
         for _, oid in (local, base, remote):
@@ -115,6 +120,15 @@ def incoming_staged():
             require(flag == "H" and stage == "0", "暂不支持稀疏检出或隐藏改动的索引")
             staged[path] = (mode, oid)
     return staged
+
+
+def incoming_collisions(staged, paths):
+    directories = set()
+    for path in staged:
+        while "/" in path:
+            path = path.rsplit("/", 1)[0]
+            directories.add(path)
+    return {p for p in paths if p in directories or any(str(a) in staged for a in Path(p).parents)}
 
 
 def incoming_index(entries, env):
@@ -159,7 +173,8 @@ def incoming_checkout(old, new, index, expected, expected_index):
         lock.touch(mode=0o600, exist_ok=False)
         try:
             staged = incoming_staged()
-            require(all(staged.get(p, MISSING) == v for p, v in expected_index.items()),
+            require(not incoming_collisions(staged, index) and
+                    all(staged.get(p, MISSING) == v for p, v in expected_index.items()),
                     "暂存区已变化，请重新预览")
             require(all(incoming_file(p) == v for p, v in expected.items()),
                     "文件已变化，请重新预览")
@@ -254,11 +269,12 @@ def incoming_execute(action, view):
         commits = git("log", "-100", "--format=%h %s", commit_range).splitlines()
     rows = incoming_rows(old, target)
     staged = incoming_staged()
+    collisions = incoming_collisions(staged, rows)
     dirty = {f["path"]: f for f in view["files"]}
     files, skipped, merged = [], 0, 0
     layers = dict(index={}, work={}, next_index={}, next_work={})
     for path, (before, after) in rows.items():
-        if any(parent.is_symlink() or (parent.exists() and not parent.is_dir())
+        if path in collisions or any(parent.is_symlink() or (parent.exists() and not parent.is_dir())
                for parent in Path(path).parents) or Path(path).is_dir():
             conflicts.append(path)
             continue
@@ -288,8 +304,8 @@ def incoming_execute(action, view):
                 if current != MISSING:
                     require(git("hash-object", "-w", "--path=" + path, "--", path) == current[1],
                             "文件已变化，请重新预览")
-                next_index = incoming_merge(before, index, after)
-                next_work = next_index and incoming_merge(index, current, next_index)
+                next_index = incoming_merge(path, before, index, after)
+                next_work = next_index and incoming_merge(path, index, current, next_index)
                 if not next_work:
                     conflicts.append(path)
                     continue
@@ -338,6 +354,7 @@ def incoming_execute(action, view):
     # Prepare locks for both refs before touching the index or worktree.
     previous = git("rev-parse", "-q", "--verify", INCOMING_REF, optional=True)
     applied = False
+    recovery = None
     try:
         with subprocess.Popen(["git", "-c", "core.hooksPath=/dev/null", "update-ref",
                                "--create-reflog", "--stdin"], stdin=subprocess.PIPE,
@@ -356,6 +373,11 @@ def incoming_execute(action, view):
                                         input=patch, capture_output=True, timeout=90)
                 require(result.returncode == 0, "应用补丁失败，请核对 VM 文件和恢复点")
             elif layered:
+                # Pin the snapshot independently before the first worktree write.
+                # A failed checkout aborts the main ref transaction.
+                ref = "refs/nonoclaw/recovery/" + point
+                git("-c", "core.hooksPath=/dev/null", "update-ref", ref, point)
+                recovery = ref
                 incoming_checkout(start, finish, layers["next_index"], prior, layers["index"])
             else:
                 git("read-tree", "-u", "-m", head, target, error="工作树有冲突，已停止更新")
@@ -363,7 +385,9 @@ def incoming_execute(action, view):
             require(all(incoming_file(p) == final[p] for p in files),
                     "应用后文件与预览不一致，请检查工作树")
             send("commit")
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        if recovery and not applied:
+            raise ValueError(f"更新中断，请核对工作树。恢复快照 {recovery}") from exc
         if not applied:
             raise
         # The writer has exited. Check actual refs before compensating a late failure.
@@ -392,4 +416,7 @@ def incoming_execute(action, view):
         elif not changes and actual == target and active != wanted and not undo:
             git("-c", "core.hooksPath=/dev/null", "update-ref", INCOMING_REF, point, active or "0" * 40)
         raise
+    if recovery:
+        with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+            git("-c", "core.hooksPath=/dev/null", "update-ref", "-d", recovery, point)
     return ("已回滚" if undo else "已应用，已保存恢复点") + " · " + summary

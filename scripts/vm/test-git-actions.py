@@ -244,6 +244,59 @@ class PanelTest(unittest.TestCase):
         self.assertEqual(path.read_bytes(), b"\0remote")
         self.assertFalse(self.code.exists())
 
+    def test_incoming_index_directory_collision(self):
+        self.prepare_flow()
+        self.git("remote", "add", "origin", "https://github.com/org/repo.git")
+        self.code.write_text("same")
+        path = self.cwd / "foo"
+        path.write_text("remote")
+        self.git("add", ".")
+        self.git("commit", "-qm", "upstream")
+        tip = self.git("rev-parse", "HEAD")
+        self.git("reset", "--hard", "HEAD^")
+        self.code.write_text("same")
+        path.mkdir()
+        (path/"bar").write_text("only in index")
+        self.git("add", "foo/bar")
+        (path/"bar").unlink()
+        path.rmdir()
+        plan = self.incoming("commits", head=tip)
+        self.assertEqual(plan["conflicts"], ["foo"])
+        self.assertFalse(plan["canApply"])
+        self.assertEqual(self.git("show", ":foo/bar"), "only in index")
+
+    def test_incoming_binary_attribute_and_checkout_failure(self):
+        self.prepare_flow()
+        self.git("remote", "add", "origin", "https://github.com/org/repo.git")
+        self.code.write_text("a\nb\nc\n")
+        self.git("commit", "-qam", "base")
+        self.code.write_text("remote\nb\nc\n")
+        self.git("commit", "-qam", "upstream")
+        tip = self.git("rev-parse", "HEAD")
+        self.git("reset", "--hard", "HEAD^")
+        self.code.write_text("a\nb\nlocal\n")
+        attr = self.cwd / ".gitattributes"
+        attr.write_text("code binary\n")
+        self.assertEqual(self.incoming("commits", head=tip)["conflicts"], ["code"])
+        attr.unlink()
+        plan = self.incoming("commits", head=tip)
+        # Fail after Git has written the merged file but before publishing the index.
+        import shutil
+        wrapper = self.root / "git"
+        wrapper.write_text(f"""#!/bin/sh
+{shutil.which('git')} "$@" || exit $?
+case " $* " in *" read-tree -u -m "*) exit 1;; esac
+""")
+        wrapper.chmod(0o755)
+        self.env["PATH"] = str(self.root) + ":" + self.env["PATH"]
+        result = self.incoming("commits", head=tip, expected=plan["token"], ok=False)
+        ref = self.git("for-each-ref", "--format=%(refname)", "refs/nonoclaw/recovery/")
+        self.assertTrue(ref)
+        self.assertIn(ref, result["message"])
+        self.assertEqual(self.git("show", ref + ":work/code"), "a\nb\nlocal")
+        self.assertEqual(self.git("show", ref + ":index/code"), "a\nb\nc")
+        self.assertEqual(self.code.read_text(), "remote\nb\nlocal\n")
+
     def test_remote_overlap_blocks_entire_update(self):
         self.prepare_flow()
         self.code.write_text("upstream")
