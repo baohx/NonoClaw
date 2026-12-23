@@ -328,6 +328,18 @@ case " $* " in *" read-tree -u -m "*) exit 1;; esac
         attr.write_text("code text eol=crlf\n")
         self.assertFalse(self.incoming("commits", head=tip)["canApply"])
 
+        self.git("add", ".gitattributes")
+        self.code.write_bytes(b"remote\nb\nc\n")
+        self.git("commit", "-qam", "change checkout rules")
+        tip = self.git("rev-parse", "HEAD")
+        self.git("reset", "--hard", "HEAD^")
+        self.code.write_bytes(original)
+        preview = self.incoming("commits", head=tip)
+        self.incoming("commits", head=tip, expected=preview["token"])
+        self.assertEqual(self.code.read_bytes(), merged.replace(b"\n", b"\r\n"))
+        self.incoming("rollback", expected=self.incoming("rollback")["token"])
+        self.assertEqual(self.code.read_bytes(), original)
+
     def test_incoming_untracked_attributes(self):
         self.prepare_flow()
         self.git("remote", "add", "origin", "https://github.com/org/repo.git")

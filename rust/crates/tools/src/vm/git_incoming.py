@@ -184,16 +184,25 @@ def incoming_raw(path, mode, store=False):
     return mode, git("hash-object", *(["-w"] if store else []), "--no-filters", "--", path)
 
 
-def incoming_bytes(tree, work, raw, result):
+def incoming_bytes(tree, work, raw, result, tracked):
     # Ask Git to materialize the target using its own attributes and filters.
     with tempfile.TemporaryDirectory(dir=".git") as tmp:
         root = os.path.abspath(tmp + "/checkout")
         os.mkdir(root)
-        env = dict(os.environ, GIT_INDEX_FILE=os.path.abspath(tmp + "/index"))
-        git("-c", "core.hooksPath=/dev/null", "read-tree", tree, env=env)
+        env = dict(os.environ, GIT_INDEX_FILE=os.path.abspath(tmp + "/index"),
+                   GIT_DIR=os.path.abspath(".git"), GIT_WORK_TREE=root)
+        git("-C", root, "-c", "core.hooksPath=/dev/null", "read-tree", tree, env=env)
         paths = [p for p, v in result.items() if v != work[p] and v != MISSING]
+        # Git uses target attributes for tracked paths, falling back to local
+        # untracked attribute files in directories without a tracked rule.
+        for parent in {a for p in paths for a in Path(p).parents}:
+            attr = parent / ".gitattributes"
+            if str(attr) not in tracked and attr.is_file() and not attr.is_symlink():
+                dest = Path(root) / attr
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(attr, dest)
         if paths:
-            git("checkout-index", "--prefix=" + root + "/", "--", *paths, env=env)
+            git("-C", root, "checkout-index", "--", *paths, env=env)
         return {p: raw[p] if v == work[p] else incoming_raw(str(Path(root) / p), v[0], True)
                 for p, v in result.items()}
 
@@ -383,7 +392,7 @@ def incoming_execute(action, view):
         start = incoming_overlay(old, layers["work"])
         finish = incoming_overlay(target, layers["next_work"])
         layers["raw"] = {p: incoming_raw(p, prior[0], True) for p, prior in layers["work"].items()}
-        checkout_raw = incoming_bytes(finish, layers["work"], layers["raw"], layers["next_work"])
+        checkout_raw = incoming_bytes(finish, layers["work"], layers["raw"], layers["next_work"], staged.keys() | rows.keys())
         if saved:
             layers["next_raw"] = {p: saved["raw"].get(p, MISSING) for p in files}
         else:
@@ -470,7 +479,7 @@ def incoming_execute(action, view):
                 require(not reverse.returncode, "恢复补丁失败，请检查工作树")
             elif layered:
                 incoming_checkout(finish, start, layers["index"], final, layers["next_index"], layers["next_raw"])
-                reverse_raw = incoming_bytes(start, final, layers["next_raw"], prior)
+                reverse_raw = incoming_bytes(start, final, layers["next_raw"], prior, staged.keys() | rows.keys())
                 incoming_restore_bytes(layers["raw"], prior, reverse_raw)
             else:
                 git("read-tree", "-u", "-m", target, head, error="恢复失败，请核对索引和工作树")
