@@ -79,6 +79,36 @@ class PanelTest(unittest.TestCase):
         self.assertFalse(new.exists())
         self.assertEqual(self.code.read_text(), "edited")
 
+    def test_incoming_converted_checkout_and_failed_update(self):
+        self.prepare_flow()
+        self.git("remote", "add", "origin", "https://github.com/org/repo.git")
+        base = self.git("rev-parse", "HEAD")
+        (self.cwd / ".gitattributes").write_text("*.bat text eol=crlf\n")
+        bat = self.cwd / "script.bat"
+        bat.write_bytes(b"echo hello\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "crlf")
+        tip = self.git("rev-parse", "HEAD")
+        self.git("reset", "--hard", base)
+        preview = self.incoming("commits", head=tip)
+        self.incoming("commits", head=tip, expected=preview["token"])
+        self.assertEqual(bat.read_bytes(), b"echo hello\r\n")
+        point = self.git("rev-parse", "refs/nonoclaw/incoming")
+        self.git("commit", "--allow-empty", "-qm", "next")
+        nxt = self.git("rev-parse", "HEAD")
+        self.git("reset", "--hard", tip)
+        preview = self.incoming("commits", head=nxt)
+        lock = self.cwd / ".git/index.lock"
+        lock.touch()
+        try:
+            self.incoming("commits", head=nxt, expected=preview["token"], ok=False)
+        finally:
+            lock.unlink()
+        self.assertEqual(self.git("rev-parse", "refs/nonoclaw/incoming"), point)
+        self.incoming("rollback", expected=self.incoming("rollback")["token"])
+        self.assertEqual(self.git("rev-parse", "HEAD"), base)
+        self.assertFalse(bat.exists())
+
     def test_incoming_history(self):
         self.prepare_flow()
         self.git("remote", "add", "origin", "https://github.com/org/repo.git")

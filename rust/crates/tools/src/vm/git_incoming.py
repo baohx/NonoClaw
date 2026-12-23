@@ -60,12 +60,14 @@ def incoming_rows(old, new):
     return rows
 
 
-def incoming_file(path):
+def incoming_file(path, changes):
     digest = fingerprint(path)
     if digest is None:
         return ("000000", "0" * 40)
     mode = "100755" if os.stat(path).st_mode & stat.S_IXUSR else "100644"
-    return mode, git("hash-object", "--no-filters", "--", path)
+    # Git checkouts may have converted line endings. Host patches carry raw blobs.
+    conversion = "--no-filters" if changes else "--path=" + path
+    return mode, git("hash-object", conversion, "--", path)
 
 
 def incoming_backup(view, target, tree, changes):
@@ -77,7 +79,7 @@ def incoming_backup(view, target, tree, changes):
         parents += ["-p", target]
     record = json.dumps(dict(branch=view["branch"], after=target, changes=changes))
     point = git("commit-tree", tree, *parents, "-m", record, env=env)
-    git("update-ref", "--create-reflog", INCOMING_REF, point)
+    git("update-ref", "refs/nonoclaw/incoming-pending", point)
     return point
 
 
@@ -150,7 +152,11 @@ def incoming_execute(action, view):
     dirty = {f["path"]: f for f in view["files"]}
     files, skipped = [], 0
     for path, (before, after) in rows.items():
-        current = incoming_file(path)
+        if any(parent.is_symlink() or (parent.exists() and not parent.is_dir())
+               for parent in Path(path).parents) or Path(path).is_dir():
+            conflicts.append(path)
+            continue
+        current = incoming_file(path, changes)
         if changes and not undo and current == after:
             skipped += 1
             continue
@@ -177,7 +183,7 @@ def incoming_execute(action, view):
     patch = incoming_diff(old, target, files, True) if changes else None
     tree = incoming_tree(head, patch) if changes and not undo else git("rev-parse", target + "^{tree}")
     require(inspect_repo()[0]["version"] == view["version"] and
-            all(incoming_file(p) == rows[p][0] for p in files), "确认期间文件已变化，请重新预览")
+            all(incoming_file(p, changes) == rows[p][0] for p in files), "确认期间文件已变化，请重新预览")
     if changes:
         check = subprocess.run(["git", "apply", "--check", "--binary", "--whitespace=nowarn", "-"],
                                input=patch, capture_output=True, timeout=90)
@@ -195,7 +201,10 @@ def incoming_execute(action, view):
         except Exception:
             git("read-tree", "-u", "-m", target, head, error="分支已变化，请检查工作树和恢复点")
             raise
-    require(all(incoming_file(p) == rows[p][1] for p in files), "应用后文件与预览不一致，请检查恢复点")
+    if not undo:
+        git("update-ref", "--create-reflog", INCOMING_REF, point)
+        git("update-ref", "-d", "refs/nonoclaw/incoming-pending", point)
+    require(all(incoming_file(p, changes) == rows[p][1] for p in files), "应用后文件与预览不一致，请检查恢复点")
     if undo:
         git("update-ref", "-d", INCOMING_REF, point)
     return ("已回滚" if undo else "已应用，已保存恢复点") + " · " + summary

@@ -198,7 +198,7 @@ export default function App() {
 
   const agentRunning = useStore((s) => s.agentRunning);
   const multiRun = useStore((s) => s.multiRun);
-  const remoteCheck = useRemoteCheck(native && connectionStatus === "connected" ? projectPath : "",
+  const { remoteCheck, observe } = useRemoteCheck(native && connectionStatus === "connected" ? projectPath : "",
     !!fileTreeRoot && projectInfo?.cwd === fileTreeRoot && projectInfo.git?.source === "vm" &&
     projectInfo.git.state === "ready" && !agentRunning && !multiRun && !compacting && !blockedSwitch, gitAction);
   const cancelling = useStore((s) => s.cancelling);
@@ -467,7 +467,7 @@ export default function App() {
                 setWorkspace(!workspace);
               }}>
                 <Icon name={workspace ? "back" : "files"}/>{workspace ? "返回对话" : "文件与 Git"}
-                {!workspace && native && !!projectInfo?.git?.behind && <kbd title="远端新提交">↓ {projectInfo.git.behind}</kbd>}
+                {!workspace && native && !!remoteCheck?.behind && remoteCheck.branch === projectInfo?.git?.branch && remoteCheck.head === projectInfo?.git?.head && <kbd title="远端新提交">↓ {remoteCheck.behind}</kbd>}
               </button>
               {window.nonoDesktop && <>
                 <button onClick={() => openDesktop("wiki")} title="在 Obsidian 中打开全局知识库"><Icon name="book"/>知识库</button>
@@ -495,7 +495,7 @@ export default function App() {
                   git={projectInfo?.git ?? null}
                   hostImport={!!project?.can_rollback}
                   remoteCheck={remoteCheck}
-                  onAction={(action) => gitAction({ type: "git_action", cwd: projectPath, action })}
+                  onAction={(action) => gitAction({ type: "git_action", cwd: projectPath, action }).then(observe)}
                   onRefresh={() => send({ type: "git_refresh" })}
                   onShow={(sha) => send({ type: "git_show", sha })}
                   collapsed={!railSections.git}

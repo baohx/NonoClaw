@@ -3,11 +3,18 @@ import type { ClientMsg, GitResult } from "./types";
 import { getBrowserAccessToken, sanitizeBrowserText } from "./security";
 
 type Request = Extract<ClientMsg, { type: "git_action" }>;
-type Check = { cwd: string; checking: boolean; error?: string };
+type Check = { cwd: string; checking: boolean; error?: string; behind?: number; branch?: string; head?: string };
 
 export function useRemoteCheck(cwd: string, ready: boolean, request: (msg: Request) => Promise<GitResult>) {
   const [check, setCheck] = useState<Check>();
   const current = useRef<Check>();
+  function observe(result: GitResult) {
+    if (result.ok && result.view && result.cwd === current.current?.cwd) {
+      const { branch, head, distance } = result.view;
+      setCheck({ cwd: result.cwd, checking: false, branch, head, behind: distance?.[1] });
+    }
+    return result;
+  }
   useEffect(() => {
     current.current = undefined;
     setCheck(undefined);
@@ -29,9 +36,10 @@ export function useRemoteCheck(cwd: string, ready: boolean, request: (msg: Reque
           action: { kind: "fetch", version: view.version, remote: view.remote, background: true } });
       }
       if (current.current === pending) {
-        setCheck({ cwd, checking: false, error: result.ok ? undefined : sanitizeBrowserText(result.message) });
+        if (result.ok && result.view) observe(result);
+        else setCheck({ cwd, checking: false, error: sanitizeBrowserText(result.message) });
       }
     });
   }, [cwd, ready, request]);
-  return check?.cwd === cwd ? check : undefined;
+  return { remoteCheck: check?.cwd === cwd ? check : undefined, observe };
 }
