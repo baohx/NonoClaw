@@ -64,11 +64,18 @@ fn default_stdio() -> String {
 /// MCP command, args and env values so portable deployments can reference the
 /// bundled config directory without baking absolute paths into settings.json.
 fn expand_placeholders(raw: &str) -> String {
+    expand_placeholders_with(raw, |key| std::env::var_os(key))
+}
+
+fn expand_placeholders_with(
+    raw: &str,
+    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> String {
     let mut out = raw.to_string();
     for key in ["NONOCLAW_HOME", "HOME", "USERPROFILE"] {
         let placeholder = format!("${{{key}}}");
         if out.contains(&placeholder) {
-            if let Some(value) = std::env::var_os(key) {
+            if let Some(value) = lookup(key) {
                 out = out.replace(&placeholder, &value.to_string_lossy());
             }
         }
@@ -1030,13 +1037,17 @@ mod tests {
 
     #[test]
     fn expands_nonoclaw_home_placeholder() {
-        std::env::set_var("NONOCLAW_HOME", "C:\\Portable\\NonoClaw\\.nonoclaw");
+        // TaskStore and other parallel tests also consume NONOCLAW_HOME.
+        let lookup =
+            |key: &str| (key == "NONOCLAW_HOME").then(|| r"C:\Portable\NonoClaw\.nonoclaw".into());
         assert_eq!(
-            expand_placeholders("${NONOCLAW_HOME}/bin/mcp-server.js"),
-            "C:\\Portable\\NonoClaw\\.nonoclaw/bin/mcp-server.js"
+            expand_placeholders_with("${NONOCLAW_HOME}/bin/mcp-server.js", lookup),
+            r"C:\Portable\NonoClaw\.nonoclaw/bin/mcp-server.js"
         );
-        // Unknown placeholders pass through untouched.
-        assert_eq!(expand_placeholders("${WORKSPACE}/x"), "${WORKSPACE}/x");
+        assert_eq!(
+            expand_placeholders_with("${HOME}/${WORKSPACE}/x", lookup),
+            "${HOME}/${WORKSPACE}/x"
+        );
     }
 
     #[tokio::test]
