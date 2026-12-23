@@ -467,7 +467,8 @@ export interface GitPublishPreview {
 export type GitAction =
   | { kind: "advanced"; version: string; op: string; args?: Record<string, unknown> }
   | { kind: "inspect" | "align" | "alignment_status" }
-  | { kind: "fetch"; version: string; remote: string }
+  | { kind: "fetch"; version: string; remote: string; background?: boolean }
+  | { kind: "incoming"; source: "remote" | "changes" | "commits" | "rollback"; remote?: string; version: string; expected: string }
   | { kind: "switch" | "create" | "advance"; version: string; target: string }
   | { kind: "merge"; version: string; target: string; name: string; email: string }
   | { kind: "connect"; version: string; remote: string }

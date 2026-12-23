@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 VM = Path(__file__).resolve().parents[2] / "rust/crates/tools/src/vm"
-SCRIPT = "\n".join((VM / (name + ".py")).read_text() for name in ['git_import', 'git_flow', 'git_diff', 'git_repo', 'git_github', 'git_proof', 'git_action'])
+SCRIPT = "\n".join((VM / (name + ".py")).read_text() for name in ['git_import', 'git_flow', 'git_diff', 'git_repo', 'git_github', 'git_proof', 'git_incoming', 'git_action'])
 
 
 class PanelTest(unittest.TestCase):
@@ -33,6 +33,83 @@ class PanelTest(unittest.TestCase):
         reply = json.loads(result.splitlines()[-1])
         self.assertEqual(reply["ok"], ok, reply["message"])
         return reply["view"]
+
+    def incoming(self, source, data=b"", expected="", ok=True, **kwargs):
+        view = self.action("inspect")
+        request = dict(kind="incoming", source=source, version=view["version"], expected=expected, **kwargs)
+        if source in ("commits", "changes"):
+            request["host"] = dict(head=kwargs.get("head", view["head"]), size=len(data),
+                                   origin="org/repo", branch="feature")
+        payload = json.dumps(request).encode() + b"\n" + data + b"ok\n"
+        out = subprocess.check_output(["python3", "-I", "-c", SCRIPT], cwd=self.cwd, env=self.env, input=payload)
+        result = json.loads(out.splitlines()[-1])
+        self.assertEqual(result["ok"], ok, result)
+        if ok and not expected:
+            self.assertIsNotNone(result["view"])
+            return json.loads(result["preview"])
+        return result
+
+    def test_changes_and_undo(self):
+        self.prepare_flow()
+        self.git("remote", "add", "origin", "https://github.com/org/repo.git")
+        self.code.write_text("host")
+        new = self.cwd/"binary"
+        new.write_bytes(b"\0data")
+        self.git("add", "-A")
+        patch = self.git("diff", "--cached", "--binary", "--full-index").encode()+b"\n\n"
+        self.git("reset", "--hard")
+        self.code.write_text("VM")
+        preview = self.incoming("changes", patch)
+        self.assertEqual(preview["conflicts"], ["code"])
+        self.assertEqual(preview["files"], ["binary"])
+        self.assertFalse(new.exists())
+        self.code.write_text("edited")
+        self.incoming("changes", patch, expected=preview["token"], ok=False)
+        self.assertFalse(new.exists())
+        preview = self.incoming("changes", patch)
+        self.incoming("changes", patch, expected=preview["token"])
+        self.assertEqual(new.read_bytes(), b"\0data")
+        self.assertEqual(self.code.read_text(), "edited")
+        undo = self.incoming("rollback")
+        new.write_bytes(b"changed after import")
+        self.incoming("rollback", expected=undo["token"], ok=False)
+        self.assertFalse(self.incoming("rollback")["canApply"])
+        new.write_bytes(b"\0data")
+        self.incoming("rollback", expected=undo["token"])
+        self.assertFalse(new.exists())
+        self.assertEqual(self.code.read_text(), "edited")
+
+    def test_incoming_history(self):
+        self.prepare_flow()
+        self.git("remote", "add", "origin", "https://github.com/org/repo.git")
+        base = self.git("rev-parse", "HEAD")
+        other = self.cwd/"other"
+        other.write_text("new")
+        self.git("add", "other")
+        self.git("commit", "-qm", "second")
+        new = self.git("rev-parse","HEAD")
+        bundle = self.root/"head.bundle"
+        self.git("bundle", "create", str(bundle), "HEAD", "^" + base)
+        self.git("reset", "--hard", base)
+        other.write_text("VM")
+        transfer = dict(head=new, data=bundle.read_bytes())
+        plan = self.incoming("commits", **transfer)
+        self.assertFalse(plan["canApply"])
+        self.assertEqual(plan["conflicts"], ["other"])
+        other.unlink()
+        self.code.write_text("staged")
+        self.git("add", "code")
+        self.code.write_text("working")
+        plan = self.incoming("commits", **transfer)
+        self.incoming("commits", expected=plan["token"], **transfer)
+        self.assertEqual(self.git("rev-parse","HEAD"), new)
+        self.assertEqual(other.read_text(), "new")
+        restore = self.incoming("rollback")
+        self.incoming("rollback", expected=restore["token"])
+        self.assertFalse(other.exists())
+        self.assertEqual(self.git("rev-parse", "HEAD"), base)
+        self.assertEqual(self.git("show", ":code"), "staged")
+        self.assertEqual(self.code.read_text(), "working")
 
     def prepare_flow(self):
         self.git("init", "-q", "-b", "main")

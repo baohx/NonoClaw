@@ -29,6 +29,7 @@ mod github_cloud;
 #[cfg(unix)]
 mod github_publish;
 mod github_wire;
+mod incoming_host;
 mod migration;
 pub mod project;
 pub mod qemu;

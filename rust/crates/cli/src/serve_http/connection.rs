@@ -1782,6 +1782,27 @@ async fn handle_ws(
                 } else if state.session_hub.outstanding_count().await != 0 {
                     Outcome::failed("请等待当前任务结束后再进行 Git 操作")
                 } else {
+                    if matches!(
+                        action,
+                        git_action::Action::Fetch {
+                            background: true,
+                            ..
+                        }
+                    ) {
+                        let (state, tx, generation) =
+                            (state.clone(), tx.clone(), socket.generation);
+                        drop(transition);
+                        tokio::spawn(async move {
+                            let result = git_action::apply(project.cwd(), action, request_id).await;
+                            let socket = ProjectSocket {
+                                state: &state,
+                                tx: &tx,
+                                generation,
+                            };
+                            socket.send(ServerMsg::GitResult { cwd, result }).await;
+                        });
+                        continue;
+                    }
                     git_action::apply(project.cwd(), action, request_id).await
                 };
                 drop(transition);

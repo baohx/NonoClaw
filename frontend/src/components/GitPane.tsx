@@ -14,6 +14,8 @@ export function gitStatus(git: GitInfo) {
 
 interface Props {
   native: boolean;
+  hostImport: boolean;
+  remoteCheck?: { checking: boolean; error?: string };
   git: GitInfo | null;
   onAction: (action: GitAction) => Promise<GitResult>;
   onRefresh: () => void;
@@ -22,7 +24,7 @@ interface Props {
   onToggleCollapsed?: () => void;
 }
 
-export default function GitPane({ git, native, onAction, onRefresh, onShow, collapsed, onToggleCollapsed }: Props) {
+export default function GitPane({ git, native, hostImport, remoteCheck, onAction, onRefresh, onShow, collapsed, onToggleCollapsed }: Props) {
   const [q, setQ] = useState("");
   const filtered = useMemo(() => {
     if (!git) return [];
@@ -52,7 +54,9 @@ export default function GitPane({ git, native, onAction, onRefresh, onShow, coll
           <span className="gitpane__title">git{git && ` · ${gitSource(git)}`}</span>
           {dirty > 0 && <span className="gitpane__dirty-dot" title={`${dirty} uncommitted change${dirty === 1 ? "" : "s"}`} />}
         </button>
-        {git?.source === "vm" && ["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname) && <VmGitManager git={git} native={native} onAction={onAction} />}
+        {git?.source === "vm" && ["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname) && (remoteCheck?.checking
+          ? <span role="status" className="git-none">检查远端…</span>
+          : <VmGitManager hostImport={hostImport} git={git} native={native} onAction={onAction} />)}
         <button className="iconbtn" onClick={onRefresh} title="Refresh status">
           ↻
         </button>
@@ -63,6 +67,7 @@ export default function GitPane({ git, native, onAction, onRefresh, onShow, coll
 
         {git?.state === "ready" && (
           <>
+            {remoteCheck?.error && <div className="git-none" role="status" title={remoteCheck.error}>打开项目时未能检查远端，请在管理中重试。</div>}
             <div className="git-branch">
               ⎇ {git.branch ?? "HEAD"}
               {git.user ? <span style={{ color: "var(--faint)" }}> · {git.user}</span> : null}

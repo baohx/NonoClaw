@@ -1,0 +1,52 @@
+import { applicable, type Source, type IncomingPreview } from "../incoming";
+import { sanitizeBrowserText } from "../security";
+
+const titles: Record<Source, string> = {
+  remote: "更新当前分支", changes: "导入宿主机未提交修改", commits: "导入宿主机提交", rollback: "回滚上次操作",
+};
+
+export type IncomingPlan = { kind: "incoming"; source: Source; preview: IncomingPreview };
+
+export function IncomingReview({ plan, apply, cancel }: {
+  plan: IncomingPlan; apply: () => void; cancel: () => void;
+}) {
+  const p = plan.preview;
+  const canApply = applicable(p, plan.source);
+  return <>
+    <strong>{titles[plan.source]} · 预览</strong>
+    <p>{sanitizeBrowserText(p.summary)}</p>
+    {p.conflicts.length > 0 && <section role="alert" className="vm-git-error">
+      {canApply ? "以下冲突文件会跳过，保留 VM 中的内容。" : "操作已暂停，请先处理以下冲突。"}
+      <pre>{p.conflicts.map(sanitizeBrowserText).join("\n")}</pre>
+    </section>}
+    {p.commits.length > 0 && <details open><summary>提交 · {p.commits.length}</summary>
+      <section><pre>{p.commits.map(sanitizeBrowserText).join("\n")}</pre></section></details>}
+    {p.files.length > 0 && <details open><summary>文件 · {p.files.length}</summary>
+      <section><pre>{p.files.map(sanitizeBrowserText).join("\n")}</pre></section></details>}
+    {p.diff && <section><strong>代码差异</strong><pre>{sanitizeBrowserText(p.diff)}</pre></section>}
+    <footer>
+      <button onClick={cancel}>返回</button>
+      {canApply && <button className="primary" onClick={apply}>
+        {p.conflicts.length ? "仅导入无冲突文件" : `确认${titles[plan.source]}`}
+      </button>}
+    </footer>
+  </>;
+}
+
+export function IncomingActions({ hostImport, remote, behind, preview }: {
+  hostImport: boolean; remote: boolean; behind?: number; preview: (source: Source, quick?: boolean) => void;
+}) {
+  return <details className="vm-incoming" open>
+    <summary>更新与导入{behind ? ` · 远端有 ${behind} 个新提交` : ""}</summary>
+    {remote && <div>
+      <button className="primary" onClick={() => preview("remote", true)}>一键更新到最新版本</button>
+      <button onClick={() => preview("remote")}>预览远端变更</button>
+    </div>}
+    <div>
+      {hostImport && <><button onClick={() => preview("commits")}>导入宿主机提交</button>
+      <button onClick={() => preview("changes")}>导入未提交修改</button></>}
+      <button onClick={() => preview("rollback")}>回滚上次操作</button>
+    </div>
+    <p>更新只快进当前分支。导入和回滚需先预览，不会覆盖冲突文件。{hostImport && "宿主机有未推送的提交时，请先导入提交。"}</p>
+  </details>;
+}

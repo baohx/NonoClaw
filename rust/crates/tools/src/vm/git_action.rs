@@ -35,6 +35,15 @@ pub struct Publication {
     repo_id: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum IncomingSource {
+    Remote,
+    Changes,
+    Commits,
+    Rollback,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
@@ -53,7 +62,17 @@ pub enum Action {
         #[serde(default)]
         args: serde_json::Value,
     },
+    Incoming {
+        version: String,
+        source: IncomingSource,
+        #[serde(default)]
+        expected: String,
+        #[serde(default)]
+        remote: String,
+    },
     Fetch {
+        #[serde(default)]
+        background: bool,
         version: String,
         #[serde(default)]
         remote: String,
@@ -209,6 +228,7 @@ pub(super) async fn prepare_native(
     let proxy = if let Some(slug) = super::github::slug(source) {
         // Request a read-only transport. Never run the hybrid metadata import.
         let read = Action::Fetch {
+            background: false,
             version: String::new(),
             remote: format!("https://github.com/{slug}.git"),
         };
@@ -298,6 +318,16 @@ async fn execute(cwd: &Path, action: Action, request_id: Option<String>) -> Resu
         settings.vm_mode() && settings.workspace_mode.as_deref() == Some("isolated"),
         "仅支持隔离 VM 工作区"
     );
+    if matches!(
+        action,
+        Action::Incoming { .. }
+            | Action::Fetch {
+                background: true,
+                ..
+            }
+    ) {
+        ensure!(native, "此操作仅用于 VM 原生工作区");
+    }
     let inst = backend::load_instance(cwd, "default")
         .filter(|i| backend::guest_ready_for_project(cwd, i))
         .context("当前项目的 VM 尚未就绪")?;
@@ -376,6 +406,7 @@ async fn execute(cwd: &Path, action: Action, request_id: Option<String>) -> Resu
         && matches!(
             action,
             Action::Fetch { .. }
+                | Action::Incoming { .. }
                 | Action::Push { .. }
                 | Action::PublishPreview { .. }
                 | Action::Publish(_)
@@ -443,11 +474,43 @@ async fn run(
     if let Some(id) = request_id {
         payload["request_id"] = serde_json::Value::String(id);
     }
+    let incoming = matches!(action, Action::Incoming { .. });
+    let transfer = if let Action::Incoming {
+        source: source @ (IncomingSource::Changes | IncomingSource::Commits),
+        version,
+        ..
+    } = action
+    {
+        ensure!(
+            host.is_none() && super::workspace_migration::validate(cwd)?.is_some(),
+            "仅从宿主机迁移的原生项目可导入对应仓库"
+        );
+        let kind = if *source == IncomingSource::Changes {
+            "changes"
+        } else {
+            "commits"
+        };
+        let current = Box::pin(run(cwd, inst, &Action::Inspect, None))
+            .await?
+            .view
+            .context("请先检查 VM 仓库")?;
+        ensure!(&current.version == version, "VM 已变化，请刷新");
+        let (file, meta) = super::incoming_host::export(cwd, kind, &current.head).await?;
+        ensure!(
+            super::github::repo(&current.remote).is_some_and(|slug| meta["origin"] == slug),
+            "宿主机与 VM 的 GitHub 仓库不一致"
+        );
+        payload["host"] = meta;
+        Some(tokio::fs::File::from_std(file.into_file()))
+    } else {
+        None
+    };
     let mut data = serde_json::to_vec(&payload)?;
     ensure!(data.len() <= 128 * 1024, "请求过长，请减少选中文件");
     data.push(b'\n');
-    let bundle = if matches!(action,Action::Import{ref source,..} if source==".nonoclaw/import.bundle")
-    {
+    let bundle = if transfer.is_some() {
+        transfer
+    } else if matches!(action,Action::Import{ref source,..} if source==".nonoclaw/import.bundle") {
         Some(tokio::fs::File::from_std(
             sync_host::import_bundle(cwd)
                 .context("无法打开项目下的 .nonoclaw/import.bundle，请先导出历史")?,
@@ -469,18 +532,42 @@ async fn run(
         "\n",
         include_str!("git_proof.py"),
         "\n",
+        include_str!("git_incoming.py"),
+        "\n",
         include_str!("git_action.py")
     )
     .replace('\'', "'\\''");
-    let proxy = super::github::for_action(cwd, inst, action).await?;
+    let proxy = if let Action::Incoming {
+        source: IncomingSource::Remote,
+        remote,
+        ..
+    } = action
+    {
+        super::github::for_action(
+            cwd,
+            inst,
+            &Action::Fetch {
+                background: false,
+                version: String::new(),
+                remote: remote.clone(),
+            },
+        )
+        .await?
+    } else {
+        super::github::for_action(cwd, inst, action).await?
+    };
     let env = proxy
         .as_ref()
         .map(|bridge| format!("env NONOCLAW_GITHUB_API={} ", bridge.port))
         .unwrap_or_default();
     let mut child = Command::new("ssh")
-        .args(ssh::network_args(cwd, inst, &format!(
+        .args(ssh::network_args(
+            cwd,
+            inst,
+            &format!(
             "cd '{root}' && test \"$(pwd -P)\" = '{root}' && exec {env}python3 -I -c '{script}'"
-        )))
+        ),
+        ))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -491,8 +578,12 @@ async fn run(
     input.write_all(&data).await?;
     let mut writer = if let Some(mut file) = bundle {
         tokio::io::copy(&mut file, &mut input).await?;
-        drop(input);
-        None
+        if incoming {
+            Some(input)
+        } else {
+            drop(input);
+            None
+        }
     } else {
         Some(input)
     };
@@ -503,7 +594,8 @@ async fn run(
             Reply::Verify { check } => {
                 ensure!(
                     !checked
-                        && (matches!(action, Action::Stage { .. } | Action::Commit { .. })
+                        && (incoming
+                            || matches!(action, Action::Stage { .. } | Action::Commit { .. })
                             || matches!(action, Action::Advanced { op, .. } if matches!(op.as_str(), "diff_preview" | "diff_stage" | "diff_unstage"))),
                     "VM 校验请求异常"
                 );
@@ -598,7 +690,9 @@ async fn run(
 }
 
 pub async fn apply(cwd: &Path, action: Action, request_id: Option<String>) -> Outcome {
-    let seconds = if matches!(
+    let seconds = if matches!(action, Action::Fetch { background: true, .. }) {
+        25
+    } else if matches!(
         action,
         Action::Align | Action::Inspect | Action::AlignmentStatus
     ) {

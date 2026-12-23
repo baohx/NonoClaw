@@ -258,6 +258,7 @@ test "$(git config --get nonoclaw.pushBranch)" = bot/test"#;
     ensure!(view["extra"]["githubApp"]["pushBranch"] == "bot/test");
     ensure!(view["extra"]["canPublish"] == false);
     let action = Action::Fetch {
+        background: false,
         remote: view["remote"].as_str().unwrap().into(),
         version: view["version"].as_str().unwrap().into(),
     };

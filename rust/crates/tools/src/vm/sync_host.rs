@@ -185,17 +185,27 @@ pub(super) fn executable(root: &Path, path: &str) -> io::Result<bool> {
 }
 
 pub(super) fn get(root: &Path, path: &str, expected: &str) -> io::Result<(Vec<u8>, u32)> {
-    let (_parent, file) = target(root, path, false)?;
-    let mut source = open_regular(&file)?;
-    let mut bytes = Vec::new();
-    let before = source.metadata()?;
-    source.read_to_end(&mut bytes)?;
-    verify_read(&file, &before)?;
+    let (bytes, mode) = read_bounded(root, path, u64::MAX)?;
     if format!("{:x}", Sha256::digest(&bytes)) != expected {
         return Err(io::Error::other(format!(
             "host changed during sync: {path}"
         )));
     }
+    Ok((bytes, mode))
+}
+
+pub(super) fn read_bounded(root: &Path, path: &str, limit: u64) -> io::Result<(Vec<u8>, u32)> {
+    let (_parent, file) = target(root, path, false)?;
+    let mut source = open_regular(&file)?;
+    let mut bytes = Vec::new();
+    let before = source.metadata()?;
+    if before.len() > limit {
+        return Err(io::Error::other("文件超出导入大小限制"));
+    }
+    Read::by_ref(&mut source)
+        .take(limit)
+        .read_to_end(&mut bytes)?;
+    verify_read(&file, &before)?;
     #[cfg(unix)]
     let mode = {
         use std::os::unix::fs::PermissionsExt;

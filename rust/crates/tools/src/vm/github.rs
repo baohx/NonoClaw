@@ -39,7 +39,7 @@ pub(super) fn repo(url: &str) -> Option<String> {
 
 // Only read literal values. Do not run host Git, expand includes or follow
 // symlinks supplied by a workspace.
-fn config(path: &Path, section: &str, key: &str) -> Option<String> {
+pub(super) fn config(path: &Path, section: &str, key: &str) -> Option<String> {
     let meta = path.symlink_metadata().ok()?;
     if !meta.is_file() || meta.len() > 1024 * 1024 {
         return None;

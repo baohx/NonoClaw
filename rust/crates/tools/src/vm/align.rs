@@ -20,10 +20,10 @@ use tokio::{
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-struct Host {
-    branch: String,
-    head: String,
-    origin: Option<String>,
+pub(super) struct Host {
+    pub(super) branch: String,
+    pub(super) head: String,
+    pub(super) origin: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -80,7 +80,7 @@ pub(super) fn host_origin(repo: &Repository, cwd: &Path) -> Result<Option<String
         *slot = Some(value.to_owned());
     }
     ensure!(
-        origin == github::local(cwd, "[remote \"origin\"]", "url")
+        origin == github::config(&cwd.join(".git/config"), "[remote \"origin\"]", "url")
             && push
                 .as_deref()
                 .is_none_or(|url| alignment_repo(url) == origin.as_deref().and_then(alignment_repo)),
@@ -89,7 +89,7 @@ pub(super) fn host_origin(repo: &Repository, cwd: &Path) -> Result<Option<String
     Ok(origin)
 }
 
-fn host(cwd: &Path) -> Result<Option<Host>> {
+pub(super) fn host(cwd: &Path) -> Result<Option<Host>> {
     let dir = cwd.join(".git");
     if !dir.try_exists()? && !dir.is_symlink() {
         return Ok(None);
@@ -150,6 +150,16 @@ fn host(cwd: &Path) -> Result<Option<Host>> {
 }
 
 fn pack(cwd: &Path, target: &Host, base: &str) -> Result<File> {
+    history_pack(cwd, target, base, 512 * 1024 * 1024, false)
+}
+
+pub(super) fn history_pack(
+    cwd: &Path,
+    target: &Host,
+    base: &str,
+    limit: usize,
+    incremental: bool,
+) -> Result<File> {
     ensure!(
         host(cwd)?.as_ref() == Some(target),
         "宿主机版本已变化，请重试"
@@ -158,9 +168,18 @@ fn pack(cwd: &Path, target: &Host, base: &str) -> Result<File> {
     let tip = Oid::from_str(&target.head)?;
     let mut walk = repo.revwalk()?;
     walk.push(tip)?;
+    let mut known = HashSet::new();
     if let Ok(id) = Oid::from_str(base) {
         if repo.graph_descendant_of(tip, id).unwrap_or(false) {
             walk.hide(id)?;
+            if incremental {
+                let base_tree = repo.find_commit(id)?.tree()?;
+                known.insert(base_tree.id());
+                base_tree.walk(git2::TreeWalkMode::PreOrder, |_, entry| {
+                    known.insert(entry.id());
+                    git2::TreeWalkResult::Ok
+                })?;
+            }
         }
     }
     let mut builder = repo.packbuilder()?;
@@ -173,7 +192,9 @@ fn pack(cwd: &Path, target: &Host, base: &str) -> Result<File> {
             if !seen.insert((id, config)) {
                 continue;
             }
-            builder.insert_object(id, None)?;
+            if !known.contains(&id) {
+                builder.insert_object(id, None)?;
+            }
             for entry in &repo.find_tree(id)? {
                 let name = entry.name().context("Git 历史含非 UTF-8 路径")?;
                 ensure!(
@@ -181,12 +202,23 @@ fn pack(cwd: &Path, target: &Host, base: &str) -> Result<File> {
                         && !(config && name.eq_ignore_ascii_case("gcloud")),
                     "Git 历史包含敏感路径，已停止导出"
                 );
+                if incremental {
+                    ensure!(
+                        !name.contains(['\\', ':'])
+                            && !name.chars().any(char::is_control)
+                            && !name.eq_ignore_ascii_case(".git")
+                            && matches!(entry.filemode(), 0o040000 | 0o100644 | 0o100755),
+                        "宿主机历史包含不安全路径、链接或子模块，无法导入"
+                    );
+                }
                 match entry.kind() {
                     Some(git2::ObjectType::Tree) => {
                         trees.push((entry.id(), name.eq_ignore_ascii_case(".config")))
                     }
                     Some(git2::ObjectType::Blob) => {
-                        builder.insert_object(entry.id(), Some(name))?
+                        if !known.contains(&entry.id()) {
+                            builder.insert_object(entry.id(), Some(name))?
+                        }
                     }
                     Some(git2::ObjectType::Commit) => (), // gitlink
                     _ => anyhow::bail!("无法导出此 Git 对象"),
@@ -199,10 +231,14 @@ fn pack(cwd: &Path, target: &Host, base: &str) -> Result<File> {
     let mut written = true;
     let result = builder.foreach(|chunk| {
         len += chunk.len();
-        written = len <= 512 * 1024 * 1024 && file.write_all(chunk).is_ok();
+        written = len <= limit && file.write_all(chunk).is_ok();
         written
     });
-    ensure!(written, "Git 历史包超过 512 MiB 或临时磁盘不足");
+    ensure!(
+        written,
+        "Git 历史包超过 {} MiB 或临时磁盘不足",
+        limit / 1024 / 1024
+    );
     result?;
     file.rewind()?;
     Ok(file)

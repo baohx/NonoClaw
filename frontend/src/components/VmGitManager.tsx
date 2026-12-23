@@ -1,3 +1,5 @@
+import { incoming, readPreview, applicable } from "../incoming";
+import { IncomingActions, IncomingReview, type IncomingPlan } from "./VmGitIncoming";
 import { VmGitFlow, GitHistory } from "./VmGitFlow";
 import { VmGitDiff } from "./VmGitDiff";
 import { VmGitGithub } from "./VmGitGithub";
@@ -8,17 +10,18 @@ import type { GitAction, GitInfo, GitResult } from "../types";
 import { sanitizeBrowserText } from "../security";
 
 const actions = { create: "新建并切换", switch: "切换", advance: "快进", merge: "合并" };
-type Plan = { kind: keyof typeof actions; target: string } | { kind: "align" } | { kind: "push" }
+type Plan = IncomingPlan | { kind: keyof typeof actions; target: string } | { kind: "align" } | { kind: "push" }
   | { kind: "publish"; name: string };
 const label = (ref: string) => ref.replace(/^refs\/heads\//, "本地 · ").replace(/^refs\/remotes\//, "");
 
 type Props = {
   git: GitInfo;
   native: boolean;
+  hostImport: boolean;
   onAction: (action: GitAction) => Promise<GitResult>;
 };
 
-export default function VmGitManager({ git, native, onAction }: Props) {
+export default function VmGitManager({ git, native, hostImport, onAction }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [result, setResult] = useState<GitResult | null>(null);
   const [pending, setPending] = useState<GitAction["kind"] | null>(null);
@@ -50,20 +53,35 @@ export default function VmGitManager({ git, native, onAction }: Props) {
   const expected = previewKey === importKey ? result?.preview : undefined;
   const bundle = source.trim().endsWith(".bundle");
 
-  async function run(action: GitAction) {
+  async function run(action: GitAction, quick = false) {
     if (busy) return;
     const publishing = action.kind === "publish_preview" || action.kind === "publish";
     if (!publishing) setPlan(null);
     setTarget("");
     setPending(action.kind);
     setPartial(false);
-    const next = await onAction(action);
+    let next = await onAction(action);
+    if (action.kind === "incoming" && !action.expected && !next.view && view) {
+      next = { ...next, ok: false, view, message: next.ok ? "预览数据不完整，请重新检查仓库。" : next.message };
+    }
+    if (action.kind === "incoming" && !action.expected && next.ok) {
+      const preview = readPreview(next.preview);
+      if (!preview || !next.view) {
+        next = { ...next, ok: false, message: "预览数据不完整，请重新检查仓库。" };
+      } else if (!view || next.view.branch !== view.branch || next.view.head !== view.head || next.view.remote !== view.remote) {
+        next = { ...next, ok: false, message: "分支、提交或远端已变化，请重新预览。" };
+      } else if (quick && action.source === "remote" && applicable(preview, action.source)) {
+        next = await onAction(incoming(next.view, action.source, preview.token));
+      } else {
+        setPlan({ kind: "incoming", source: action.source, preview });
+      }
+    }
     setResult(next);
     if (publishing) {
       if (next.ok && action.kind === "publish") setPlan(null);
       else setPlan({ kind: "publish", name: action.name });
     }
-    if (next.preview) setPreviewKey(importKey);
+    if (action.kind === "import" && next.preview) setPreviewKey(importKey);
     if (next.ok && action.kind === "create") setNewBranch("");
     if (next.ok && action.kind === "commit") setMessage("");
     setPending(null);
@@ -164,7 +182,12 @@ export default function VmGitManager({ git, native, onAction }: Props) {
         {plan?.kind === "publish" && !busy && !view?.extra?.flow && <VmGitPublish
           view={view} preview={result?.ok ? view?.extra?.publish : undefined} requestedName={plan.name}
           cancel={() => setPlan(null)} run={run} />}
+        {view && plan?.kind === "incoming" && <IncomingReview plan={plan}
+          cancel={() => setPlan(null)}
+          apply={() => run(incoming(view, plan.source, plan.preview.token))} />}
         {view && !view.extra?.flow && !plan && <>
+          {native && view.head && view.branch && <IncomingActions hostImport={hostImport && github} remote={github} behind={view.distance?.[1]}
+            preview={(source, quick) => run(incoming(view, source), quick)} />}
           {publishButton && <footer>{publishButton}</footer>}
           {app && <p>GitHub App · {app.repository} · {app.pushBranch ? `仅允许推送到 ${app.pushBranch}` : "只读"}</p>}
           {cursorOrigin && <p>Cursor Origin · {!native && "支持与宿主机对齐。"}面板暂不支持获取和推送，请在已登录 Cursor 的环境中操作。</p>}
