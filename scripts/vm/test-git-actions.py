@@ -79,6 +79,21 @@ class PanelTest(unittest.TestCase):
         self.assertFalse(new.exists())
         self.assertEqual(self.code.read_text(), "edited")
 
+    def test_patch_checkout_conversion(self):
+        self.prepare_flow()
+        self.git("remote", "add", "origin", "https://github.com/org/repo.git")
+        self.git("config", "core.autocrlf", "true")
+        file = self.cwd / "new.txt"
+        file.write_bytes(b"hi\n")
+        self.git("add", "new.txt")
+        patch = self.git("diff", "--cached", "--binary", "--full-index").encode() + b"\n"
+        self.git("reset", "--hard")
+        preview = self.incoming("changes", patch)
+        self.incoming("changes", patch, expected=preview["token"])
+        self.assertEqual(file.read_bytes(), b"hi\r\n")
+        self.incoming("rollback", expected=self.incoming("rollback")["token"])
+        self.assertFalse(file.exists())
+
     def test_incoming_converted_checkout_and_failed_update(self):
         self.prepare_flow()
         self.git("remote", "add", "origin", "https://github.com/org/repo.git")

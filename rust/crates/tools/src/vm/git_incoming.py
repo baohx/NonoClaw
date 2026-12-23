@@ -60,14 +60,12 @@ def incoming_rows(old, new):
     return rows
 
 
-def incoming_file(path, changes):
+def incoming_file(path):
     digest = fingerprint(path)
     if digest is None:
         return ("000000", "0" * 40)
     mode = "100755" if os.stat(path).st_mode & stat.S_IXUSR else "100644"
-    # Git checkouts may have converted line endings. Host patches carry raw blobs.
-    conversion = "--no-filters" if changes else "--path=" + path
-    return mode, git("hash-object", conversion, "--", path)
+    return mode, git("hash-object", "--path=" + path, "--", path)
 
 
 def incoming_backup(view, target, tree, changes):
@@ -155,7 +153,7 @@ def incoming_execute(action, view):
                for parent in Path(path).parents) or Path(path).is_dir():
             conflicts.append(path)
             continue
-        current = incoming_file(path, changes)
+        current = incoming_file(path)
         if changes and not undo and current == after:
             skipped += 1
             continue
@@ -182,7 +180,7 @@ def incoming_execute(action, view):
     patch = incoming_diff(old, target, files, True) if changes else None
     tree = incoming_tree(head, patch) if changes and not undo else git("rev-parse", target + "^{tree}")
     require(inspect_repo()[0]["version"] == view["version"] and
-            all(incoming_file(p, changes) == rows[p][0] for p in files), "确认期间文件已变化，请重新预览")
+            all(incoming_file(p) == rows[p][0] for p in files), "确认期间文件已变化，请重新预览")
     if changes:
         check = subprocess.run(["git", "apply", "--check", "--binary", "--whitespace=nowarn", "-"],
                                input=patch, capture_output=True, timeout=90)
@@ -212,7 +210,7 @@ def incoming_execute(action, view):
             else:
                 git("read-tree", "-u", "-m", head, target, error="工作树有冲突，已停止更新")
             applied = True
-            require(all(incoming_file(p, changes) == rows[p][1] for p in files),
+            require(all(incoming_file(p) == rows[p][1] for p in files),
                     "应用后文件与预览不一致，请检查工作树")
             send("commit")
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -224,8 +222,11 @@ def incoming_execute(action, view):
         wanted = "" if undo else point
         if (changes and active != wanted) or (not changes and actual == head):
             if changes:
-                require(all(incoming_file(p, True) == rows[p][1] for p in files),
-                        "文件已被再次修改，已停止自动恢复，请核对工作树")
+                if not all(incoming_file(p) == rows[p][1] for p in files):
+                    if not undo and active == previous:
+                        git("-c", "core.hooksPath=/dev/null", "update-ref", "--create-reflog",
+                            INCOMING_REF, point, previous or "0" * 40)
+                    raise ValueError("应用后文件内容不同，已保留恢复点，请核对工作树")
                 reverse = subprocess.run(["git", "apply", "--reverse", "--binary", "--whitespace=nowarn", "-"],
                                          input=patch, capture_output=True, timeout=90)
                 require(not reverse.returncode, "恢复补丁失败，请检查工作树")
@@ -233,10 +234,10 @@ def incoming_execute(action, view):
                 git("read-tree", "-u", "-m", target, head, error="恢复失败，请核对索引和工作树")
             if active == wanted and previous != active:
                 if previous:
-                    git("update-ref", INCOMING_REF, previous, active or "0" * 40)
+                    git("-c", "core.hooksPath=/dev/null", "update-ref", INCOMING_REF, previous, active or "0" * 40)
                 else:
-                    git("update-ref", "-d", INCOMING_REF, active)
+                    git("-c", "core.hooksPath=/dev/null", "update-ref", "-d", INCOMING_REF, active)
         elif not changes and actual == target and active != wanted and not undo:
-            git("update-ref", INCOMING_REF, point, active or "0" * 40)
+            git("-c", "core.hooksPath=/dev/null", "update-ref", INCOMING_REF, point, active or "0" * 40)
         raise
     return ("已回滚" if undo else "已应用，已保存恢复点") + " · " + summary
