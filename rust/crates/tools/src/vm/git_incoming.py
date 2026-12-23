@@ -114,6 +114,16 @@ def incoming_merge(path, base, local, remote, target):
 MISSING = ("000000", "0" * 40)
 
 
+def incoming_intent(paths):
+    if not paths:
+        return set()
+    # Porcelain reports a removed intent-to-add as a plain worktree deletion.
+    def additions(flag):
+        return set(git("diff", "--cached", "--no-renames", "--diff-filter=A", "--name-only",
+                       "-z", flag, "HEAD", "--", *paths).split("\0"))
+    return additions("--ita-visible-in-index") - additions("--ita-invisible-in-index")
+
+
 def incoming_staged():
     staged = {}
     for row in git("ls-files", "-v", "--stage", "-z").split("\0"):
@@ -179,12 +189,11 @@ def incoming_bytes(tree, work, raw, result):
     with tempfile.TemporaryDirectory(dir=".git") as tmp:
         root = os.path.abspath(tmp + "/checkout")
         os.mkdir(root)
-        env = dict(os.environ, GIT_INDEX_FILE=os.path.abspath(tmp + "/index"),
-                   GIT_DIR=os.path.abspath(".git"), GIT_WORK_TREE=root)
-        git("-C", root, "-c", "core.hooksPath=/dev/null", "read-tree", tree, env=env)
+        env = dict(os.environ, GIT_INDEX_FILE=os.path.abspath(tmp + "/index"))
+        git("-c", "core.hooksPath=/dev/null", "read-tree", tree, env=env)
         paths = [p for p, v in result.items() if v != work[p] and v != MISSING]
         if paths:
-            git("-C", root, "checkout-index", "--", *paths, env=env)
+            git("checkout-index", "--prefix=" + root + "/", "--", *paths, env=env)
         return {p: raw[p] if v == work[p] else incoming_raw(str(Path(root) / p), v[0], True)
                 for p, v in result.items()}
 
@@ -209,7 +218,7 @@ def incoming_checkout(old, new, index, expected, expected_index, raw):
         lock.touch(mode=0o600, exist_ok=False)
         try:
             staged = incoming_staged()
-            require(not incoming_collisions(staged, index) and
+            require(not incoming_collisions(staged, index) and not incoming_intent(index) and
                     all(staged.get(p, MISSING) == v for p, v in expected_index.items()),
                     "暂存区已变化，请重新预览")
             require(all(incoming_file(p) == v and incoming_raw(p, v[0]) == raw[p]
@@ -306,7 +315,7 @@ def incoming_execute(action, view):
         commits = git("log", "-100", "--format=%h %s", commit_range).splitlines()
     rows = incoming_rows(old, target)
     staged = incoming_staged()
-    collisions = incoming_collisions(staged, rows)
+    collisions = incoming_collisions(staged, rows) | incoming_intent(rows)
     dirty = {f["path"]: f for f in view["files"]}
     files, skipped, merged = [], 0, 0
     layers = dict(index={}, work={}, next_index={}, next_work={})
@@ -356,6 +365,12 @@ def incoming_execute(action, view):
             layers["next_index"][path], layers["next_work"][path] = next_index, next_work
         files.append(path)
     layered = bool(saved or (not changes and (skipped or merged)))
+    if layered:
+        # read-tree favors tracked attributes, checkout-index can see local overrides.
+        for path in dirty:
+            if Path(path).name == ".gitattributes" and dirty[path]["x"] != "?" and path not in conflicts:
+                if any(Path(path).parent in Path(p).parents for p in files):
+                    conflicts.append(path)
     can_apply = bool(files if changes else target != head) and (
         not conflicts or (changes and not undo))
     summary = f"{label} · {len(files)} 个文件 · 跳过 {skipped} 个相同文件"

@@ -325,6 +325,45 @@ case " $* " in *" read-tree -u -m "*) exit 1;; esac
         self.incoming("rollback", expected=self.incoming("rollback")["token"])
         self.assertEqual(self.code.read_bytes(), original)
 
+        attr.write_text("code text eol=crlf\n")
+        self.assertFalse(self.incoming("commits", head=tip)["canApply"])
+
+    def test_incoming_untracked_attributes(self):
+        self.prepare_flow()
+        self.git("remote", "add", "origin", "https://github.com/org/repo.git")
+        self.code.write_text("a\nb\nc\n")
+        self.git("commit", "-qam", "base")
+        self.code.write_text("remote\nb\nc\n")
+        self.git("commit", "-qam", "text")
+        tip = self.git("rev-parse", "HEAD")
+        self.git("reset", "--hard", "HEAD^")
+        original = b"a\nb\nlocal\n"
+        merged = b"remote\nb\nlocal\n"
+        self.code.write_bytes(original)
+        (self.cwd / ".gitattributes").write_text("code text eol=crlf\n")
+        preview = self.incoming("commits", head=tip)
+        self.incoming("commits", head=tip, expected=preview["token"])
+        self.assertEqual(self.code.read_bytes(), merged.replace(b"\n", b"\r\n"))
+        self.incoming("rollback", expected=self.incoming("rollback")["token"])
+        self.assertEqual(self.code.read_bytes(), original)
+
+    def test_incoming_removed_intent(self):
+        self.prepare_flow()
+        self.git("remote", "add", "origin", "https://github.com/org/repo.git")
+        path = self.cwd / "empty"
+        path.touch()
+        self.git("add", "empty")
+        self.git("commit", "-qm", "empty file")
+        tip = self.git("rev-parse", "HEAD")
+        self.git("reset", "--hard", "HEAD^")
+        path.touch()
+        self.git("add", "-N", "empty")
+        path.unlink()
+        plan = self.incoming("commits", head=tip)
+        self.assertEqual(plan["conflicts"], ["empty"])
+        self.assertFalse(plan["canApply"])
+        self.assertFalse(self.git("diff", "--cached", "--name-only"))
+
     def test_remote_overlap_blocks_entire_update(self):
         self.prepare_flow()
         self.code.write_text("upstream")
