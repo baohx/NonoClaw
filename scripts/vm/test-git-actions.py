@@ -1,10 +1,12 @@
 """Exercise the embedded guest protocol using disposable repositories and real Git."""
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
 from pathlib import Path
 import subprocess
 import tempfile
+from threading import Thread
 import unittest
 
 VM = Path(__file__).resolve().parents[2] / "rust/crates/tools/src/vm"
@@ -147,6 +149,251 @@ class PanelTest(unittest.TestCase):
         self.incoming("rollback", expected=self.incoming("rollback")["token"])
         self.assertEqual(self.git("rev-parse", "HEAD"), base)
         self.assertFalse(bat.exists())
+
+    def serve_origin(self):
+        # Serve a real bare repository through Git's dumb HTTP transport.
+        bare = self.root / "http/org/repo.git"
+        self.git("clone", "-q", "--bare", ".", str(bare))
+        self.git("--git-dir=" + str(bare), "update-server-info")
+        self.git("remote", "add", "origin", "https://github.com/org/repo.git")
+
+        class Handler(SimpleHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0),
+                                     lambda *args: Handler(*args, directory=self.root / "http"))
+        self.addCleanup(server.server_close)
+        Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        self.env["NONOCLAW_GITHUB_API"] = str(server.server_port)
+        return dict(remote=self.git("remote", "get-url", "origin"))
+
+    def test_remote_identical_and_disjoint_edits(self):
+        self.prepare_flow()
+        mcp = self.cwd / "mcp.rs"
+        mcp.write_text("original\n")
+        base = "first\n2\n3\nmiddle\n5\n6\nlast\n"
+        self.code.write_text(base)
+        self.git("add", ".")
+        self.git("commit", "-qm", "base files")
+        old = self.git("rev-parse", "HEAD")
+        mcp.write_text("same fix\n")
+        self.code.write_text(base.replace("middle", "remote"))
+        self.git("commit", "-qam", "upstream")
+        tip = self.git("rev-parse", "HEAD")
+        remote = self.serve_origin()
+        self.git("reset", "--hard", old)
+        mcp.write_text("same fix\n")
+        staged = base.replace("first", "staged")
+        self.code.write_text(staged)
+        self.git("add", "code")
+        working = staged.replace("last", "working")
+        self.code.write_text(working)
+
+        preview = self.incoming("remote", **remote)
+        self.assertEqual(preview["conflicts"], [])
+        self.assertTrue(preview["canApply"])
+        self.assertEqual(self.code.read_text(), working)
+        self.incoming("remote", expected=preview["token"], **remote)
+        self.assertEqual(self.git("rev-parse", "HEAD"), tip)
+        self.assertEqual(mcp.read_text(), "same fix\n")
+        self.assertEqual(self.git("status", "--porcelain"), "MM code")
+        self.assertEqual(self.git("show", ":code"), staged.replace("middle", "remote").strip())
+        merged = working.replace("middle", "remote")
+        self.assertEqual(self.code.read_text(), merged)
+
+        undo = self.incoming("rollback")
+        self.code.write_text("later edit")
+        self.incoming("rollback", expected=undo["token"], ok=False)
+        self.assertFalse(self.incoming("rollback")["canApply"])
+        self.assertEqual(self.code.read_text(), "later edit")
+        self.code.write_text(merged)
+        self.incoming("rollback", expected=self.incoming("rollback")["token"])
+        self.assertEqual(self.git("rev-parse", "HEAD"), old)
+        self.assertEqual(self.git("show", ":code"), staged.strip())
+        self.assertEqual(self.code.read_text(), working)
+        self.assertEqual(mcp.read_text(), "same fix\n")
+        self.assertEqual(self.git("status", "--porcelain"), "MM code\n M mcp.rs")
+
+    def test_remote_deletion_and_binary(self):
+        self.prepare_flow()
+        path = self.cwd / "new.bin"
+        self.code.unlink()
+        path.write_bytes(b"\0remote")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "replace")
+        remote = self.serve_origin()
+        self.git("reset", "--hard", "HEAD^")
+        self.code.unlink()
+        path.write_bytes(b"\0local")
+        self.assertEqual(self.incoming("remote", **remote)["conflicts"], ["new.bin"])
+        path.write_bytes(b"\0remote")
+        original = self.git("status", "--porcelain")
+        plan = self.incoming("remote", **remote)
+        self.assertTrue(plan["canApply"])
+        self.git("add", "-A")
+        self.incoming("remote", expected=plan["token"], ok=False, **remote)
+        self.assertEqual(self.git("diff", "--cached", "--name-only"), "code\nnew.bin")
+        self.git("reset", "-q")
+        plan = self.incoming("remote", **remote)
+        self.incoming("remote", expected=plan["token"], **remote)
+        self.assertFalse(self.git("status", "--porcelain"))
+        self.incoming("rollback", expected=self.incoming("rollback")["token"])
+        self.assertEqual(self.git("status", "--porcelain"), original)
+        self.assertEqual(path.read_bytes(), b"\0remote")
+        self.assertFalse(self.code.exists())
+
+    def test_incoming_index_directory_collision(self):
+        self.prepare_flow()
+        self.git("remote", "add", "origin", "https://github.com/org/repo.git")
+        self.code.write_text("same")
+        path = self.cwd / "foo"
+        path.write_text("remote")
+        self.git("add", ".")
+        self.git("commit", "-qm", "upstream")
+        tip = self.git("rev-parse", "HEAD")
+        self.git("reset", "--hard", "HEAD^")
+        self.code.write_text("same")
+        path.mkdir()
+        (path/"bar").write_text("only in index")
+        self.git("add", "foo/bar")
+        (path/"bar").unlink()
+        path.rmdir()
+        plan = self.incoming("commits", head=tip)
+        self.assertEqual(plan["conflicts"], ["foo"])
+        self.assertFalse(plan["canApply"])
+        self.assertEqual(self.git("show", ":foo/bar"), "only in index")
+
+    def test_incoming_binary_attribute_and_checkout_failure(self):
+        self.prepare_flow()
+        self.git("remote", "add", "origin", "https://github.com/org/repo.git")
+        self.code.write_text("a\nb\nc\n")
+        self.git("commit", "-qam", "base")
+        self.code.write_text("remote\nb\nc\n")
+        self.git("commit", "-qam", "upstream")
+        tip = self.git("rev-parse", "HEAD")
+        self.git("reset", "--hard", "HEAD^")
+        self.code.write_text("a\nb\nlocal\n")
+        attr = self.cwd / ".gitattributes"
+        attr.write_text("code binary\n")
+        self.assertEqual(self.incoming("commits", head=tip)["conflicts"], ["code"])
+        attr.unlink()
+        plan = self.incoming("commits", head=tip)
+        # Fail after Git has written the merged file but before publishing the index.
+        import shutil
+        wrapper = self.root / "git"
+        wrapper.write_text(f"""#!/bin/sh
+{shutil.which('git')} "$@" || exit $?
+case " $* " in *" read-tree -u -m "*) exit 1;; esac
+""")
+        wrapper.chmod(0o755)
+        self.env["PATH"] = str(self.root) + ":" + self.env["PATH"]
+        result = self.incoming("commits", head=tip, expected=plan["token"], ok=False)
+        ref = self.git("for-each-ref", "--format=%(refname)", "refs/nonoclaw/recovery/")
+        self.assertTrue(ref)
+        self.assertIn(ref, result["message"])
+        self.assertEqual(self.git("show", ref + ":work/code"), "a\nb\nlocal")
+        self.assertEqual(self.git("show", ref + ":index/code"), "a\nb\nc")
+        self.assertEqual(self.code.read_text(), "remote\nb\nlocal\n")
+
+    def test_incoming_attributes_and_raw_rollback(self):
+        self.prepare_flow()
+        self.git("remote", "add", "origin", "https://github.com/org/repo.git")
+        attr = self.cwd / ".gitattributes"
+        attr.write_text("code text eol=lf\n")
+        self.code.write_text("a\nb\nc\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "base")
+        self.code.write_text("remote\nb\nc\n")
+        self.git("commit", "-qam", "text")
+        tip = self.git("rev-parse", "HEAD")
+        attr.write_text("code binary\n")
+        self.git("commit", "-qam", "binary")
+        binary = self.git("rev-parse", "HEAD")
+        self.git("reset", "--hard", "HEAD~2")
+        original = b"a\r\nb\r\nlocal\r\n"
+        self.code.write_bytes(original)
+        self.assertEqual(self.incoming("commits", head=binary)["conflicts"], ["code"])
+        preview = self.incoming("commits", head=tip)
+        self.incoming("commits", head=tip, expected=preview["token"])
+        merged = b"remote\nb\nlocal\n"
+        self.assertEqual(self.code.read_bytes(), merged)
+        self.code.write_bytes(merged.replace(b"\n", b"\r\n"))
+        self.assertFalse(self.incoming("rollback")["canApply"])
+        self.code.write_bytes(merged)
+        self.incoming("rollback", expected=self.incoming("rollback")["token"])
+        self.assertEqual(self.code.read_bytes(), original)
+
+        attr.write_text("code text eol=crlf\n")
+        self.assertFalse(self.incoming("commits", head=tip)["canApply"])
+
+        self.git("add", ".gitattributes")
+        self.code.write_bytes(b"remote\nb\nc\n")
+        self.git("commit", "-qam", "change checkout rules")
+        tip = self.git("rev-parse", "HEAD")
+        self.git("reset", "--hard", "HEAD^")
+        self.code.write_bytes(original)
+        preview = self.incoming("commits", head=tip)
+        self.incoming("commits", head=tip, expected=preview["token"])
+        self.assertEqual(self.code.read_bytes(), merged.replace(b"\n", b"\r\n"))
+        self.incoming("rollback", expected=self.incoming("rollback")["token"])
+        self.assertEqual(self.code.read_bytes(), original)
+
+    def test_incoming_untracked_attributes(self):
+        self.prepare_flow()
+        self.git("remote", "add", "origin", "https://github.com/org/repo.git")
+        self.code.write_text("a\nb\nc\n")
+        self.git("commit", "-qam", "base")
+        self.code.write_text("remote\nb\nc\n")
+        self.git("commit", "-qam", "text")
+        tip = self.git("rev-parse", "HEAD")
+        self.git("reset", "--hard", "HEAD^")
+        original = b"a\nb\nlocal\n"
+        merged = b"remote\nb\nlocal\n"
+        self.code.write_bytes(original)
+        (self.cwd / ".gitattributes").write_text("code text eol=crlf\n")
+        preview = self.incoming("commits", head=tip)
+        self.incoming("commits", head=tip, expected=preview["token"])
+        self.assertEqual(self.code.read_bytes(), merged.replace(b"\n", b"\r\n"))
+        self.incoming("rollback", expected=self.incoming("rollback")["token"])
+        self.assertEqual(self.code.read_bytes(), original)
+
+    def test_incoming_removed_intent(self):
+        self.prepare_flow()
+        self.git("remote", "add", "origin", "https://github.com/org/repo.git")
+        path = self.cwd / "empty"
+        path.touch()
+        self.git("add", "empty")
+        self.git("commit", "-qm", "empty file")
+        tip = self.git("rev-parse", "HEAD")
+        self.git("reset", "--hard", "HEAD^")
+        path.touch()
+        self.git("add", "-N", "empty")
+        path.unlink()
+        plan = self.incoming("commits", head=tip)
+        self.assertEqual(plan["conflicts"], ["empty"])
+        self.assertFalse(plan["canApply"])
+        self.assertFalse(self.git("diff", "--cached", "--name-only"))
+
+    def test_remote_overlap_blocks_entire_update(self):
+        self.prepare_flow()
+        self.code.write_text("upstream")
+        other = self.cwd / "other"
+        other.write_text("new")
+        self.git("add", ".")
+        self.git("commit", "-qm", "upstream")
+        remote = self.serve_origin()
+        self.git("reset", "--hard", "HEAD^")
+        old = self.git("rev-parse", "HEAD")
+        self.code.write_text("VM")
+        plan = self.incoming("remote", **remote)
+        self.assertEqual(plan["conflicts"], ["code"])
+        self.assertFalse(plan["canApply"])
+        self.incoming("remote", expected=plan["token"], ok=False, **remote)
+        self.assertEqual(self.git("rev-parse", "HEAD"), old)
+        self.assertEqual(self.code.read_text(), "VM")
+        self.assertFalse(other.exists())
 
     def test_incoming_history(self):
         self.prepare_flow()
