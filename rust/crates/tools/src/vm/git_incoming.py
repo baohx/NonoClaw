@@ -68,7 +68,7 @@ def incoming_file(path):
     return mode, git("hash-object", "--path=" + path, "--", path)
 
 
-def incoming_merge(path, base, local, remote):
+def incoming_merge(path, base, local, remote, target):
     if local == base or local == remote:
         return remote
     if remote == base:
@@ -83,12 +83,15 @@ def incoming_merge(path, base, local, remote):
     if remote[1] == base[1]:
         return mode, local[1]
 
-    driver = git("check-attr", "-z", "merge", "--", path).split("\0")[2]
-    if driver == "unspecified":
-        driver = git("config", "--get", "merge.default", optional=True) or "text"
-    if driver not in ("set", "text"):
-        return None
     with tempfile.TemporaryDirectory(dir=".git") as tmp:
+        env = dict(os.environ, GIT_INDEX_FILE=os.path.abspath(tmp + "/index"))
+        git("-c", "core.hooksPath=/dev/null", "read-tree", target, env=env)
+        for flags in ([], ["--cached"]):
+            driver = git("check-attr", "-z", *flags, "merge", "--", path, env=env).split("\0")[2]
+            if driver == "unspecified":
+                driver = git("config", "--get", "merge.default", optional=True) or "text"
+            if driver not in ("set", "text"):
+                return None
         inputs = []
         for _, oid in (local, base, remote):
             if int(git("cat-file", "-s", oid)) > 8 * 1024 * 1024:
@@ -154,7 +157,7 @@ def incoming_snapshot(layers):
 
 
 def incoming_layers(point):
-    layers = {name: {} for name in ("index", "work", "next_index", "next_work")}
+    layers = {name: {} for name in ("index", "work", "next_index", "next_work", "raw", "next_raw")}
     for row in git("ls-tree", "-r", "-z", point).split("\0"):
         if row:
             info, path = row.split("\t", 1)
@@ -165,7 +168,40 @@ def incoming_layers(point):
     return layers
 
 
-def incoming_checkout(old, new, index, expected, expected_index):
+def incoming_raw(path, mode, store=False):
+    if mode == "000000":
+        return MISSING
+    return mode, git("hash-object", *(["-w"] if store else []), "--no-filters", "--", path)
+
+
+def incoming_bytes(tree, work, raw, result):
+    # Ask Git to materialize the target using its own attributes and filters.
+    with tempfile.TemporaryDirectory(dir=".git") as tmp:
+        root = os.path.abspath(tmp + "/checkout")
+        os.mkdir(root)
+        env = dict(os.environ, GIT_INDEX_FILE=os.path.abspath(tmp + "/index"),
+                   GIT_DIR=os.path.abspath(".git"), GIT_WORK_TREE=root)
+        git("-C", root, "-c", "core.hooksPath=/dev/null", "read-tree", tree, env=env)
+        paths = [p for p, v in result.items() if v != work[p] and v != MISSING]
+        if paths:
+            git("-C", root, "checkout-index", "--", *paths, env=env)
+        return {p: raw[p] if v == work[p] else incoming_raw(str(Path(root) / p), v[0], True)
+                for p, v in result.items()}
+
+
+def incoming_restore_bytes(raw, work, expected):
+    for path, value in raw.items():
+        if value == MISSING or incoming_raw(path, value[0]) == value:
+            continue
+        require(incoming_file(path) == work[path] and incoming_raw(path, value[0]) == expected[path],
+                "恢复时文件已变化")
+        with tempfile.TemporaryDirectory(dir=".git") as folder, open(folder + "/raw", "wb") as tmp:
+            subprocess.run(["git", "cat-file", "blob", value[1]], stdout=tmp, check=True, timeout=30)
+            os.fchmod(tmp.fileno(), stat.S_IMODE(os.stat(path).st_mode))
+            os.replace(tmp.name, path)
+
+
+def incoming_checkout(old, new, index, expected, expected_index, raw):
     # Lock the real index, but check out the working layer via a private index.
     lock = Path(".git/index.lock")
     with tempfile.TemporaryDirectory(dir=".git") as tmp:
@@ -176,7 +212,8 @@ def incoming_checkout(old, new, index, expected, expected_index):
             require(not incoming_collisions(staged, index) and
                     all(staged.get(p, MISSING) == v for p, v in expected_index.items()),
                     "暂存区已变化，请重新预览")
-            require(all(incoming_file(p) == v for p, v in expected.items()),
+            require(all(incoming_file(p) == v and incoming_raw(p, v[0]) == raw[p]
+                        for p, v in expected.items()),
                     "文件已变化，请重新预览")
             shutil.copyfile(".git/index", tmp + "/index")
             incoming_index(index, env)
@@ -290,7 +327,9 @@ def incoming_execute(action, view):
         else:
             index = staged.get(path, MISSING)
             if saved:
-                if index != saved["next_index"].get(path, MISSING) or current != saved["next_work"].get(path, MISSING):
+                if (index != saved["next_index"].get(path, MISSING)
+                        or current != saved["next_work"].get(path, MISSING)
+                        or incoming_raw(path, current[0]) != saved["next_raw"].get(path, MISSING)):
                     conflicts.append(path)
                     continue
                 next_index = saved["index"].get(path, MISSING)
@@ -304,8 +343,8 @@ def incoming_execute(action, view):
                 if current != MISSING:
                     require(git("hash-object", "-w", "--path=" + path, "--", path) == current[1],
                             "文件已变化，请重新预览")
-                next_index = incoming_merge(path, before, index, after)
-                next_work = next_index and incoming_merge(path, index, current, next_index)
+                next_index = incoming_merge(path, before, index, after, target)
+                next_work = next_index and incoming_merge(path, index, current, next_index, target)
                 if not next_work:
                     conflicts.append(path)
                     continue
@@ -319,7 +358,6 @@ def incoming_execute(action, view):
     layered = bool(saved or (not changes and (skipped or merged)))
     can_apply = bool(files if changes else target != head) and (
         not conflicts or (changes and not undo))
-    token = incoming_stamp([source, view["version"], label, old, target, point, files, conflicts, layers])
     summary = f"{label} · {len(files)} 个文件 · 跳过 {skipped} 个相同文件"
     if layered and not undo:
         summary = f"{label} · {len(files)} 个文件 · 自动对齐 {skipped} 个 · 三方合并 {merged} 个"
@@ -329,6 +367,13 @@ def incoming_execute(action, view):
     if layered and can_apply:
         start = incoming_overlay(old, layers["work"])
         finish = incoming_overlay(target, layers["next_work"])
+        layers["raw"] = {p: incoming_raw(p, prior[0], True) for p, prior in layers["work"].items()}
+        checkout_raw = incoming_bytes(finish, layers["work"], layers["raw"], layers["next_work"])
+        if saved:
+            layers["next_raw"] = {p: saved["raw"].get(p, MISSING) for p in files}
+        else:
+            layers["next_raw"] = checkout_raw
+    token = incoming_stamp([source, view["version"], label, old, target, point, files, conflicts, layers])
     if not action["expected"]:
         diff = incoming_diff(start, finish, list(rows)).decode("utf-8", "replace")
         preview = dict(token=token, summary=summary, files=files, conflicts=conflicts,
@@ -378,7 +423,11 @@ def incoming_execute(action, view):
                 ref = "refs/nonoclaw/recovery/" + point
                 git("-c", "core.hooksPath=/dev/null", "update-ref", ref, point)
                 recovery = ref
-                incoming_checkout(start, finish, layers["next_index"], prior, layers["index"])
+                incoming_checkout(start, finish, layers["next_index"], prior, layers["index"], layers["raw"])
+                if undo:
+                    incoming_restore_bytes(layers["next_raw"], final, checkout_raw)
+                require(all(incoming_raw(p, final[p][0]) == layers["next_raw"][p] for p in files),
+                        "工作文件字节与预览不一致")
             else:
                 git("read-tree", "-u", "-m", head, target, error="工作树有冲突，已停止更新")
             applied = True
@@ -405,7 +454,9 @@ def incoming_execute(action, view):
                                          input=patch, capture_output=True, timeout=90)
                 require(not reverse.returncode, "恢复补丁失败，请检查工作树")
             elif layered:
-                incoming_checkout(finish, start, layers["index"], final, layers["next_index"])
+                incoming_checkout(finish, start, layers["index"], final, layers["next_index"], layers["next_raw"])
+                reverse_raw = incoming_bytes(start, final, layers["next_raw"], prior)
+                incoming_restore_bytes(layers["raw"], prior, reverse_raw)
             else:
                 git("read-tree", "-u", "-m", target, head, error="恢复失败，请核对索引和工作树")
             if active == wanted and previous != active:

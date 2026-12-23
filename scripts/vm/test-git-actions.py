@@ -297,6 +297,34 @@ case " $* " in *" read-tree -u -m "*) exit 1;; esac
         self.assertEqual(self.git("show", ref + ":index/code"), "a\nb\nc")
         self.assertEqual(self.code.read_text(), "remote\nb\nlocal\n")
 
+    def test_incoming_attributes_and_raw_rollback(self):
+        self.prepare_flow()
+        self.git("remote", "add", "origin", "https://github.com/org/repo.git")
+        attr = self.cwd / ".gitattributes"
+        attr.write_text("code text eol=lf\n")
+        self.code.write_text("a\nb\nc\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "base")
+        self.code.write_text("remote\nb\nc\n")
+        self.git("commit", "-qam", "text")
+        tip = self.git("rev-parse", "HEAD")
+        attr.write_text("code binary\n")
+        self.git("commit", "-qam", "binary")
+        binary = self.git("rev-parse", "HEAD")
+        self.git("reset", "--hard", "HEAD~2")
+        original = b"a\r\nb\r\nlocal\r\n"
+        self.code.write_bytes(original)
+        self.assertEqual(self.incoming("commits", head=binary)["conflicts"], ["code"])
+        preview = self.incoming("commits", head=tip)
+        self.incoming("commits", head=tip, expected=preview["token"])
+        merged = b"remote\nb\nlocal\n"
+        self.assertEqual(self.code.read_bytes(), merged)
+        self.code.write_bytes(merged.replace(b"\n", b"\r\n"))
+        self.assertFalse(self.incoming("rollback")["canApply"])
+        self.code.write_bytes(merged)
+        self.incoming("rollback", expected=self.incoming("rollback")["token"])
+        self.assertEqual(self.code.read_bytes(), original)
+
     def test_remote_overlap_blocks_entire_update(self):
         self.prepare_flow()
         self.code.write_text("upstream")
