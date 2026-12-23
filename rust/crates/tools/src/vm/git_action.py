@@ -28,7 +28,7 @@ def branch_info():
     return refs
 
 
-def fetch_origin(view):
+def fetch_origin(view, timeout=100):
     remote = validate_remote(view["remote"])
     require(checked_origin() == remote, "请先核对 origin 获取和推送地址")
     via = transport_url(remote)
@@ -41,7 +41,7 @@ def fetch_origin(view):
         require(git("remote", "get-url", "origin", env=fetch_env) == remote, "VM Git 配置重写了远端地址")
     git("-c", "fetch.pruneTags=false", "fetch", "--atomic", "--no-tags", "--no-prune-tags",
         "--no-recurse-submodules", "--no-write-fetch-head", "--prune", "--refmap=",
-        target, "+refs/heads/*:refs/remotes/origin/*", timeout=100, env=fetch_env,
+        target, "+refs/heads/*:refs/remotes/origin/*", timeout=timeout, env=fetch_env,
         error="获取失败，请检查 GitHub 认证配置、网络和 origin 权限")
     return "已获取 origin 最新分支，工作文件未修改"
 
@@ -454,6 +454,8 @@ def execute(action):
     if any(f.get("gitlink") for f in view["files"]):
         require(kind == "advanced" and action["op"].startswith(("repo_", "flow_abort")),
                 "请先在 VM 核对子模块状态")
+    if kind == "incoming":
+        return incoming_execute(action, view)
     if kind == "publish_preview":
         return "已检查 VM 提交历史", {"publishScan": publish_scan(view)}
     if kind == "advanced":
@@ -465,7 +467,7 @@ def execute(action):
         message, extra = handler(op, args, view)
         return message, {op.partition("_")[0]: extra}
     if kind == "fetch":
-        return fetch_origin(view)
+        return fetch_origin(view, 12 if action.get("background") else 100)
     if kind in ("create", "switch", "merge", "advance"):
         return change_branch(action, view)
     if kind == "connect":
@@ -508,6 +510,14 @@ def main():
     action = json.loads(sys.stdin.buffer.readline())
     if action["kind"] == "publish_preview":
         os.environ.update(GIT_ALLOW_PROTOCOL="", GIT_NO_LAZY_FETCH="1")
+    if action["kind"] == "incoming":
+        if "host" in action:
+            size = action["host"]["size"]
+            require(0 <= size <= 128 * 1024 * 1024, "文件包过大")
+            action["data"] = sys.stdin.buffer.read(size)
+            require(len(action["data"]) == size, "传输中断")
+        action["preview"] = not action["expected"]
+        action["op"] = "incoming_" + action["source"]
     if action.get("source") == ".nonoclaw/import.bundle":
         with tempfile.NamedTemporaryFile(dir="/tmp", suffix=".bundle") as bundle:
             shutil.copyfileobj(sys.stdin.buffer, bundle)
@@ -523,6 +533,9 @@ def main():
         return dict(ok=True, message=message, preview=extra["preview"], view=None)
     try:
         view, _ = inspect_repo()
+        if "incoming" in extra:
+            require(view["version"] == extra["version"], "预览期间仓库已变化，请重试")
+            return dict(ok=True, message=message, preview=extra["incoming"], view=view)
         if "publishScan" in extra:
             if view["version"] != action["version"]:
                 return dict(ok=False, message="检查期间仓库已变化，请重新检查", view=view)

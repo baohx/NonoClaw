@@ -10,6 +10,7 @@ import ApiLogDrawer from "./components/ApiLogDrawer";
 import VmScreenDrawer from "./components/VmScreenDrawer";
 import CommitDialog from "./components/CommitDialog";
 import FileTree from "./components/FileTree";
+import { useRemoteCheck } from "./useRemoteCheck";
 import GitPane from "./components/GitPane";
 import InsightRail from "./components/InsightRail";
 import InputBox from "./components/InputBox";
@@ -197,6 +198,9 @@ export default function App() {
 
   const agentRunning = useStore((s) => s.agentRunning);
   const multiRun = useStore((s) => s.multiRun);
+  const { remoteCheck, observe } = useRemoteCheck(native && connectionStatus === "connected" ? projectPath : "",
+    !!fileTreeRoot && projectInfo?.cwd === fileTreeRoot && projectInfo.git?.source === "vm" &&
+    projectInfo.git.state === "ready" && !agentRunning && !multiRun && !compacting && !blockedSwitch, gitAction);
   const cancelling = useStore((s) => s.cancelling);
   const setCancelling = useStore((s) => s.setCancelling);
 
@@ -463,6 +467,7 @@ export default function App() {
                 setWorkspace(!workspace);
               }}>
                 <Icon name={workspace ? "back" : "files"}/>{workspace ? "返回对话" : "文件与 Git"}
+                {!workspace && native && !!remoteCheck?.behind && remoteCheck.branch === projectInfo?.git?.branch && remoteCheck.head === projectInfo?.git?.head && <kbd title="远端新提交">↓ {remoteCheck.behind}</kbd>}
               </button>
               {window.nonoDesktop && <>
                 <button onClick={() => openDesktop("wiki")} title="在 Obsidian 中打开全局知识库"><Icon name="book"/>知识库</button>
@@ -488,7 +493,10 @@ export default function App() {
                   key={`${projectPath}:${native}`}
                   native={native}
                   git={projectInfo?.git ?? null}
-                  onAction={(action) => gitAction({ type: "git_action", cwd: projectPath, action })}
+                  hostImport={!!project?.can_rollback}
+                  remoteCheck={remoteCheck}
+                  onAction={(action) => gitAction({ type: "git_action", cwd: projectPath, action }).then(result =>
+                    observe(result, action.kind === "fetch" || (action.kind === "incoming" && action.source === "remote")))}
                   onRefresh={() => send({ type: "git_refresh" })}
                   onShow={(sha) => send({ type: "git_show", sha })}
                   collapsed={!railSections.git}

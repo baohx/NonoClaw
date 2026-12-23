@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 VM = Path(__file__).resolve().parents[2] / "rust/crates/tools/src/vm"
-SCRIPT = "\n".join((VM / (name + ".py")).read_text() for name in ['git_import', 'git_flow', 'git_diff', 'git_repo', 'git_github', 'git_proof', 'git_action'])
+SCRIPT = "\n".join((VM / (name + ".py")).read_text() for name in ['git_import', 'git_flow', 'git_diff', 'git_repo', 'git_github', 'git_proof', 'git_incoming', 'git_action'])
 
 
 class PanelTest(unittest.TestCase):
@@ -33,6 +33,152 @@ class PanelTest(unittest.TestCase):
         reply = json.loads(result.splitlines()[-1])
         self.assertEqual(reply["ok"], ok, reply["message"])
         return reply["view"]
+
+    def incoming(self, source, data=b"", expected="", ok=True, **kwargs):
+        view = self.action("inspect")
+        request = dict(kind="incoming", source=source, version=view["version"], expected=expected, **kwargs)
+        if source in ("commits", "changes"):
+            request["host"] = dict(head=kwargs.get("head", view["head"]), size=len(data),
+                                   origin="org/repo", branch="feature")
+        payload = json.dumps(request).encode() + b"\n" + data + b"ok\n"
+        out = subprocess.check_output(["python3", "-I", "-c", SCRIPT], cwd=self.cwd, env=self.env, input=payload)
+        result = json.loads(out.splitlines()[-1])
+        self.assertEqual(result["ok"], ok, result)
+        if ok and not expected:
+            self.assertIsNotNone(result["view"])
+            return json.loads(result["preview"])
+        return result
+
+    def test_changes_and_undo(self):
+        self.prepare_flow()
+        self.git("remote", "add", "origin", "https://github.com/org/repo.git")
+        self.code.write_text("host")
+        new = self.cwd/"binary"
+        new.write_bytes(b"\0data")
+        self.git("add", "-A")
+        patch = self.git("diff", "--cached", "--binary", "--full-index").encode()+b"\n\n"
+        self.git("reset", "--hard")
+        self.code.write_text("VM")
+        preview = self.incoming("changes", patch)
+        self.assertEqual(preview["conflicts"], ["code"])
+        self.assertEqual(preview["files"], ["binary"])
+        self.assertFalse(new.exists())
+        self.code.write_text("edited")
+        self.incoming("changes", patch, expected=preview["token"], ok=False)
+        self.assertFalse(new.exists())
+        preview = self.incoming("changes", patch)
+        self.incoming("changes", patch, expected=preview["token"])
+        self.assertEqual(new.read_bytes(), b"\0data")
+        self.assertEqual(self.code.read_text(), "edited")
+        undo = self.incoming("rollback")
+        new.write_bytes(b"changed after import")
+        self.incoming("rollback", expected=undo["token"], ok=False)
+        self.assertFalse(self.incoming("rollback")["canApply"])
+        new.write_bytes(b"\0data")
+        self.incoming("rollback", expected=undo["token"])
+        self.assertFalse(new.exists())
+        self.assertEqual(self.code.read_text(), "edited")
+
+    def test_patch_checkout_conversion(self):
+        self.prepare_flow()
+        self.git("remote", "add", "origin", "https://github.com/org/repo.git")
+        self.git("config", "core.autocrlf", "true")
+        file = self.cwd / "new.txt"
+        file.write_bytes(b"hi\n")
+        self.git("add", "new.txt")
+        patch = self.git("diff", "--cached", "--binary", "--full-index").encode() + b"\n"
+        self.git("reset", "--hard")
+        preview = self.incoming("changes", patch)
+        self.incoming("changes", patch, expected=preview["token"])
+        self.assertEqual(file.read_bytes(), b"hi\r\n")
+        self.incoming("rollback", expected=self.incoming("rollback")["token"])
+        self.assertFalse(file.exists())
+
+    def test_incoming_converted_checkout_and_failed_update(self):
+        self.prepare_flow()
+        self.git("remote", "add", "origin", "https://github.com/org/repo.git")
+        base = self.git("rev-parse", "HEAD")
+        (self.cwd / ".gitattributes").write_text("*.bat text eol=crlf\n")
+        bat = self.cwd / "script.bat"
+        bat.write_bytes(b"echo hello\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "crlf")
+        tip = self.git("rev-parse", "HEAD")
+        self.git("reset", "--hard", base)
+        preview = self.incoming("commits", head=tip)
+        lock = self.cwd / ".git/refs/nonoclaw/incoming.lock"
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.touch()
+        try:
+            self.incoming("commits", head=tip, expected=preview["token"], ok=False)
+            self.assertFalse(bat.exists())
+            self.assertEqual(self.git("rev-parse", "HEAD"), base)
+        finally:
+            lock.unlink()
+        log = self.cwd / ".git/logs/refs/heads/main"
+        if log.is_file():
+            backup = log.with_suffix(".bak")
+            log.rename(backup)
+            log.mkdir()
+            (log / "block").touch()
+            try:
+                self.incoming("commits", head=tip, expected=preview["token"], ok=False)
+                self.assertEqual(self.git("rev-parse", "HEAD"), base)
+                self.assertFalse(bat.exists())
+                self.assertFalse(self.git("status", "--porcelain"))
+            finally:
+                (log / "block").unlink()
+                log.rmdir()
+                backup.rename(log)
+        self.incoming("commits", head=tip, expected=preview["token"])
+        self.assertEqual(bat.read_bytes(), b"echo hello\r\n")
+        point = self.git("rev-parse", "refs/nonoclaw/incoming")
+        self.git("commit", "--allow-empty", "-qm", "next")
+        nxt = self.git("rev-parse", "HEAD")
+        self.git("reset", "--hard", tip)
+        preview = self.incoming("commits", head=nxt)
+        lock = self.cwd / ".git/index.lock"
+        lock.touch()
+        try:
+            self.incoming("commits", head=nxt, expected=preview["token"], ok=False)
+        finally:
+            lock.unlink()
+        self.assertEqual(self.git("rev-parse", "refs/nonoclaw/incoming"), point)
+        self.incoming("rollback", expected=self.incoming("rollback")["token"])
+        self.assertEqual(self.git("rev-parse", "HEAD"), base)
+        self.assertFalse(bat.exists())
+
+    def test_incoming_history(self):
+        self.prepare_flow()
+        self.git("remote", "add", "origin", "https://github.com/org/repo.git")
+        base = self.git("rev-parse", "HEAD")
+        other = self.cwd/"other"
+        other.write_text("new")
+        self.git("add", "other")
+        self.git("commit", "-qm", "second")
+        new = self.git("rev-parse","HEAD")
+        bundle = self.root/"head.bundle"
+        self.git("bundle", "create", str(bundle), "HEAD", "^" + base)
+        self.git("reset", "--hard", base)
+        other.write_text("VM")
+        transfer = dict(head=new, data=bundle.read_bytes())
+        plan = self.incoming("commits", **transfer)
+        self.assertFalse(plan["canApply"])
+        self.assertEqual(plan["conflicts"], ["other"])
+        other.unlink()
+        self.code.write_text("staged")
+        self.git("add", "code")
+        self.code.write_text("working")
+        plan = self.incoming("commits", **transfer)
+        self.incoming("commits", expected=plan["token"], **transfer)
+        self.assertEqual(self.git("rev-parse","HEAD"), new)
+        self.assertEqual(other.read_text(), "new")
+        restore = self.incoming("rollback")
+        self.incoming("rollback", expected=restore["token"])
+        self.assertFalse(other.exists())
+        self.assertEqual(self.git("rev-parse", "HEAD"), base)
+        self.assertEqual(self.git("show", ":code"), "staged")
+        self.assertEqual(self.code.read_text(), "working")
 
     def prepare_flow(self):
         self.git("init", "-q", "-b", "main")

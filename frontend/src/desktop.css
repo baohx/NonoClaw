@@ -289,3 +289,8 @@
 .vm-publish details { padding: 10px 12px; border-radius: 8px; background: var(--bg-deep); }
 .vm-publish .vm-git-files bdi { display: block; margin-top: 6px; font: 12px var(--font-mono); }
 .vm-publish footer { justify-content: flex-end; flex-wrap: wrap; }
+
+.vm-incoming > div { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+.vm-incoming p { font-size: 12px; }
+.vm-git fieldset > section { min-width: 0; }
+.vm-git section pre { font: 12px/1.55 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
