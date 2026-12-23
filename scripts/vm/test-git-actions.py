@@ -91,6 +91,15 @@ class PanelTest(unittest.TestCase):
         tip = self.git("rev-parse", "HEAD")
         self.git("reset", "--hard", base)
         preview = self.incoming("commits", head=tip)
+        lock = self.cwd / ".git/refs/nonoclaw/incoming.lock"
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.touch()
+        try:
+            self.incoming("commits", head=tip, expected=preview["token"], ok=False)
+            self.assertFalse(bat.exists())
+            self.assertEqual(self.git("rev-parse", "HEAD"), base)
+        finally:
+            lock.unlink()
         self.incoming("commits", head=tip, expected=preview["token"])
         self.assertEqual(bat.read_bytes(), b"echo hello\r\n")
         point = self.git("rev-parse", "refs/nonoclaw/incoming")

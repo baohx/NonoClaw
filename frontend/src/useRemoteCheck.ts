@@ -8,10 +8,11 @@ type Check = { cwd: string; checking: boolean; error?: string; behind?: number; 
 export function useRemoteCheck(cwd: string, ready: boolean, request: (msg: Request) => Promise<GitResult>) {
   const [check, setCheck] = useState<Check>();
   const current = useRef<Check>();
-  function observe(result: GitResult) {
+  function observe(result: GitResult, fetched = false) {
     if (result.ok && result.view && result.cwd === current.current?.cwd) {
       const { branch, head, distance } = result.view;
-      setCheck({ cwd: result.cwd, checking: false, branch, head, behind: distance?.[1] });
+      setCheck(previous => previous?.error && !fetched ? previous :
+        { cwd: result.cwd, checking: false, branch, head, behind: distance?.[1] });
     }
     return result;
   }
@@ -36,7 +37,7 @@ export function useRemoteCheck(cwd: string, ready: boolean, request: (msg: Reque
           action: { kind: "fetch", version: view.version, remote: view.remote, background: true } });
       }
       if (current.current === pending) {
-        if (result.ok && result.view) observe(result);
+        if (result.ok && result.view) observe(result, true);
         else setCheck({ cwd, checking: false, error: sanitizeBrowserText(result.message) });
       }
     });

@@ -79,7 +79,6 @@ def incoming_backup(view, target, tree, changes):
         parents += ["-p", target]
     record = json.dumps(dict(branch=view["branch"], after=target, changes=changes))
     point = git("commit-tree", tree, *parents, "-m", record, env=env)
-    git("update-ref", "refs/nonoclaw/incoming-pending", point)
     return point
 
 
@@ -190,21 +189,25 @@ def incoming_execute(action, view):
         require(check.returncode == 0, "补丁与当前文件冲突，请重新检查")
     if not undo:
         point = incoming_backup(view, head if changes else target, tree, changes)
-    if changes:
-        result = subprocess.run(["git", "apply", "--binary", "--whitespace=nowarn", "-"],
-                                input=patch, capture_output=True, timeout=90)
-        require(result.returncode == 0, "应用补丁失败，请核对 VM 文件和恢复点")
-    else:
-        git("read-tree", "-u", "-m", head, target, error="工作树有冲突，已停止更新")
-        try:
-            git("update-ref", "refs/heads/" + view["branch"], target, head)
-        except Exception:
-            git("read-tree", "-u", "-m", target, head, error="分支已变化，请检查工作树和恢复点")
-            raise
-    if not undo:
-        git("update-ref", "--create-reflog", INCOMING_REF, point)
-        git("update-ref", "-d", "refs/nonoclaw/incoming-pending", point)
+    # Prepare locks for both refs before touching the index or worktree.
+    with subprocess.Popen(["git", "-c", "core.hooksPath=/dev/null", "update-ref",
+                           "--create-reflog", "--stdin"], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as txn:
+        def send(command):
+            txn.stdin.write(command + "\n")
+            txn.stdin.flush()
+            require(txn.stdout.readline().strip() == command + ": ok", "无法锁定或更新恢复点，请检查仓库")
+        send("start")
+        txn.stdin.write(f"{'delete' if undo else 'update'} {INCOMING_REF} {point}\n")
+        if not changes:
+            txn.stdin.write(f"update refs/heads/{view['branch']} {target} {head}\n")
+        send("prepare")
+        if changes:
+            result = subprocess.run(["git", "apply", "--binary", "--whitespace=nowarn", "-"],
+                                    input=patch, capture_output=True, timeout=90)
+            require(result.returncode == 0, "应用补丁失败，请核对 VM 文件和恢复点")
+        else:
+            git("read-tree", "-u", "-m", head, target, error="工作树有冲突，已停止更新")
+        send("commit")
     require(all(incoming_file(p, changes) == rows[p][1] for p in files), "应用后文件与预览不一致，请检查恢复点")
-    if undo:
-        git("update-ref", "-d", INCOMING_REF, point)
     return ("已回滚" if undo else "已应用，已保存恢复点") + " · " + summary

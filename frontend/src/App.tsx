@@ -495,7 +495,8 @@ export default function App() {
                   git={projectInfo?.git ?? null}
                   hostImport={!!project?.can_rollback}
                   remoteCheck={remoteCheck}
-                  onAction={(action) => gitAction({ type: "git_action", cwd: projectPath, action }).then(observe)}
+                  onAction={(action) => gitAction({ type: "git_action", cwd: projectPath, action }).then(result =>
+                    observe(result, action.kind === "fetch" || (action.kind === "incoming" && action.source === "remote")))}
                   onRefresh={() => send({ type: "git_refresh" })}
                   onShow={(sha) => send({ type: "git_show", sha })}
                   collapsed={!railSections.git}
