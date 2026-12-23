@@ -12,7 +12,7 @@ def incoming_tree(base, patch):
         return git("rev-parse", base + "^{tree}")
     with tempfile.TemporaryDirectory(dir=".git") as tmp:
         env = dict(os.environ, GIT_INDEX_FILE=os.path.abspath(tmp + "/index"))
-        git("read-tree", base, env=env)
+        git("-c", "core.hooksPath=/dev/null", "read-tree", base, env=env)
         result = subprocess.run(["git", "apply", "--cached", "--binary", "--whitespace=nowarn", "-"],
                                 env=env, input=patch, capture_output=True, timeout=60)
         require(not result.returncode, "无法在原始提交上重建补丁，请先导入宿主机提交")
@@ -63,19 +63,127 @@ def incoming_rows(old, new):
 def incoming_file(path):
     digest = fingerprint(path)
     if digest is None:
-        return ("000000", "0" * 40)
+        return MISSING
     mode = "100755" if os.stat(path).st_mode & stat.S_IXUSR else "100644"
     return mode, git("hash-object", "--path=" + path, "--", path)
 
 
-def incoming_backup(view, target, tree, changes):
+def incoming_merge(base, local, remote):
+    if local == base or local == remote:
+        return remote
+    if remote == base:
+        return local
+    if any(mode == "000000" for mode, _ in (base, local, remote)):
+        return None  # Different additions or deletion against an edit.
+
+    # Regular files have only one independent mode bit, the executable bit.
+    mode = remote[0] if local[0] == base[0] else local[0]
+    if local[1] in (base[1], remote[1]):
+        return mode, remote[1]
+    if remote[1] == base[1]:
+        return mode, local[1]
+
+    with tempfile.TemporaryDirectory(dir=".git") as tmp:
+        inputs = []
+        for _, oid in (local, base, remote):
+            if int(git("cat-file", "-s", oid)) > 8 * 1024 * 1024:
+                return None
+            data = subprocess.check_output(["git", "cat-file", "blob", oid], timeout=25)
+            if b"\0" in data:
+                return None
+            path = Path(tmp) / str(len(inputs))
+            path.write_bytes(data)
+            inputs.append(path)
+        merged = Path(tmp) / "merged"
+        with merged.open("wb") as out:
+            result = subprocess.run(["git", "merge-file", "-p", *inputs], stdout=out,
+                                    stderr=subprocess.DEVNULL, timeout=25)
+        if result.returncode:
+            return None
+        return mode, git("hash-object", "-w", "--no-filters", "--", str(merged))
+
+
+MISSING = ("000000", "0" * 40)
+
+
+def incoming_staged():
+    staged = {}
+    for row in git("ls-files", "-v", "--stage", "-z").split("\0"):
+        if row:
+            info, path = row.split("\t", 1)
+            flag, mode, oid, stage = info.split()
+            require(flag == "H" and stage == "0", "暂不支持稀疏检出或隐藏改动的索引")
+            staged[path] = (mode, oid)
+    return staged
+
+
+def incoming_index(entries, env):
+    data = "".join(f"{mode} {oid}\t{path}\0" for path, (mode, oid) in entries.items())
+    subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "update-index", "-z", "--index-info"],
+                   input=data.encode(), env=env, check=True, timeout=30, stderr=subprocess.DEVNULL)
+
+
+def incoming_overlay(base, entries):
+    with tempfile.TemporaryDirectory(dir=".git") as tmp:
+        env = dict(os.environ, GIT_INDEX_FILE=os.path.abspath(tmp + "/index"))
+        git("-c", "core.hooksPath=/dev/null", "read-tree", base, env=env)
+        incoming_index(entries, env)
+        return git("write-tree", env=env)
+
+
+def incoming_snapshot(layers):
+    # Keep all four sets of blobs reachable through the existing recovery ref.
+    lines = [f"040000 tree {incoming_overlay('--empty', entries)}\t{name}\n"
+             for name, entries in layers.items()]
+    return subprocess.check_output(["git", "mktree"], input="".join(lines).encode(),
+                                   timeout=30).decode().strip()
+
+
+def incoming_layers(point):
+    layers = {name: {} for name in ("index", "work", "next_index", "next_work")}
+    for row in git("ls-tree", "-r", "-z", point).split("\0"):
+        if row:
+            info, path = row.split("\t", 1)
+            name, path = path.split("/", 1)
+            mode, kind, oid = info.split()
+            require(kind == "blob" and mode in ("100644", "100755"), "恢复点文件类型无效")
+            layers[name][path] = (mode, oid)
+    return layers
+
+
+def incoming_checkout(old, new, index, expected, expected_index):
+    # Lock the real index, but check out the working layer via a private index.
+    lock = Path(".git/index.lock")
+    with tempfile.TemporaryDirectory(dir=".git") as tmp:
+        env = dict(os.environ, GIT_INDEX_FILE=os.path.abspath(tmp + "/index"))
+        lock.touch(mode=0o600, exist_ok=False)
+        try:
+            staged = incoming_staged()
+            require(all(staged.get(p, MISSING) == v for p, v in expected_index.items()),
+                    "暂存区已变化，请重新预览")
+            require(all(incoming_file(p) == v for p, v in expected.items()),
+                    "文件已变化，请重新预览")
+            shutil.copyfile(".git/index", tmp + "/index")
+            incoming_index(index, env)
+            os.replace(tmp + "/index", lock)
+            git("-c", "core.hooksPath=/dev/null", "read-tree", old, env=env)
+            git("-c", "core.hooksPath=/dev/null", "update-index", "-q", "--refresh", env=env)
+            git("-c", "core.hooksPath=/dev/null", "read-tree", "-u", "-m", old, new, env=env,
+                 error="工作树有冲突，已停止更新")
+            os.replace(lock, ".git/index")
+        except BaseException:
+            lock.unlink(missing_ok=True)
+            raise
+
+
+def incoming_backup(view, target, tree, changes, layered):
     # A single ref keeps both versions reachable even after reflog expiration.
     env = dict(os.environ, GIT_AUTHOR_NAME="NonoClaw", GIT_COMMITTER_NAME="NonoClaw",
                GIT_AUTHOR_EMAIL="vm@localhost", GIT_COMMITTER_EMAIL="vm@localhost")
     parents = ["-p", view["head"]]
     if target != view["head"]:
         parents += ["-p", target]
-    record = json.dumps(dict(branch=view["branch"], after=target, changes=changes))
+    record = json.dumps(dict(branch=view["branch"], after=target, changes=changes, layered=layered))
     point = git("commit-tree", tree, *parents, "-m", record, env=env)
     return point
 
@@ -89,9 +197,9 @@ def incoming_restore(view):
     old = git("rev-parse", point + "^1")
     if record["changes"]:
         require(old == view["head"], "恢复点与当前提交不匹配")
-        return point, point, old, True
+        return point, point, old, True, None
     require(git("rev-parse", point + "^2") == view["head"], "恢复点无效")
-    return point, view["head"], old, False
+    return point, view["head"], old, False, incoming_layers(point) if record.get("layered") else None
 
 
 def incoming_execute(action, view):
@@ -101,14 +209,13 @@ def incoming_execute(action, view):
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     undo = source == "rollback"
     changes = source == "changes"
-    require(all(not s or s.startswith("H ") for s in git("ls-files", "-v", "-z").split("\0")),
-            "暂不支持稀疏检出或隐藏改动的索引")
     conflicts, commits = [], []
     point = ""
     old = head
     label = view["branch"]
+    saved = None
     if undo:
-        point, old, target, changes = incoming_restore(view)
+        point, old, target, changes, saved = incoming_restore(view)
         label = "回滚 " + label
     elif source == "remote":
         require(action["remote"] == view["remote"], "远端已变化，请刷新")
@@ -146,31 +253,68 @@ def incoming_execute(action, view):
         commit_range = target + ".." + head if undo else head + ".." + target
         commits = git("log", "-100", "--format=%h %s", commit_range).splitlines()
     rows = incoming_rows(old, target)
+    staged = incoming_staged()
     dirty = {f["path"]: f for f in view["files"]}
-    files, skipped = [], 0
+    files, skipped, merged = [], 0, 0
+    layers = dict(index={}, work={}, next_index={}, next_work={})
     for path, (before, after) in rows.items():
         if any(parent.is_symlink() or (parent.exists() and not parent.is_dir())
                for parent in Path(path).parents) or Path(path).is_dir():
             conflicts.append(path)
             continue
         current = incoming_file(path)
-        if changes and not undo and current == after:
-            skipped += 1
-            continue
-        # Never overwrite a staged change, a later edit, or an ignored file.
         change = dirty.get(path)
-        if current != before or (change and not (undo and changes and change["x"] in (" ", "?"))):
-            conflicts.append(path)
+        if changes:
+            if not undo and current == after:
+                skipped += 1
+                continue
+            if current != before or (change and not (undo and change["x"] in (" ", "?"))):
+                conflicts.append(path)
+                continue
         else:
-            files.append(path)
+            index = staged.get(path, MISSING)
+            if saved:
+                if index != saved["next_index"].get(path, MISSING) or current != saved["next_work"].get(path, MISSING):
+                    conflicts.append(path)
+                    continue
+                next_index = saved["index"].get(path, MISSING)
+                next_work = saved["work"].get(path, MISSING)
+            elif index == current == before and not change:
+                next_index = next_work = after
+            elif undo or not change or index[0] not in ("000000", "100644", "100755") or change["y"] == "A":
+                conflicts.append(path)
+                continue
+            else:
+                if current != MISSING:
+                    require(git("hash-object", "-w", "--path=" + path, "--", path) == current[1],
+                            "文件已变化，请重新预览")
+                next_index = incoming_merge(before, index, after)
+                next_work = next_index and incoming_merge(index, current, next_index)
+                if not next_work:
+                    conflicts.append(path)
+                    continue
+                if current == after:
+                    skipped += 1
+                else:
+                    merged += 1
+            layers["index"][path], layers["work"][path] = index, current
+            layers["next_index"][path], layers["next_work"][path] = next_index, next_work
+        files.append(path)
+    layered = bool(saved or (not changes and (skipped or merged)))
     can_apply = bool(files if changes else target != head) and (
         not conflicts or (changes and not undo))
-    token = incoming_stamp([source, view["version"], label, old, target, point, files, conflicts])
+    token = incoming_stamp([source, view["version"], label, old, target, point, files, conflicts, layers])
     summary = f"{label} · {len(files)} 个文件 · 跳过 {skipped} 个相同文件"
+    if layered and not undo:
+        summary = f"{label} · {len(files)} 个文件 · 自动对齐 {skipped} 个 · 三方合并 {merged} 个"
     if not changes and target == head:
         summary = label + " · 当前分支已包含所有提交"
+    start, finish = old, target
+    if layered and can_apply:
+        start = incoming_overlay(old, layers["work"])
+        finish = incoming_overlay(target, layers["next_work"])
     if not action["expected"]:
-        diff = incoming_diff(old, target, list(rows)).decode("utf-8", "replace")
+        diff = incoming_diff(start, finish, list(rows)).decode("utf-8", "replace")
         preview = dict(token=token, summary=summary, files=files, conflicts=conflicts,
                        commits=commits, diff=diff, canApply=can_apply)
         return summary, dict(incoming=json.dumps(preview, ensure_ascii=False), version=view["version"])
@@ -179,14 +323,18 @@ def incoming_execute(action, view):
     require(can_apply, "没有可安全应用的变更")
     patch = incoming_diff(old, target, files, True) if changes else None
     tree = incoming_tree(head, patch) if changes and not undo else git("rev-parse", target + "^{tree}")
+    if layered and not undo:
+        tree = incoming_snapshot(layers)
+    prior = layers["work"] if layered else {p: rows[p][0] for p in files}
+    final = layers["next_work"] if layered else {p: rows[p][1] for p in files}
     require(inspect_repo()[0]["version"] == view["version"] and
-            all(incoming_file(p) == rows[p][0] for p in files), "确认期间文件已变化，请重新预览")
+            all(incoming_file(p) == prior[p] for p in files), "确认期间文件已变化，请重新预览")
     if changes:
         check = subprocess.run(["git", "apply", "--check", "--binary", "--whitespace=nowarn", "-"],
                                input=patch, capture_output=True, timeout=90)
         require(check.returncode == 0, "补丁与当前文件冲突，请重新检查")
     if not undo:
-        point = incoming_backup(view, head if changes else target, tree, changes)
+        point = incoming_backup(view, head if changes else target, tree, changes, layered)
     # Prepare locks for both refs before touching the index or worktree.
     previous = git("rev-parse", "-q", "--verify", INCOMING_REF, optional=True)
     applied = False
@@ -207,10 +355,12 @@ def incoming_execute(action, view):
                 result = subprocess.run(["git", "apply", "--binary", "--whitespace=nowarn", "-"],
                                         input=patch, capture_output=True, timeout=90)
                 require(result.returncode == 0, "应用补丁失败，请核对 VM 文件和恢复点")
+            elif layered:
+                incoming_checkout(start, finish, layers["next_index"], prior, layers["index"])
             else:
                 git("read-tree", "-u", "-m", head, target, error="工作树有冲突，已停止更新")
             applied = True
-            require(all(incoming_file(p) == rows[p][1] for p in files),
+            require(all(incoming_file(p) == final[p] for p in files),
                     "应用后文件与预览不一致，请检查工作树")
             send("commit")
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -222,7 +372,7 @@ def incoming_execute(action, view):
         wanted = "" if undo else point
         if (changes and active != wanted) or (not changes and actual == head):
             if changes:
-                if not all(incoming_file(p) == rows[p][1] for p in files):
+                if not all(incoming_file(p) == final[p] for p in files):
                     if not undo and active == previous:
                         git("-c", "core.hooksPath=/dev/null", "update-ref", "--create-reflog",
                             INCOMING_REF, point, previous or "0" * 40)
@@ -230,6 +380,8 @@ def incoming_execute(action, view):
                 reverse = subprocess.run(["git", "apply", "--reverse", "--binary", "--whitespace=nowarn", "-"],
                                          input=patch, capture_output=True, timeout=90)
                 require(not reverse.returncode, "恢复补丁失败，请检查工作树")
+            elif layered:
+                incoming_checkout(finish, start, layers["index"], final, layers["next_index"])
             else:
                 git("read-tree", "-u", "-m", target, head, error="恢复失败，请核对索引和工作树")
             if active == wanted and previous != active:
