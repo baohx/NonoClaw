@@ -27,6 +27,11 @@ DRY_RUN=0
 GRAPH_ONLY=0
 MODEL="${SYNC_MODEL:-}"
 NONOCLAW_BIN="${NONOCLAW_BIN:-nonoclaw}"
+SYNC_SETTINGS=""
+cleanup_sync_settings() {
+  [[ -z "$SYNC_SETTINGS" ]] || rm -f -- "$SYNC_SETTINGS"
+}
+trap cleanup_sync_settings EXIT
 PY="${CODE_REVIEW_GRAPH_PY:-python3.12}"
 
 while [[ $# -gt 0 ]]; do
@@ -103,11 +108,19 @@ if ! command -v "$NONOCLAW_BIN" >/dev/null 2>&1; then
 fi
 
 REQ_BEFORE=$(git hash-object "$REQ_FILE")
+# This hook edits the checked-out host repository. Do not let the operator's
+# global VM policy redirect its Read/Edit tools into a separate guest tree.
+# The overlay is process-local and removed on every exit.
+SYNC_SETTINGS=$(mktemp "${TMPDIR:-/tmp}/nonoclaw-requirements-sync.XXXXXX.json")
+cat >"$SYNC_SETTINGS" <<'JSON'
+{"vm":{"defaultExecution":"host"}}
+JSON
 MODEL_ARGS=()
 [[ -n "$MODEL" ]] && MODEL_ARGS=(--model "$MODEL")
 "$NONOCLAW_BIN" \
   --tag requirements-sync \
   --permission-mode accept-edits \
+  --settings "$SYNC_SETTINGS" \
   --max-turns 12 \
   "${MODEL_ARGS[@]}" \
   "$PROMPT"
