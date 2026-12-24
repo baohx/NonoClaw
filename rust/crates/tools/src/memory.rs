@@ -158,6 +158,11 @@ impl Fact {
     /// Parse a fact from a `.md` file on disk.
     pub fn from_file(path: &Path) -> Option<Self> {
         let raw = std::fs::read_to_string(path).ok()?;
+        Self::from_markdown(&raw)
+    }
+
+    /// Parse a fact from markdown content supplied by a VM workspace.
+    pub fn from_markdown(raw: &str) -> Option<Self> {
         let body = strip_frontmatter(&raw);
         // Parse frontmatter as Fact (serde_yaml)
         let fm_text = extract_frontmatter_raw(&raw)?;
@@ -248,6 +253,11 @@ impl Bead {
     /// Parse a bead from a `.md` file.
     pub fn from_file(path: &Path) -> Option<Self> {
         let raw = std::fs::read_to_string(path).ok()?;
+        Self::from_markdown(&raw)
+    }
+
+    /// Parse a bead from markdown content supplied by a VM workspace.
+    pub fn from_markdown(raw: &str) -> Option<Self> {
         let body = strip_frontmatter(&raw);
         let fm_text = extract_frontmatter_raw(&raw)?;
         let mut bead: Bead = serde_yaml::from_str(&fm_text).ok()?;

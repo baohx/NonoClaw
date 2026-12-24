@@ -121,6 +121,20 @@ function resetStore(): void {
   assert(useStore.getState() === before, "project reconnect should not add chat errors");
 }
 
+{
+  resetStore();
+  const store = useStore.getState;
+  store().setProjects([{ path: "/native", name: "native", added_at: "", mode: "native" }]);
+  store().setFileTree("/native", []);
+  store().setShowVmScreen(true);
+  dispatchServerMessage({
+    type: "error",
+    operation: "open_file",
+    message: "open failed",
+  });
+  assert(store().showVmScreen, "failed native file open must keep the VM viewer mounted");
+}
+
 /** info + authoritative snapshot so the ordering guard has a session to match. */
 function establishSession(): void {
   dispatchServerMessage({

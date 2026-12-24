@@ -399,6 +399,13 @@ async fn setup_workspace(cwd: &Path, inst: &VmInstance) -> Result<()> {
     super::project::initialize(cwd, inst)
         .await
         .map_err(|e| Error::Other(format!("{e:#}")))?;
+    if super::backend::is_native(cwd) && super::workspace_migration::needs_metadata_import(cwd) {
+        super::project::import_native_metadata(cwd, inst)
+            .await
+            .map_err(|e| Error::Other(format!("{e:#}")))?;
+        super::workspace_migration::mark_metadata_imported(cwd)
+            .map_err(|e| Error::Other(format!("{e:#}")))?;
+    }
     super::github::ensure(cwd, inst).await;
     Ok(())
 }
@@ -510,12 +517,13 @@ pub async fn migrate_workspace(
         ensure!(!migrate, "VM 尚未就绪，无法完成最终同步");
     }
     let path = cwd.to_owned();
-    tokio::task::spawn_blocking(move || {
+    let archive = tokio::task::spawn_blocking(move || {
         // Keep ownership in the blocking task even if the socket disconnects.
         let _guards = (transfer, lifecycle, lock, files);
         workspace_migration::change_mode(&path, action)
     })
-    .await?
+    .await??;
+    Ok(archive)
 }
 
 async fn retire_guest(cwd: &Path, inst: &VmInstance) -> Result<()> {

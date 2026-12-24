@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type Rfb from "@novnc/novnc";
 import { getBrowserAccessToken } from "../security";
+import { useStore } from "../store";
 
 interface VmScreenInstance {
   name: string;
@@ -35,6 +36,8 @@ export default function VmScreenDrawer({ onClose }: { onClose: () => void }) {
   const [status, setStatus] = useState<string | null>(null);
   const [size, setSize] = useState(96);
   const [maximized, setMaximized] = useState(false);
+  const openError = useStore((s) => s.vmScreenError);
+  const clearOpenError = useStore((s) => s.setVmScreenError);
   const holder = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -152,7 +155,13 @@ export default function VmScreenDrawer({ onClose }: { onClose: () => void }) {
         )}
         <div className="vm-screen-view">
           <div ref={holder} className="vm-screen-canvas" />
-          {((error && !selected) || status || !selected) && (
+          {openError && (
+            <div className="vm-screen-status" role="alert">
+              {openError}
+              <button onClick={() => clearOpenError(null)}>知道了</button>
+            </div>
+          )}
+          {!openError && ((error && !selected) || status || !selected) && (
             <div className="vm-screen-status" role="status">
               {error || status || (!list ? "正在加载…" : "暂无运行中的虚拟机，请先启动实例。")}
             </div>
