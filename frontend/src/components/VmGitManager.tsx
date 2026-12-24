@@ -189,7 +189,10 @@ export default function VmGitManager({ git, native, hostImport, onAction, sdd }:
           cancel={() => setPlan(null)} run={run} />}
         {view && plan?.kind === "incoming" && <IncomingReview plan={plan}
           cancel={() => setPlan(null)}
-          apply={() => run(incoming(view, plan.source, plan.preview.token))} />}
+          apply={() => run(incoming(view, plan.source, plan.preview.token))}
+          merge={plan.preview.diverged && plan.source === "remote" ? () => {
+            setPlan({ kind: "merge", target: "refs/remotes/origin/" + view.branch });
+          } : undefined} />}
         {view && !view.extra?.flow && !plan && <>
           {native && view.head && view.branch && <IncomingActions hostImport={hostImport && github} remote={github} behind={view.distance?.[1]}
             preview={(source, quick) => run(incoming(view, source), quick)} />}

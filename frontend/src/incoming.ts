@@ -10,6 +10,9 @@ export interface IncomingPreview {
   diff: string;
   commits: string[];
   canApply: boolean;
+  diverged?: boolean;
+  localAhead?: number;
+  remoteAhead?: number;
 }
 
 export function readPreview(raw?: string): IncomingPreview | null {
@@ -18,7 +21,10 @@ export function readPreview(raw?: string): IncomingPreview | null {
     const p = JSON.parse(raw);
     if (typeof p?.token === "string" && typeof p.summary === "string" &&
         typeof p.diff === "string" && typeof p.canApply === "boolean" &&
-        [p.files, p.conflicts, p.commits].every(list => Array.isArray(list) && list.every(s => typeof s === "string"))) return p;
+        [p.files, p.conflicts, p.commits].every(list => Array.isArray(list) && list.every(s => typeof s === "string")) &&
+        (p.diverged === undefined || typeof p.diverged === "boolean") &&
+        (p.localAhead === undefined || Number.isSafeInteger(p.localAhead)) &&
+        (p.remoteAhead === undefined || Number.isSafeInteger(p.remoteAhead))) return p;
   } catch {}
   return null;
 }

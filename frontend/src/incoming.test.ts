@@ -26,3 +26,14 @@ check(first.expected === "" && first.remote === remote, "preview requires the ch
 check(apply.expected === preview.token && apply.version === "v2" && apply.remote === remote, "apply binds refreshed view");
 check(!("remote" in incoming({ remote, version: "v1" }, "changes")), "local import needs no GitHub session");
 console.log("incoming Git checks passed");
+
+const diverged = readPreview(JSON.stringify({
+  token: "t", summary: "远端领先 2 个提交，本地领先 1 个提交",
+  files: ["README.md"], conflicts: ["分支已分叉"], commits: ["abc update"],
+  diff: "diff", canApply: false, diverged: true, localAhead: 1, remoteAhead: 2,
+}));
+check(!!diverged?.diverged && diverged.localAhead === 1 && diverged.remoteAhead === 2,
+  "diverged preview metadata should survive parsing");
+check(!applicable(diverged!, "remote"), "diverged remote preview must not auto-apply");
+check(readPreview(JSON.stringify({...diverged, diverged: "yes"})) === null,
+  "invalid divergence metadata must be rejected");

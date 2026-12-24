@@ -314,12 +314,17 @@ def incoming_execute(action, view):
                 bundle.flush()
                 git("bundle", "verify", bundle.name, error="提交包校验失败")
                 git("bundle", "unbundle", bundle.name, timeout=90, error="无法解包提交")
+    diverged = False
+    local_ahead = 0
+    remote_ahead = 0
     if not changes:
         ahead, behind = map(int, git("rev-list", "--left-right", "--count", head + "..." + target).split())
+        local_ahead, remote_ahead = ahead, behind
         if not undo and not behind:
             target = head
         elif not undo and ahead:
-            conflicts.append("分支已分叉，请预演合并并处理分歧")
+            diverged = True
+            conflicts.append("当前 VM 分支和远端都包含独有提交，请使用“合并远端更新”")
         commit_range = target + ".." + head if undo else head + ".." + target
         commits = git("log", "-100", "--format=%h %s", commit_range).splitlines()
     rows = incoming_rows(old, target)
@@ -383,6 +388,8 @@ def incoming_execute(action, view):
     can_apply = bool(files if changes else target != head) and (
         not conflicts or (changes and not undo))
     summary = f"{label} · {len(files)} 个文件 · 跳过 {skipped} 个相同文件"
+    if diverged:
+        summary = f"远端领先 {remote_ahead} 个提交，本地领先 {local_ahead} 个提交 · 请合并后再更新"
     if layered and not undo:
         summary = f"{label} · {len(files)} 个文件 · 自动对齐 {skipped} 个 · 三方合并 {merged} 个"
     if not changes and target == head:
@@ -401,7 +408,8 @@ def incoming_execute(action, view):
     if not action["expected"]:
         diff = incoming_diff(start, finish, list(rows)).decode("utf-8", "replace")
         preview = dict(token=token, summary=summary, files=files, conflicts=conflicts,
-                       commits=commits, diff=diff, canApply=can_apply)
+                       commits=commits, diff=diff, canApply=can_apply,
+                       diverged=diverged, localAhead=local_ahead, remoteAhead=remote_ahead)
         return summary, dict(incoming=json.dumps(preview, ensure_ascii=False), version=view["version"])
 
     require(token == action["expected"], "来源或 VM 已变化，请重新预览")
