@@ -6,6 +6,7 @@ import rehypeHighlight from "rehype-highlight";
 import rehypeKatex from "rehype-katex";
 import React, { useEffect, useRef } from "react";
 import type { ComponentPropsWithoutRef, ReactNode } from "react";
+import { fixCjkFlanking, stripZwsp } from "../markdown-flanking";
 
 interface Props {
   content: string;
@@ -274,19 +275,21 @@ function LazyMarkdownBody({ content }: Props) {
 
 function MarkdownBody({ content }: Props) {
   // Protect | inside $...$ and $$...$$ so GFM table parser doesn't split on them.
-  const processed = content
-    .replace(/\$\$([\s\S]+?)\$\$/g, (_, inner: string) =>
-      `$$${inner.split("|").join(PIPE)}$$`
-    )
-    .replace(/\$([^$\n]+?)\$/g, (_, inner: string) =>
-      `$${inner.split("|").join(PIPE)}$`
-    );
+  const processed = fixCjkFlanking(
+    content
+      .replace(/\$\$([\s\S]+?)\$\$/g, (_, inner: string) =>
+        `$$${inner.split("|").join(PIPE)}$$`
+      )
+      .replace(/\$([^$\n]+?)\$/g, (_, inner: string) =>
+        `$${inner.split("|").join(PIPE)}$`
+      )
+  );
 
   return (
     <div className="markdown-body">
       <ReactMarkdown
         remarkPlugins={[remarkMath, remarkGfm]}
-        rehypePlugins={[rehypeHighlight, rehypeKatex]}
+        rehypePlugins={[rehypeHighlight, rehypeKatex, stripZwsp]}
         components={{
           pre({ children, ...props }: any) {
             // children is the <code> element; with rehype-highlight its
