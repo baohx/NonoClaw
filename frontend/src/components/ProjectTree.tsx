@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { getBrowserAccessToken } from "../security";
 import type { ClientMsg, CreateProjectRequest, ProjectChangeRequest, ProjectChangeResult, ProjectMode, RegisteredProject, WorkspaceMigrationMsg } from "../types";
 import { Icon } from "./Icon";
+import { chooseDesktopFolder } from "../desktop";
 
 interface Props {
   projects: RegisteredProject[];
@@ -94,6 +95,14 @@ export default function ProjectTree({ projects, activePath, send, changeProject,
       request = { type: "create_project", mode, name: "", path: path.trim() };
     }
     await change(request);
+  }
+
+  async function pickFolder() {
+    const selected = await chooseDesktopFolder();
+    if (selected) {
+      setPath(selected);
+      setError("");
+    }
   }
 
   return (
@@ -193,8 +202,12 @@ export default function ProjectTree({ projects, activePath, send, changeProject,
                 {cloning && <label>分支（可选）
                   <input placeholder="仓库默认分支" value={branch} spellCheck={false} onChange={e => setBranch(e.target.value)} />
                 </label>}
-              </> : <label>{page === "add" ? "已有目录的绝对路径" : "新目录的绝对路径"}
-                <input autoFocus placeholder="/home/me/my-project" value={path} onChange={e => setPath(e.target.value)} />
+              </> : <label>{page === "add" ? "已有项目文件夹" : "新项目文件夹"}
+                <div className="projecttree__folder-picker">
+                  <input autoFocus readOnly={!!window.nonoDesktop?.chooseFolder}
+                    placeholder="请选择文件夹" value={path} onChange={e => setPath(e.target.value)} />
+                  {window.nonoDesktop?.chooseFolder && <button type="button" className="btn btn--ghost" onClick={pickFolder}>选择文件夹</button>}
+                </div>
               </label>}
               {error && <p role="alert">{error}</p>}
               <div className="dialog__actions">

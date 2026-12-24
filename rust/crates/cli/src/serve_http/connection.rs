@@ -2536,6 +2536,7 @@ async fn handle_ws(
                     continue;
                 }
                 state.project_registry.ensure(next.cwd()).await;
+                state.project_registry.mark_active(next.cwd()).await;
                 let projects = state.project_registry.list().await;
                 socket
                     .send_current(ServerMsg::ProjectsList {

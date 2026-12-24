@@ -219,6 +219,8 @@
 .project-switch-dialog { margin: auto; color: var(--text); }
 .project-switch-dialog::backdrop { background: rgb(0 0 0 / 40%); }
 .project-switch-dialog .dialog__actions { flex-wrap: wrap; }
+.projecttree__folder-picker { display: flex; gap: 8px; align-items: center; }
+.projecttree__folder-picker input { min-width: 0; flex: 1; }
 
 .git-manage, .vm-git button {
   cursor: pointer; background: var(--accent-soft); color: var(--text); border: 0;

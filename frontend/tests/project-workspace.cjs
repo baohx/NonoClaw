@@ -179,7 +179,7 @@ async function exercise(browser, theme, width) {
   assert.equal(connections.length, 2, "successful disk switches keep the initiating session connected");
   await picker.click();
   await button("添加已有目录").click();
-  await dialog.getByLabel("已有目录的绝对路径").fill("/home/me/added");
+  await dialog.getByLabel("已有项目文件夹").fill("/home/me/added");
   await button("添加").click();
   await dialog.getByText("共享").waitFor();
   await button("关闭").click();
@@ -254,7 +254,7 @@ async function exercise(browser, theme, width) {
     await button(label).click();
     assert.equal(await source.count(), 0);
     const folder = "/home/me/" + mode + "/";
-    await dialog.getByLabel("新目录的绝对路径").fill(folder);
+    await dialog.getByLabel("新项目文件夹").fill(folder);
     await button("创建项目").click();
     await entered(mode);
     assert.deepEqual(messages.filter(m => m.type === "create_project").at(-1), { type: "create_project", mode, name: "", path: folder });

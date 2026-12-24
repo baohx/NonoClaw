@@ -17,6 +17,8 @@ use super::protocol::RegisteredProject;
 struct RegistryDocument {
     #[serde(default)]
     projects: Vec<RegisteredProject>,
+    #[serde(default)]
+    last_path: Option<String>,
 }
 
 /// Shared, persistently-backed project registry.
@@ -145,6 +147,17 @@ impl ProjectRegistry {
     /// I/O failure is ignored, matching the ephemeral-registry fallback.
     pub(super) async fn ensure(&self, cwd: &Path) {
         let _ = self.add(&cwd.to_string_lossy()).await;
+        self.mark_active(cwd).await;
+    }
+
+    pub(super) async fn mark_active(&self, cwd: &Path) {
+        let mut doc = self.state.lock().await;
+        let path = cwd.to_string_lossy().into_owned();
+        if doc.last_path.as_deref() == Some(path.as_str()) {
+            return;
+        }
+        doc.last_path = Some(path);
+        let _ = self.persist(&doc);
     }
 }
 
@@ -252,5 +265,18 @@ mod tests {
         assert!(after.is_empty());
         let persisted = std::fs::read_to_string(&registry.file).unwrap();
         assert!(!persisted.contains("deleted-project"));
+    }
+
+    #[tokio::test]
+    async fn active_project_persists_for_desktop_restart() {
+        let (_dir, registry) = temp_registry();
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        registry.add(first.path().to_str().unwrap()).await.unwrap();
+        registry.add(second.path().to_str().unwrap()).await.unwrap();
+        registry.mark_active(second.path()).await;
+        let text = std::fs::read_to_string(&registry.file).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(saved["last_path"], second.path().to_string_lossy().as_ref());
     }
 }
