@@ -7,9 +7,19 @@ declare global {
   interface Window {
     nonoDesktop?: {
       mobileTunnel?(action: TunnelAction): Promise<TunnelStatus>;
+      chooseFolder?(): Promise<string | undefined>;
       settings(): Promise<void>;
       wiki(): Promise<string | undefined>;
     };
+  }
+}
+
+export async function chooseDesktopFolder() {
+  try {
+    return await window.nonoDesktop?.chooseFolder?.();
+  } catch (error) {
+    window.alert(error instanceof Error ? error.message : "无法打开文件夹选择器。");
+    return undefined;
   }
 }
 

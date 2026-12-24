@@ -17,7 +17,7 @@
 //                     sessions, and tools apply to that project)
 //   <dir> positional  same as --project (e.g. `nonoclaw-desktop ~/my-wiki`)
 
-const { app, BrowserWindow, shell } = require("electron");
+const { app, BrowserWindow, shell, ipcMain, dialog } = require("electron");
 const { spawn, execFileSync } = require("child_process");
 const net = require("net");
 const path = require("path");
@@ -295,6 +295,7 @@ function reachesBackend(origin, id, signal) {
 }
 let lastBackendExit = null;
 let mainWindow;
+let startupWindow;
 let guardQuit;
 
 function startServer(port) {
@@ -319,10 +320,21 @@ function startServer(port) {
     }
     return dir;
   }
+  function rememberedProjectDir() {
+    if (PORTABLE_ROOT) return null;
+    try {
+      const home = backendEnv().NONOCLAW_HOME || path.join(app.getPath("home"), ".nonoclaw");
+      const registry = JSON.parse(fs.readFileSync(path.join(home, "projects_registry.json"), "utf8"));
+      const remembered = typeof registry.last_path === "string" ? path.resolve(registry.last_path) : "";
+      return remembered && fs.statSync(remembered).isDirectory() ? remembered : null;
+    } catch {
+      return null;
+    }
+  }
   let cwd = PORTABLE_ROOT
     ? path.join(PORTABLE_ROOT, "workspace")
     : app.isPackaged
-      ? defaultProjectDir()
+      ? (rememberedProjectDir() || defaultProjectDir())
       : path.join(__dirname, "..", "..");
   if (CLI.project) {
     const resolved = path.resolve(CLI.project);
@@ -522,6 +534,16 @@ function createWindow(url) {
     }
     return mobileTunnel(action);
   });
+  win.webContents.ipc.handle("choose-folder", event => {
+    if (!event.senderFrame || event.senderFrame !== win.webContents.mainFrame ||
+        new URL(event.senderFrame.url).origin !== appOrigin) {
+      throw Error("无效的文件夹选择请求");
+    }
+    return dialog.showOpenDialog(win, {
+      title: "选择项目文件夹",
+      properties: ["openDirectory", "createDirectory"],
+    }).then(result => result.canceled ? undefined : result.filePaths[0]);
+  });
   mainWindow = win;
   win.once("closed", () => { mainWindow = null; });
   if (process.platform !== "darwin") win.on("close", event => guardQuit(event, true));
@@ -548,6 +570,8 @@ function createWindow(url) {
   win.webContents.on("did-finish-load", () => {
     loadFinished = true;
     showWindow();
+    if (startupWindow && !startupWindow.isDestroyed()) startupWindow.close();
+    startupWindow = null;
   });
   win.webContents.on("did-fail-load", (_event, code, description, failedUrl, isMainFrame) => {
     if (!isMainFrame) return;
@@ -575,6 +599,17 @@ function createWindow(url) {
     }
   }, 20_000).unref();
   return win;
+}
+
+function showStartupWindow() {
+  startupWindow = new BrowserWindow({
+    width: 420, height: 250, frame: false, resizable: false, center: true, show: false,
+    backgroundColor: "#17191c",
+    webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false },
+  });
+  startupWindow.once("ready-to-show", () => startupWindow?.show());
+  const html = `<meta charset="utf-8"><style>*{box-sizing:border-box}body{margin:0;height:100%;display:grid;place-items:center;background:#17191c;color:#f4f5f6;font:14px system-ui,-apple-system,sans-serif}main{width:100%;padding:34px 38px}h1{font-size:22px;margin:0 0 8px;font-weight:650}p{margin:0;color:#aeb4bd}.line{height:3px;margin-top:28px;border-radius:99px;background:linear-gradient(90deg,#81d8bf 0 35%,#30343a 35%);animation:load 1.6s ease-in-out infinite}@keyframes load{50%{background:linear-gradient(90deg,#81d8bf 0 75%,#30343a 75%)}}</style><main><h1>正在打开 NonoClaw</h1><p>正在启动工作区和项目服务，请稍候…</p><div class="line"></div></main>`;
+  void startupWindow.loadURL("data:text/html;charset=utf-8," + encodeURIComponent(html));
 }
 
 // ---------------------------------------------------------------------------
@@ -641,17 +676,22 @@ if (!gotLock) {
     try {
       port = await pickPort(CLI.port);
     } catch (err) {
+      if (startupWindow && !startupWindow.isDestroyed()) startupWindow.close();
+      startupWindow = null;
       const { dialog } = require("electron");
       dialog.showErrorBox("NonoClaw", String(err));
       app.quit();
       return;
     }
 
+    showStartupWindow();
     startServer(port);
 
     try {
       await waitForServer(port, STARTUP_TIMEOUT_MS);
     } catch (err) {
+      if (startupWindow && !startupWindow.isDestroyed()) startupWindow.close();
+      startupWindow = null;
       const { dialog } = require("electron");
       dialog.showErrorBox(
         "NonoClaw",
