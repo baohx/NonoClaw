@@ -123,6 +123,18 @@ function resetStore(): void {
 
 {
   resetStore();
+  dispatchServerMessage({
+    type: "error", operation: "github_mcp", message: "operation failed", code: "internal", trace_id: "trace-github",
+  });
+  const state = useStore.getState();
+  assert(!state.messages.length, "background errors must not become chat messages");
+  const trace = state.traceEntries[state.traceEntries.length - 1];
+  assert(trace?.kind === "wire_error" && trace.details.operation === "github_mcp" && trace.details.trace_id === "trace-github",
+    "background errors retain operation and trace ID in execution trace");
+}
+
+{
+  resetStore();
   const store = useStore.getState;
   store().setProjects([{ path: "/native", name: "native", added_at: "", mode: "native" }]);
   store().setFileTree("/native", []);
