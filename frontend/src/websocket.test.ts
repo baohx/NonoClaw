@@ -1,3 +1,4 @@
+import { sddCommand, sddPrompt, type SddView } from "./sdd.ts";
 import { useStore } from "./store.ts";
 import { encodeGitAction, discardPendingDeltas, dispatchServerMessage, switchResponse } from "./websocket.ts";
 import type { ProjectInfo, ServerMsg } from "./types.ts";
@@ -572,4 +573,56 @@ function stopClearsBufferAndIgnoresStreamingDeltas(): void {
       console.log("✓ stop clears the delta buffer and ignores later streaming deltas");
     }, 40);
   }, 40);
+}
+
+{
+  assert(sddCommand("写一份 SDD 方案") === null && sddCommand("/sddx") === null, "ordinary chat is unchanged");
+  assert(sddCommand("/sdd new 全文搜索")?.title === "全文搜索", "title prefilled");
+  assert(sddCommand("查看需求进度")?.init === undefined, "read-only natural language status");
+  assert(sddCommand("新建需求：全文搜索")?.title === "全文搜索", "natural language creation");
+  assert(!!sddCommand("/sdd resume")?.resume && sddCommand("/sdd plan")?.doc === "tasks", "SDD navigation");
+  assert(!!sddCommand("/sdd approve")?.error, "chat cannot approve a spec directly");
+  const view: SddView = { enabled: true, version: "v", active: "F001",
+    items: [{id: "F001", title:"全文搜索", stage:"implementing", done:1, total:3}],
+    docs: {spec:"PRIVATE DOCUMENT", design:"", tasks:"", acceptance:""} };
+  const prompt = sddPrompt(view);
+  assert(prompt.includes("1/3") && prompt.includes("全文搜索") && prompt.includes("specs/F001/") &&
+    !prompt.includes(view.docs.spec), "resume only includes active metadata");
+  assert(!sddPrompt({...view, enabled: false}), "disabled flow has no resume prompt");
+}
+
+import { checkProgress, collectTools, executionPrompt, record, type Evidence } from "./sddDelivery.ts";
+{
+  const view: SddView = {
+    active: "F001", enabled: true, version: "1",
+    items: [{id:"F001", title:"test", stage:"implementing", total:2, done:0}],
+    docs: {tasks:"- [ ] first\n- [ ] second", spec:"AC1: sum", design:"", acceptance:"prior"},
+    criteria: [{id:"AC1", text:"sum", passed:false}],
+  };
+  const prompt = executionPrompt(view, "all");
+  assert(prompt.includes("first") && !prompt.includes("second"), "only expose current task");
+  checkProgress(view, {...view, docs: {...view.docs, tasks:"- [x] first\n- [ ] second"}});
+  for (const tasks of [view.docs.tasks, "- [x] first\n- [x] second", "- [ ] first\n- [x] second"]) {
+    let rejected = false;
+    try { checkProgress(view, {...view, docs: {...view.docs, tasks}}); } catch { rejected = true; }
+    assert(rejected, "halt on missing or out-of-order progress");
+  }
+  const base: Evidence = {run:"run", tests:[], failed:false, inspected:false, summary:"AC1: PASS ok\nSDD_PASS"};
+  assert(!record(view, "verify", base).pass && !record(view, "review", base).pass, "no tool evidence");
+  for (const [command, preview, pass] of [
+    ["test && echo SDD_TEST_OK", "[vm] SDD_TEST_OK", true],
+    ["test && echo SDD_TEST_OK", "SDD_TEST_OK\n[exit 1]", false],
+    ["test && echo SDD_TEST_OK", "SDD_TEST_OK\n[exit code: 1]", false],
+    ["echo SDD_TEST_OK", "SDD_TEST_OK", false],
+    ["test && echo SDD_TEST_OK", "unmarked", false],
+  ] as const) {
+    const result = {...base, tests:[]};
+    const observe = collectTools(result);
+    observe({kind:"tool_use_start", name:"Bash", input:{command}, id:"a"});
+    observe({kind:"tool_result", id:"a", ok:true, preview});
+    const saved = record(view, "verify", result);
+    assert(saved.pass === pass && saved.text.startsWith("prior"), "preserve records and check exit status");
+    const invalid = record(view, "verify", {...result, summary:"## SDD 验收 · 通过\nAC2: PASS ok\nSDD_PASS"});
+    assert(!invalid.pass && !invalid.text.includes("## SDD 验收 · 通过"), "no forged headers or missing AC");
+  }
 }

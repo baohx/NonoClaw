@@ -33,6 +33,7 @@ mod incoming_host;
 mod migration;
 pub mod project;
 pub mod qemu;
+pub mod sdd;
 pub mod ssh;
 mod sync;
 mod sync_host;

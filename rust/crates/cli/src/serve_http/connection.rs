@@ -1766,6 +1766,52 @@ async fn handle_ws(
                 );
                 socket.send(ServerMsg::ModelsHealth { results }).await;
             }
+            ClientMsg::SddAction {
+                cwd,
+                request_id,
+                action,
+                after_run,
+            } => {
+                use nonoclaw_tools::vm::sdd;
+                let released = if let (true, Some(sid)) =
+                    (after_run && expose_remote_token, shared_sid.as_deref())
+                {
+                    state.session_hub.wait_for_release(sid).await
+                } else {
+                    true
+                };
+                let Some((transition, project)) = socket.lock_project().await else {
+                    continue;
+                };
+                let result = if !expose_remote_token {
+                    Err("请在本机桌面或本机浏览器管理需求".to_string())
+                } else if cwd != nonoclaw_core::display_path(project.cwd()) {
+                    Err("项目已切换，请刷新".to_string())
+                } else if !released {
+                    Err("运行尚未释放，请稍后刷新核对".to_string())
+                } else if !matches!(action, sdd::Action::Status)
+                    && state.session_hub.outstanding_count().await != 0
+                {
+                    Err("请等待当前任务结束后再修改需求".to_string())
+                } else {
+                    sdd::apply(project.cwd(), action)
+                        .await
+                        .map_err(|e| e.to_string())
+                };
+                drop(transition);
+                let (view, error) = match result {
+                    Ok(view) => (Some(view), None),
+                    Err(reason) => (None, Some(reason)),
+                };
+                socket
+                    .send_current(ServerMsg::SddResult {
+                        cwd,
+                        request_id,
+                        view,
+                        error,
+                    })
+                    .await;
+            }
             ClientMsg::GitAction {
                 cwd,
                 action,
@@ -3840,6 +3886,7 @@ mod characterization_tests {
             ClientMsg::QuestionAnswer { .. } => "question_answer",
             ClientMsg::FileTree => "file_tree",
             ClientMsg::OpenFile { .. } => "open_file",
+            ClientMsg::SddAction { .. } => "sdd_action",
             ClientMsg::GitAction { .. } => "git_action",
             ClientMsg::GitRefresh => "git_refresh",
             ClientMsg::ProjectInfoRefresh => "project_info_refresh",

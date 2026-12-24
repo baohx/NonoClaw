@@ -552,6 +552,22 @@ impl SessionHub {
         }
         self.prune(sid).await;
     }
+    // Done is sent before project refresh and lease release. Wait for only
+    // that session's current lease, never a queued successor.
+    pub(super) async fn wait_for_release(&self, sid: &str) -> bool {
+        let done = self
+            .active_runs
+            .lock()
+            .await
+            .get(sid)
+            .map(|run| run.done.clone());
+        let Some(mut done) = done else { return true };
+        let result =
+            tokio::time::timeout(RUN_CANCEL_WAIT_TIMEOUT, done.wait_for(|finished| *finished))
+                .await;
+        matches!(result, Ok(Ok(_)))
+    }
+
     pub(super) async fn outstanding_count(&self) -> usize {
         self.active_run_count().await
             + self
@@ -781,6 +797,23 @@ mod tests {
         }
         assert_eq!(cancel.await, Ok(()));
         assert!(!hub.has_active_runs().await);
+    }
+
+    #[tokio::test]
+    async fn delivery_waits_for_lease_release_without_cancelling_other_runs() {
+        let hub = SessionHub::new();
+        let lease = hub.try_acquire_run("s1", None).await.unwrap();
+        let other = hub.try_acquire_run("s2", None).await.unwrap();
+        let wait = hub.wait_for_release("s1");
+        tokio::pin!(wait);
+        assert!(tokio::time::timeout(Duration::from_millis(10), &mut wait)
+            .await
+            .is_err());
+        lease.finish().await;
+        assert!(wait.await);
+        assert_eq!(hub.outstanding_count().await, 1);
+        other.finish().await;
+        assert!(hub.wait_for_release("s1").await);
     }
 
     /// A finished run must wake the drain path exactly once per completion.

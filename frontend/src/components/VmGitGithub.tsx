@@ -10,11 +10,11 @@ type Github = {
   repo: string; items?: Pull[]; page: number; pr?: Pull; body?: string;
   files?: number; additions?: number; deletions?: number;
 };
-type Props = { view: GitView; run: (action: GitAction) => Promise<void> };
+type Props = { subject?: string; view: GitView; run: (action: GitAction) => Promise<void> };
 
-export function VmGitGithub({ view, run }: Props) {
+export function VmGitGithub({ view, run, subject = "" }: Props) {
   const [base, setBase] = useState("");
-  const [title, setTitle] = useState("");
+  const [title, setTitle] = useState(subject);
   const [draft, setDraft] = useState(true);
   const [description, setDescription] = useState("");
   const [body, setBody] = useState("");

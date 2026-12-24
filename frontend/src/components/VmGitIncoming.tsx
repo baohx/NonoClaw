@@ -7,16 +7,20 @@ const titles: Record<Source, string> = {
 
 export type IncomingPlan = { kind: "incoming"; source: Source; preview: IncomingPreview };
 
-export function IncomingReview({ plan, apply, cancel }: {
-  plan: IncomingPlan; apply: () => void; cancel: () => void;
+export function IncomingReview({ plan, apply, cancel, merge }: {
+  plan: IncomingPlan; apply: () => void; cancel: () => void; merge?: () => void;
 }) {
   const p = plan.preview;
   const canApply = applicable(p, plan.source);
   return <>
     <strong>{titles[plan.source]} · 预览</strong>
     <p>{sanitizeBrowserText(p.summary)}</p>
+    {p.diverged && <section role="alert" className="vm-git-error">
+      <strong>本地分支和远端都包含新提交</strong>
+      <p>远端领先 {p.remoteAhead ?? "?"} 个提交，本地领先 {p.localAhead ?? "?"} 个提交。请先合并远端更新，再继续同步。</p>
+    </section>}
     {p.conflicts.length > 0 && <section role="alert" className="vm-git-error">
-      {canApply ? "以下冲突文件会跳过，保留 VM 中的内容。" : "操作已暂停，请先处理以下冲突。"}
+      {p.diverged ? "当前分支有本地独有提交，不能直接快进。请合并远端更新，保留双方提交。" : canApply ? "以下冲突文件会跳过，保留 VM 中的内容。" : "操作已暂停，请先处理以下冲突。"}
       <pre>{p.conflicts.map(sanitizeBrowserText).join("\n")}</pre>
     </section>}
     {p.commits.length > 0 && <details open><summary>提交 · {p.commits.length}</summary>
@@ -26,6 +30,7 @@ export function IncomingReview({ plan, apply, cancel }: {
     {p.diff && <section><strong>代码差异</strong><pre>{sanitizeBrowserText(p.diff)}</pre></section>}
     <footer>
       <button onClick={cancel}>返回</button>
+      {p.diverged && merge && <button className="primary" onClick={merge}>合并远端更新</button>}
       {canApply && <button className="primary" onClick={apply}>
         {p.conflicts.length ? "仅导入无冲突文件" : `确认${titles[plan.source]}`}
       </button>}

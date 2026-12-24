@@ -688,6 +688,27 @@ case " $* " in *" read-tree -u -m "*) exit 1;; esac
         self.assertFalse((self.cwd / ".git/MERGE_HEAD").exists())
         self.assertFalse(self.git("status", "--porcelain"))
 
+    def test_merge_unrelated_histories_preserves_both_trees(self):
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.name", "Tester")
+        self.git("config", "user.email", "test@example.invalid")
+        (self.cwd / "local.txt").write_text("local")
+        self.git("add", "local.txt")
+        self.git("commit", "-qm", "local root")
+        self.git("switch", "-q", "--orphan", "remote-root")
+        self.git("clean", "-q", "-fd")
+        (self.cwd / "remote.txt").write_text("remote")
+        self.git("add", "remote.txt")
+        self.git("commit", "-qm", "remote root")
+        remote = self.git("rev-parse", "HEAD")
+        self.git("switch", "-q", "main")
+        view = self.action("merge", target="refs/heads/remote-root", version=self.action("inspect")["version"],
+                           name="Tester", email="test@example.invalid")
+        self.assertEqual(self.git("show", "-s", "--format=%P", view["head"]),
+                         f"{self.git('rev-parse', 'HEAD^1')} {remote}")
+        self.assertEqual((self.cwd / "local.txt").read_text(), "local")
+        self.assertEqual((self.cwd / "remote.txt").read_text(), "remote")
+
     def test_stale_branch_ignored_files_and_unsafe_names(self):
         self.git("init", "-q", "-b", "main")
         self.git("config", "user.name", "Tester")

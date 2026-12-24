@@ -67,6 +67,13 @@ pub(super) enum ClientMsg {
         #[serde(default)]
         force_code: bool,
     },
+    SddAction {
+        cwd: String,
+        request_id: u32,
+        #[serde(default)]
+        after_run: bool,
+        action: nonoclaw_tools::vm::sdd::Action,
+    },
     GitAction {
         cwd: String,
         #[serde(default)]
@@ -342,6 +349,12 @@ pub(super) enum ServerMsg {
     },
     SystemProbe {
         system: nonoclaw_engine::RuntimeProbeReport,
+    },
+    SddResult {
+        cwd: String,
+        request_id: u32,
+        view: Option<nonoclaw_tools::vm::sdd::View>,
+        error: Option<String>,
     },
     GitResult {
         cwd: String,
@@ -1138,6 +1151,7 @@ mod tests {
             ClientMsg::QuestionAnswer { .. } => "question_answer",
             ClientMsg::FileTree => "file_tree",
             ClientMsg::OpenFile { .. } => "open_file",
+            ClientMsg::SddAction { .. } => "sdd_action",
             ClientMsg::GitAction { .. } => "git_action",
             ClientMsg::GitRefresh => "git_refresh",
             ClientMsg::ProjectInfoRefresh => "project_info_refresh",
@@ -1272,6 +1286,18 @@ mod tests {
             "../../../../../frontend/src/protocol-fixtures.json"
         ))
         .unwrap();
+        let sdd: ClientMsg = serde_json::from_value(fixtures["sdd_action"].clone()).unwrap();
+        assert!(matches!(
+            sdd,
+            ClientMsg::SddAction {
+                request_id: 3,
+                action: nonoclaw_tools::vm::sdd::Action::Save {
+                    doc: nonoclaw_tools::vm::sdd::Doc::Tasks,
+                    ..
+                },
+                ..
+            }
+        ));
         let create: ClientMsg = serde_json::from_value(fixtures["create_project"].clone()).unwrap();
         let migrate: ClientMsg =
             serde_json::from_value(fixtures["migrate_workspace"].clone()).unwrap();
