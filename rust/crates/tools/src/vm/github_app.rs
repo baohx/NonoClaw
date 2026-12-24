@@ -140,10 +140,11 @@ impl App {
                     && !name.contains('/')),
             "GitHub App 仓库应为 owner/repo"
         );
-        let http = RoutedClient::new(|b| b
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(15))
-            .user_agent("NonoClaw-VM"));
+        let http = RoutedClient::new(|b| {
+            b.redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(15))
+                .user_agent("NonoClaw-VM")
+        });
         Ok(Self {
             app_id,
             endpoint: format!(
@@ -170,10 +171,11 @@ impl App {
         app.endpoint =
             app.endpoint
                 .replacen("https://api.github.com", api_base.trim_end_matches('/'), 1);
-        app.http = RoutedClient::new(|b| b
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .timeout(Duration::from_secs(15)));
+        app.http = RoutedClient::new(|b| {
+            b.redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .timeout(Duration::from_secs(15))
+        });
         Ok(app)
     }
 
@@ -198,7 +200,8 @@ impl App {
     async fn mint(&self, scope: Scope) -> Result<InstallationToken> {
         let name = self.repository.split_once('/').unwrap().1;
         let response = self
-            .http.current()
+            .http
+            .current()
             .post(&self.endpoint)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2026-03-10")

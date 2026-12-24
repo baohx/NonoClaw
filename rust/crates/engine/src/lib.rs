@@ -10,8 +10,8 @@ pub mod graph;
 pub mod hooks;
 pub mod jev_reward;
 pub mod loop_;
-pub mod pricing;
 mod network;
+pub mod pricing;
 pub use network::{current_proxy_status, proxy_updates, start_proxy_monitor, ProxyStatus};
 pub mod prompt;
 pub mod run;
@@ -47,10 +47,9 @@ pub use session::{
     SessionInfo, SessionResult, SessionService, SessionSnapshot,
 };
 pub use settings::{
-    apply_settings_env, config_reference,
-    load_resolved_config, ConfigDiagnostic, ConfigFieldReference, ConfigSource, ModelProfile,
-    ProviderBalance, ProviderBilling, ProviderBillingEntry, ResolvedConfig,
-    RunConfigOverrides, SettingsFile,
+    apply_settings_env, config_reference, load_resolved_config, ConfigDiagnostic,
+    ConfigFieldReference, ConfigSource, ModelProfile, ProviderBalance, ProviderBilling,
+    ProviderBillingEntry, ResolvedConfig, RunConfigOverrides, SettingsFile,
 };
 pub use skills::{
     substitute_arguments, EngineSkillSource, Skill, SkillActivation, SkillDisclosure, SkillsManager,

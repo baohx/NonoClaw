@@ -416,6 +416,21 @@ pub async fn import_native_metadata(cwd: &Path, inst: &VmInstance) -> Result<()>
     for name in allowed {
         let local = source.join(name);
         if local.exists() {
+            if let Some(parent) = Path::new(name)
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+            {
+                let remote_parent = format!("{remote}/{}", parent.to_string_lossy());
+                let (status, _) = super::ssh::exec(
+                    cwd,
+                    inst,
+                    &format!("mkdir -p '{}'", quote(&remote_parent)),
+                    15,
+                )
+                .await
+                .map_err(anyhow::Error::msg)?;
+                ensure!(status == 0, "无法准备 VM 项目元数据子目录");
+            }
             super::ssh::put(cwd, inst, &local, &format!("{remote}/{name}"))
                 .await
                 .map_err(anyhow::Error::msg)?;

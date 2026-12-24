@@ -5207,7 +5207,8 @@ mod tests {
                 false,
             )])),
         ];
-        let prepared = prepare_messages_for_request(true, None, &messages, true, 1_000_000, 10_000, 0);
+        let prepared =
+            prepare_messages_for_request(true, None, &messages, true, 1_000_000, 10_000, 0);
         let serialized = serde_json::to_string(&prepared).unwrap();
         assert!(!serialized.contains("hunter2"), "kv secret leaked");
         assert!(!serialized.contains("MIIEow"), "private key body leaked");

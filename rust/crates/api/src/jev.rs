@@ -155,7 +155,8 @@ impl JevClient {
         // callers fail-open silently.
         let started = std::time::Instant::now();
         let resp = match self
-            .http.current()
+            .http
+            .current()
             .post(format!("{}/v1/systemone", self.endpoint))
             .bearer_auth(&self.api_key)
             .json(&body)

@@ -255,9 +255,13 @@ async fn invoke(
     let script = script.replace('\'', "'\\''");
     let mut child = Command::new("ssh")
         .args(["-F", "/dev/null", "-o", "ForwardAgent=no"])
-        .args(ssh::network_args(cwd, inst, &format!(
-            "cd '{root}' && test \"$(pwd -P)\" = '{root}' && exec python3 -I -c '{script}'"
-        )))
+        .args(ssh::network_args(
+            cwd,
+            inst,
+            &format!(
+                "cd '{root}' && test \"$(pwd -P)\" = '{root}' && exec python3 -I -c '{script}'"
+            ),
+        ))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
