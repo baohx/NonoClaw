@@ -106,7 +106,7 @@ def change_branch(action, view):
             require(ref == "refs/remotes/origin/" + view["branch"] and not ahead,
                     "分支已分叉或目标不同，请检查后选择合并")
         if ahead:
-            tree = git("merge-tree", "--write-tree", old, target,
+            tree = git("merge-tree", "--write-tree", "--allow-unrelated-histories", old, target,
                        error="无法自动合并，存在冲突或没有共同历史。原分支未变，请在 VM 处理")
             for key in ("name", "email"):
                 value = action[key].strip() or view[key]
@@ -116,7 +116,7 @@ def change_branch(action, view):
     plan = checkout_plan(old, tree)
     authorize_checkout(view, plan)
     if kind in ("merge", "advance"):
-        git(*identity, "-c", "merge.autoStash=false", "merge", "--no-edit", "--no-overwrite-ignore",
+        git(*identity, "-c", "merge.autoStash=false", "merge", "--allow-unrelated-histories", "--no-edit", "--no-overwrite-ignore",
             "--no-autostash", "--ff" if identity else "--ff-only", target, timeout=90,
             error="合并未完成，请检查 VM 中的分支、签名或合并状态")
         branch = view["branch"]
