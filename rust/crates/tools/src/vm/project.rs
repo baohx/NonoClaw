@@ -395,11 +395,14 @@ pub async fn import_native_metadata(cwd: &Path, inst: &VmInstance) -> Result<()>
         .await
         .map_err(anyhow::Error::msg)?;
     ensure!(status == 0, "无法准备 VM 项目元数据目录");
+    // Keep session/vector indexes host-owned. They are derived caches and can
+    // be rebuilt, while facts and beads are project-authored metadata.
     let allowed = [
         "NONOCLAW.md",
         "NONOCLAW.local.md",
         "rules",
-        "memory",
+        "memory/facts",
+        "memory/beads",
         "artifacts",
         "plans",
         "agents",
