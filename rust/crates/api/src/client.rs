@@ -426,16 +426,15 @@ impl Client {
             ));
         }
         validate_base_url(&base_url)?;
-        let http = crate::network::RoutedClient::new(|builder| {
-            builder
-                .user_agent(concat!("nonoclaw/", env!("CARGO_PKG_VERSION")))
-                .connect_timeout(std::time::Duration::from_secs(30))
-                // Read (inactivity) timeout, not a total request deadline: an
-                // SSE stream with a long native-thinking phase can legitimately
-                // run well past 300s while chunks keep arriving; a total timeout
-                // kills it mid-flight ("error decoding response body").
-                .read_timeout(std::time::Duration::from_secs(STREAM_READ_TIMEOUT_SECS))
-        });
+        let http = crate::network::RoutedClient::new(|builder| builder
+            .user_agent(concat!("nonoclaw/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(std::time::Duration::from_secs(30))
+            // Read (inactivity) timeout, not a total request deadline: an
+            // SSE stream with a long native-thinking phase can legitimately
+            // run well past 300s while chunks keep arriving; a total timeout
+            // kills it mid-flight ("error decoding response body").
+            .read_timeout(std::time::Duration::from_secs(STREAM_READ_TIMEOUT_SECS))
+        );
         Ok(Client {
             http,
             api_key,
@@ -571,8 +570,7 @@ impl Client {
     /// Liveness probes have no turn parameters.
     fn request(&self, url: String, params: Option<&RequestParams>) -> reqwest::RequestBuilder {
         let mut req = self
-            .http
-            .current()
+            .http.current()
             .post(url)
             .header("content-type", "application/json");
         match self.format {

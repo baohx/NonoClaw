@@ -690,13 +690,7 @@ async fn run(
 }
 
 pub async fn apply(cwd: &Path, action: Action, request_id: Option<String>) -> Outcome {
-    let seconds = if matches!(
-        action,
-        Action::Fetch {
-            background: true,
-            ..
-        }
-    ) {
+    let seconds = if matches!(action, Action::Fetch { background: true, .. }) {
         25
     } else if matches!(
         action,

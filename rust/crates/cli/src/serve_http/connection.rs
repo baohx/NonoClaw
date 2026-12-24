@@ -1421,12 +1421,7 @@ async fn handle_ws(
                     serde_json::json!({"type":"proxy_status","proxy":proxy}).to_string()
                 }
             };
-            if tx_ping
-                .lock()
-                .await
-                .send(WsMessage::Text(frame))
-                .await
-                .is_err()
+            if tx_ping.lock().await.send(WsMessage::Text(frame)).await.is_err()
             {
                 break;
             }

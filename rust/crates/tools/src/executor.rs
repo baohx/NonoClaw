@@ -250,9 +250,7 @@ impl ToolExecutor {
             ));
             // A stale native tool call must not trigger host command hooks.
             if !self.registry.is_native_workspace() {
-                self.hooks
-                    .post_tool_use(&call.name, &call.input, false)
-                    .await;
+                self.hooks.post_tool_use(&call.name, &call.input, false).await;
             }
             return ToolExecutionResult {
                 id: call.id.clone(),

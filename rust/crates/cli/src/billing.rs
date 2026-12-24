@@ -74,9 +74,7 @@ pub async fn query_balances(entries: &[(String, ProviderBillingEntry)]) -> Vec<P
         .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(30))
         .build()
-    else {
-        return Vec::new();
-    };
+    else { return Vec::new() };
     let mut futures = Vec::new();
 
     for (provider, entry) in entries {

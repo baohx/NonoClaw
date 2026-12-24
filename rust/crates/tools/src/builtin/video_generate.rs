@@ -442,8 +442,7 @@ impl VideoGenerateTool {
 
         // Submit.
         let payload = build_payload(&profile.name, prompt, images);
-        let response = client
-            .current()
+        let response = client.current()
             .post(&url)
             .header("Authorization", format!("Bearer {}", profile.api_key))
             .json(&payload)
@@ -491,8 +490,7 @@ impl VideoGenerateTool {
                     POLL_BUDGET.as_secs()
                 ));
             }
-            let response = client
-                .current()
+            let response = client.current()
                 .get(&query_url)
                 .header("Authorization", format!("Bearer {}", profile.api_key))
                 .timeout(SUBMIT_TIMEOUT)
@@ -541,8 +539,7 @@ impl VideoGenerateTool {
 
         // Download.
         let _ = update_status(ctx.cwd, task_id, "downloading", None);
-        let bytes = client
-            .current()
+        let bytes = client.current()
             .get(&video_url)
             .timeout(DOWNLOAD_TIMEOUT)
             .send()
