@@ -18,6 +18,7 @@ The screenshot shows a local demo session with no conversations. It marks projec
 - **Model configuration.** Multiple model profiles, per-model limits, and optional document and video models. Configure these in `settings.json` or the desktop settings window.
 - **Sessions and memory.** Project-scoped conversations, facts and task memory, session search, and a global wiki knowledge base.
 - **Interfaces.** Local Web UI, Electron desktop, mobile access through an authenticated QR URL, a VM screen viewer, and a headless CLI. The top-right More menu shows the app version.
+- **Spec-driven development (SDD).** Choose SDD when creating a project or open **需求与开发** in the local Web or desktop sidebar. Approve specs, track Markdown tasks, and resume with `/sdd resume`. Free development remains the default. [Workflow and commands](#sdd-规格驱动开发).
 - **Execution choices.** New projects default to a VM-native worktree. Hybrid projects synchronize files with the host. Local projects use host tools. Linux uses QEMU + KVM by default, with Firecracker available as an alternative.
 
 ## Install
@@ -205,6 +206,31 @@ Windows 便携包只保留密钥变量引用。打包后应在目标机器配置
 
 
 Lean 默认只带 ToolSearch、Read、Edit、Bash、Grep、Glob，额外工具通过 ToolSearch 激活，下一轮可用。它适合以代码阅读、修改和测试为主的任务。频繁使用多个 MCP 服务可能增加轮次。VM 图形工具、权限检查和压缩阈值保留。Lean 忽略旧版 `autoSelectMcpTopK`。要启用额外的意图筛选，请设置 `toolAutoSelectTopK`。显式设置的 `coreTools`、工具筛选上限、MCP 策略和技能披露优先。
+
+### SDD 规格驱动开发
+
+在本机桌面或本机网页点击左下角项目名，选择「新建项目 → VM 原生 → SDD 规格驱动」。已有项目可从左侧「需求与开发」启用。默认的「自由开发」不创建规格文件。切回自由开发会保留原有文档和进度，再次启用即可恢复。开发流程独立于 Lean、Ultra、Full。
+
+1. 在「需求与开发」中新建需求，填写标题、范围、非目标和验收标准。保存后确认需求。
+2. 保存并确认技术设计，在「开发任务」逐行写入 Markdown 清单，例如 `- [ ] 验证空搜索结果`。确认计划后点击「开始实施」。
+3. 点击「执行下一项」或「连续执行」。每轮只处理一个未勾选任务，复用聊天模型、工具权限和当前 Lean、Ultra 或 Full 模式。若阶段、任务顺序或规格变化，或未按预期勾选，连续执行会停止。可以随时停止并核对已写入的文件。只想准备提示时用「继续开发」。
+4. 全部勾选后点击「开始验收 → 自动验收」。建议在规格里逐行写验收标准，如 `AC1: 标题匹配忽略大小写`。Agent 会运行测试并逐条报告，面板将命令、运行编号和结论写入验收记录。测试失败或缺少证据时，修正后重新验收。点击「开始审查 → 自动审查」，核对代码、测试和规格，发现问题可「返回实施」并重新勾选需要修改的任务。
+5. 在 VM 项目里从「关联 Git」进入 Git 管理，可按需求编号准备分支、提交说明和 PR 标题。暂存、提交、推送、创建 PR 和合并仍需主动操作。只有从这个入口发起的成功操作会关联到当前需求。归档前记录缓存在当前客户端，请在同一客户端核对，点击「完成需求」后关联写入 `acceptance.md`。记得将归档产生的变更也纳入版本管理。
+
+自动验收会检查 Bash 测试命令末尾的 `&& echo SDD_TEST_OK` 和实际输出，审查需要读取代码的工具记录。两者均需模型给出逐项结论并以 `SDD_PASS` 结束。这些检查不能判断测试是否覆盖全部需求，进入下一阶段前请核对证据。人工验收可以将当轮标题改为 `## SDD 验收 · 通过`，写明测试结果，每项单独一行，如 `AC1: PASS 搜索 hi 命中 Hi`。人工审查使用 `## SDD 审查 · 通过` 并填写结论。改变规格、设计或计划内容后需要重新确认相应阶段。
+
+| 聊天框输入 | 操作 |
+| --- | --- |
+| `/sdd init`、`启用 SDD` | 初始化或重新启用当前项目 |
+| `/sdd new 标题`、`新建需求：标题` | 打开新建表单并填入标题 |
+| `/sdd status`、`查看需求进度` | 查看当前需求和进度 |
+| `/sdd resume`、`继续当前需求` | 将下一步提示填入聊天框，等待发送 |
+| `/sdd clarify`、`/sdd design`、`/sdd plan` | 打开规格、设计或任务页 |
+| `/sdd implement`、`/sdd verify`、`/sdd review`、`/sdd archive` | 打开任务或验收页，操作仍需在面板确认 |
+
+项目的 `specs/` 包含 `architecture.md`、`principles.md` 和流程索引 `nonoclaw.json`。每条需求对应一个目录，如 `specs/F001/`，内含 `spec.md`、`design.md`、`tasks.md` 和 `acceptance.md`。建议将整个目录随代码提交。原生模式只在 VM 中读写，VM 不可用时停止操作。本地和混合模式使用宿主机项目目录，文件服务需要 Unix 和 Python 3。单份需求文档上限 128 KiB，需求文档合计上限 4 MiB。保存冲突时先复制未保存的文字，再撤销并刷新核对。
+
+在有 KVM、VM 镜像、Playwright 和 Chromium 的 Linux 开发机上，构建调试版 CLI 和前端后运行 `node scripts/vm/test-sdd.cjs` 可用本地模拟模型验证全新 VM 的创建、重启恢复、连续执行、测试失败与重试、审查、本地 Git 提交、归档和自由开发切换。此脚本不会推送到 GitHub。
 
 ### 项目 VM 与同步
 

@@ -1,4 +1,8 @@
 {
+  "sdd_action": {
+    "type": "sdd_action", "cwd": "/demo", "request_id": 3,
+    "action": { "kind": "save", "id": "F001", "version": "v1", "doc": "tasks", "text": "- [ ] test" }
+  },
   "create_project": {
     "type": "create_project",
     "mode": "native",

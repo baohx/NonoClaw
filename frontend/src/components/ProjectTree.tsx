@@ -9,6 +9,7 @@ interface Props {
   send: (msg: ClientMsg) => void;
   changeProject: (request: ProjectChangeRequest) => Promise<ProjectChangeResult>;
   busy: boolean;
+  onSddCreated: (path: string) => void;
   onClose: () => void;
 }
 
@@ -21,12 +22,13 @@ const modeDescription = {
 const github = /^(?:https:\/\/github\.com\/|git@github\.com:)[A-Za-z0-9][A-Za-z0-9-]{0,38}\/([\w.-]{1,100}?)(?:\.git)?\/?$/;
 const titles = { list: "切换项目", create: "新建项目", add: "添加已有目录", migrate: "迁移到 VM 原生", rollback: "回滚到混合模式" };
 
-export default function ProjectTree({ projects, activePath, send, changeProject, busy, onClose }: Props) {
+export default function ProjectTree({ projects, activePath, send, changeProject, busy, onClose, onSddCreated }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => { dialog.current?.showModal(); }, []);
   const remote = !!getBrowserAccessToken(window.location.search);
   const [page, setPage] = useState<keyof typeof titles>("list");
   const [mode, setMode] = useState<ProjectMode>("native");
+  const [sdd, setSdd] = useState(false);
   const [path, setPath] = useState("");
   const [name, setName] = useState<string>();
   const [source, setSource] = useState("");
@@ -49,6 +51,7 @@ export default function ProjectTree({ projects, activePath, send, changeProject,
     setSource("");
     setBranch("");
     setMode("native");
+    setSdd(false);
     setPage("list");
   }
 
@@ -59,7 +62,10 @@ export default function ProjectTree({ projects, activePath, send, changeProject,
     setPending(false);
     if (result.type === "error") setError(result.message);
     else if (result.type === "workspace_migration") setDone(result);
-    else onClose();
+    else {
+      if (sdd && result.type === "created") onSddCreated(result.path);
+      onClose();
+    }
   }
 
   async function submit(e: React.FormEvent) {
@@ -169,6 +175,12 @@ export default function ProjectTree({ projects, activePath, send, changeProject,
                   ))}
                 </div>
                 <p>{modeDescription[mode]}</p>
+                <div className="projecttree__modes" role="group" aria-label="开发流程"
+                  style={{gridTemplateColumns:"1fr 1fr"}}>
+                  <button type="button" aria-pressed={!sdd} onClick={() => setSdd(false)}>自由开发</button>
+                  <button type="button" aria-pressed={sdd} onClick={() => setSdd(true)}>SDD 规格驱动</button>
+                </div>
+                {sdd && <p>进入项目后初始化 specs/，在「需求与开发」中确认规格、跟踪任务和验收。</p>}
               </>}
               {native ? <>
                 <label>项目名称

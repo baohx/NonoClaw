@@ -1,3 +1,4 @@
+import { createPortal } from "react-dom";
 import { incoming, readPreview, applicable } from "../incoming";
 import { IncomingActions, IncomingReview, type IncomingPlan } from "./VmGitIncoming";
 import { VmGitFlow, GitHistory } from "./VmGitFlow";
@@ -14,14 +15,17 @@ type Plan = IncomingPlan | { kind: keyof typeof actions; target: string } | { ki
   | { kind: "publish"; name: string };
 const label = (ref: string) => ref.replace(/^refs\/heads\//, "本地 · ").replace(/^refs\/remotes\//, "");
 
-type Props = {
+export type VmGitProps = {
   git: GitInfo;
   native: boolean;
   hostImport: boolean;
   onAction: (action: GitAction) => Promise<GitResult>;
 };
 
-export default function VmGitManager({ git, native, hostImport, onAction }: Props) {
+export default function VmGitManager({ git, native, hostImport, onAction, sdd }: VmGitProps & {
+  sdd?: { id: string; title: string; onRefresh: () => void };
+}) {
+  const subject = sdd ? `[${sdd.id}] ${sdd.title}` : "";
   const dialog = useRef<HTMLDialogElement>(null);
   const [result, setResult] = useState<GitResult | null>(null);
   const [pending, setPending] = useState<GitAction["kind"] | null>(null);
@@ -32,8 +36,8 @@ export default function VmGitManager({ git, native, hostImport, onAction }: Prop
   const [remote, setRemote] = useState("");
   const [name, setName] = useState<string>();
   const [email, setEmail] = useState<string>();
-  const [message, setMessage] = useState("");
-  const [newBranch, setNewBranch] = useState("");
+  const [message, setMessage] = useState(subject);
+  const [newBranch, setNewBranch] = useState(sdd ? "feature/" + sdd.id : "");
   const [target, setTarget] = useState("");
   const [plan, setPlan] = useState<Plan | null>(null);
   const [partial, setPartial] = useState(false);
@@ -99,17 +103,18 @@ export default function VmGitManager({ git, native, hostImport, onAction }: Prop
         dialog.current?.showModal();
         if (git.state !== "no_repo") void run({ kind: "inspect" });
         else if (!native) void run({ kind: "alignment_status" });
-      }}>{git.state === "no_repo" ? native ? "新建仓库" : "导入 / 新建" : "管理"}</button>
-    <dialog ref={dialog} className="vm-git" aria-label="管理 VM Git"
-      onKeyDown={e => e.stopPropagation()} onCancel={e => { if (busy) e.preventDefault(); }}>
+      }}>{sdd ? "关联 Git" : git.state === "no_repo" ? native ? "新建仓库" : "导入 / 新建" : "管理"}</button>
+    {createPortal(<dialog ref={dialog} onClose={sdd?.onRefresh} className="vm-git" aria-label="管理 VM Git"
+      onKeyDown={e => e.stopPropagation()} onCancel={e => { e.stopPropagation(); if (busy) e.preventDefault(); }}>
       <header>
-        <strong>VM Git</strong>
+        <strong>VM Git{sdd && " · " + sdd.id}</strong>
         <span>{view && `${view.branch || "分离 HEAD"} · ${view.head.slice(0, 10) || "尚无提交"}`}</span>
         {!native && <button disabled={busy || !!plan || !!view?.extra?.flow}
           onClick={() => { setPreviewKey(""); setPlan({ kind: "align" }); }}>与宿主机对齐</button>}
         {!setup && <button disabled={busy} onClick={() => run({ kind: "inspect" })}>{native ? "检查仓库" : "同步检查"}</button>}
         <button disabled={busy} onClick={() => dialog.current?.close()}>关闭</button>
       </header>
+      {sdd && <p>此处的分支创建、提交、推送、合并和 PR 操作成功后将在本机缓存中关联到 {sdd.id}，归档时写入验收记录。其他需求请从「文件与 Git」操作。</p>}
       <p role="status" className={!busy && result?.ok === false ? "vm-git-error" : ""}>
         {pending === "align" ? "正在对齐 Git 历史并检查 VM 依赖，可能需要几分钟…"
           : pending === "publish_preview" ? "正在检查 GitHub 远端和当前分支的提交历史…"
@@ -226,7 +231,7 @@ export default function VmGitManager({ git, native, hostImport, onAction }: Prop
           <VmGitFlow key={view.version} native={native} view={view} run={run} />
           <VmGitDiff native={native} view={view} run={run} />
           <VmGitRepo native={native} view={view} run={run} />
-          <VmGitGithub key={view.version+"-pr"} view={view} run={run} />
+          <VmGitGithub subject={subject} key={view.version+"-pr"} view={view} run={run} />
           <GitHistory view={view} />
           <strong>文件变更 · {view.files.length}　已暂存 · {staged.length}</strong>
           <div className="vm-git-files">
@@ -268,6 +273,6 @@ export default function VmGitManager({ git, native, hostImport, onAction }: Prop
           </footer>
         </>}
       </fieldset>
-    </dialog>
+    </dialog>, document.body)}
   </>;
 }

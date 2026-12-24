@@ -727,6 +727,7 @@ export type ProjectSwitchNotice =
   | { type: "project_sync"; path: string; status: "syncing" | "failed" | "completed" };
 
 export type ServerMsg =
+  | import("./sdd").SddResult
   | { type: "run_attached"; session_id: string; run_id: string; prompt: string | null; truncated: boolean }
   | { type: "prompt_resolved"; request_id: string }
   | GitResult
@@ -851,7 +852,7 @@ export type CreateProjectRequest =
 export type ProjectChangeRequest = CreateProjectRequest
   | { type: "migrate_workspace"; cwd: string; action: "migrate" | "rollback" };
 
-export type ProjectChangeResult = WorkspaceMigrationMsg | { type: "created" } | { type: "error"; message: string };
+export type ProjectChangeResult = WorkspaceMigrationMsg | { type: "created"; path: string } | { type: "error"; message: string };
 
 export interface RemoveProjectRequest {
   type: "remove_project";
@@ -885,6 +886,7 @@ export interface ModelsHealthMsg {
 }
 
 export type ClientMsg =
+  | { type: "sdd_action"; cwd: string; after_run?: boolean; request_id: number; action: import("./sdd").SddAction }
   | { type: "git_action"; cwd: string; request_id?: string; action: GitAction }
   | RunRequest
   | CancelRequest

@@ -11,6 +11,9 @@ import VmScreenDrawer from "./components/VmScreenDrawer";
 import CommitDialog from "./components/CommitDialog";
 import FileTree from "./components/FileTree";
 import { useRemoteCheck } from "./useRemoteCheck";
+import SddPanel from "./components/SddPanel";
+import { useSdd } from "./useSdd";
+import { getBrowserAccessToken } from "./security";
 import GitPane from "./components/GitPane";
 import InsightRail from "./components/InsightRail";
 import InputBox from "./components/InputBox";
@@ -30,7 +33,7 @@ const WS_URL = `${WS_PROTO}://${window.location.host}/ws`;
 import type { AttachmentRef } from "./types";
 
 export default function App() {
-  const { send, gitAction, changeProject, workspaceError, retrying, retryWorkspace, blockedSwitch, resolveSwitch } = useWebSocket(WS_URL);
+  const { send, gitAction, executeSdd, sddAction, changeProject, workspaceError, retrying, retryWorkspace, blockedSwitch, resolveSwitch } = useWebSocket(WS_URL);
   const syncing = blockedSwitch?.type === "project_sync" && blockedSwitch.status === "syncing";
   const switchDialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
@@ -74,6 +77,8 @@ export default function App() {
   const [workspace, setWorkspace] = useState(false);
   const [projectsOpen, setProjectsOpen] = useState(false);
   const projectPath = fileTreeRoot || projectInfo?.cwd || "";
+  const sdd = useSdd(fileTreeRoot, sddAction, executeSdd);
+  const handleSdd = sdd.handle;
   const project = projects.find(p => p.path === projectPath);
   const projectName = project?.name || projectPath.split(/[\\/]/).filter(Boolean).pop() || "本地项目";
   const native = project?.mode === "native";
@@ -200,7 +205,7 @@ export default function App() {
   const multiRun = useStore((s) => s.multiRun);
   const { remoteCheck, observe } = useRemoteCheck(native && connectionStatus === "connected" ? projectPath : "",
     !!fileTreeRoot && projectInfo?.cwd === fileTreeRoot && projectInfo.git?.source === "vm" &&
-    projectInfo.git.state === "ready" && !agentRunning && !multiRun && !compacting && !blockedSwitch, gitAction);
+    projectInfo.git.state === "ready" && !sdd.props && !agentRunning && !multiRun && !compacting && !blockedSwitch, gitAction);
   const cancelling = useStore((s) => s.cancelling);
   const setCancelling = useStore((s) => s.setCancelling);
 
@@ -254,6 +259,7 @@ export default function App() {
   const handleSubmit = useCallback(
     (prompt: string, attachments: AttachmentRef[], previewUrls?: Record<string, string>) => {
       const cmd = prompt.trim();
+      if (!attachments.length && handleSdd(cmd)) return;
       if (cmd === "/clear") {
         useStore.getState().setAgentRunning(false);
         clearMessages();
@@ -356,7 +362,7 @@ export default function App() {
       const reasoningEffort = declared.includes(store.reasoningEffort ?? "") ? store.reasoningEffort : undefined;
       send({ type: "run", prompt, model: activeModel, reasoning_effort: reasoningEffort, attachments: attachments.length ? attachments : undefined });
     },
-    [send, clearMessages, addMessage]
+    [send, clearMessages, addMessage, handleSdd, agentRunning]
   );
 
   const resolvePermission = useStore((s) => s.resolvePermission);
@@ -469,6 +475,8 @@ export default function App() {
                 <Icon name={workspace ? "back" : "files"}/>{workspace ? "返回对话" : "文件与 Git"}
                 {!workspace && native && !!remoteCheck?.behind && remoteCheck.branch === projectInfo?.git?.branch && remoteCheck.head === projectInfo?.git?.head && <kbd title="远端新提交">↓ {remoteCheck.behind}</kbd>}
               </button>
+              {!getBrowserAccessToken(window.location.search) && <button disabled={!fileTreeRoot}
+                onClick={() => sdd.open()}><Icon name="spec"/>需求与开发</button>}
               {window.nonoDesktop && <>
                 <button onClick={() => openDesktop("wiki")} title="在 Obsidian 中打开全局知识库"><Icon name="book"/>知识库</button>
                 <button onClick={() => openDesktop("settings")}><Icon name="settings"/>全局设置</button>
@@ -608,7 +616,13 @@ export default function App() {
           )}
         </dialog>
       )}
-      {projectsOpen && <ProjectTree projects={projects} activePath={projectPath} send={send}
+      {sdd.props && !(sdd.props.running && (pendingPermission || pendingQuestion)) && <SddPanel key={fileTreeRoot} {...sdd.props}
+        gitProps={!remoteCheck?.checking && projectInfo?.cwd === fileTreeRoot && projectInfo.git?.source === "vm" ? {
+          cwd: fileTreeRoot, git: projectInfo.git, native, hostImport: !!project?.can_rollback,
+          onAction: (action) => gitAction({ type: "git_action", cwd: fileTreeRoot, action }).then(result =>
+            observe(result, action.kind === "fetch" || (action.kind === "incoming" && action.source === "remote"))),
+        } : undefined} />}
+      {projectsOpen && <ProjectTree onSddCreated={sdd.setCreated} projects={projects} activePath={projectPath} send={send}
         busy={agentRunning || !!multiRun || compacting || connectionStatus !== "connected"}
         changeProject={changeProject} onClose={() => setProjectsOpen(false)} />}
       {showSurfacing && <ConnectingOverlay />}

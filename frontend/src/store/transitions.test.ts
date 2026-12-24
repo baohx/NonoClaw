@@ -47,6 +47,13 @@ function connection(): ConnectionState {
   assert(refused && state.outboundQueue.length === 0, "never replay Git writes after reconnect");
   refused = false;
   try {
+    enqueueClientMessage(state, { type: "sdd_action", cwd: "/one", request_id: 1, action: { kind: "approve", version: "old", id: "F001" } });
+  } catch {
+    refused = true;
+  }
+  assert(refused && state.outboundQueue.length === 0, "never replay SDD approval after reconnect");
+  refused = false;
+  try {
     enqueueClientMessage(state, { type: "create_project", mode: "native", name: "demo" });
   } catch {
     refused = true;

@@ -1,3 +1,5 @@
+import { collectTools, type Evidence } from "./sddDelivery";
+import type { SddAction, SddResult } from "./sdd";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { breathController } from "./breath";
 import { clearMobileAccessToken, getBrowserAccessToken, sanitizeBrowserText, sanitizeProjectInfo, setBrowserHistoryRedaction, setMobileAccessToken } from "./security";
@@ -14,6 +16,8 @@ const SUPPORTED_PROTOCOL_VERSION = 1;
 
 interface SocketRuntime {
   socket: WebSocket | null;
+  delivery?: { receive: (msg: ServerMsg) => void; interrupt: () => void };
+  sddPending?: { cwd: string; id: number; finish: (result: SddResult) => void };
   gitPending?: { cwd: string; finish: (result: GitResult) => void };
   projectPending?: { request: ProjectChangeRequest; finish: (result: ProjectChangeResult) => void };
   awaitingTree?: boolean;
@@ -54,8 +58,12 @@ export function switchResponse(notice: ProjectSwitchNotice, action: SwitchAction
 }
 
 function interruptWrites(runtime: SocketRuntime) {
+  runtime.delivery?.interrupt();
   runtime.awaitingTree = false;
   runtime.projectPending?.finish({ type: "error", message: "连接中断，操作结果未知。请先返回项目列表核对项目和工作区模式。" });
+  const sdd = runtime.sddPending;
+  if (sdd) sdd.finish({ type: "sdd_result", cwd: sdd.cwd, request_id: sdd.id, view: null,
+    error: "连接中断，请刷新需求后核对结果。" });
   const pending = runtime.gitPending;
   runtime.gitPending = undefined;
   if (pending) pending.finish({ type: "git_result", cwd: pending.cwd, ok: false, view: null,
@@ -158,7 +166,7 @@ export function useWebSocket(url: string) {
               return;
             }
             if (message.type === "projects_list" && message.created_path && change?.request.type === "create_project") {
-              change.finish({ type: "created" });
+              change.finish({ type: "created", path: message.created_path });
             }
             if (message.type === "workspace_migration") {
               if (change?.request.type !== "migrate_workspace" || message.cwd !== change.request.cwd
@@ -181,6 +189,11 @@ export function useWebSocket(url: string) {
             }
             if (message.type === "error" && message.operation === "native_workspace") {
               setWorkspaceError(sanitizeBrowserText(message.message || "VM 工作区暂不可用"));
+              return;
+            }
+            if (message.type === "sdd_result") {
+              const sdd = latest.sddPending;
+              if (sdd && sdd.cwd === message.cwd && sdd.id === message.request_id) sdd.finish(message);
               return;
             }
             const pending = latest.gitPending;
@@ -208,6 +221,7 @@ export function useWebSocket(url: string) {
               useStore.setState({ sessionRevision: -1, snapshotRevision: -1,
                 runSequences: {}, terminalRuns: {}, runOrder: [] });
             }
+            latest.delivery?.receive(message);
             dispatchServerMessage(message);
           } catch {
             // Never echo malformed frames: they may contain prompts, credentials,
@@ -300,6 +314,85 @@ export function useWebSocket(url: string) {
     });
   }
 
+  function executeSdd(cwd: string, prompt: string, signal: AbortSignal): Promise<Evidence> {
+    const runtime = runtimeRef.current;
+    const socket = runtime.socket;
+    const state = useStore.getState();
+    if (signal.aborted || runtime.delivery || runtime.projectPending || runtime.awaitingTree || runtime.gitPending ||
+        socket?.readyState !== WebSocket.OPEN || state.fileTreeRoot !== cwd || !state.sessionId ||
+        state.cancelling || state.compacting || state.multiRun || state.agentRunning) {
+      return Promise.reject(new Error("请先确认当前项目连接，并等待其他操作结束。"));
+    }
+    return new Promise((resolve, reject) => {
+      const evidence: Evidence = { run: "", summary: "", tests: [], failed: false, inspected: false };
+      const observe = collectTools(evidence);
+      const finish = (error?: string) => {
+        runtime.delivery = undefined;
+        signal.removeEventListener("abort", cancel);
+        if (error) reject(new Error(error));
+        else resolve(evidence);
+      };
+      const cancel = () => {
+        const current = useStore.getState();
+        if (current.sessionId === state.sessionId && (!current.activeRunId || current.activeRunId === evidence.run)) {
+          try { socket.send(JSON.stringify({type: "cancel"})); } catch { /* no replay */ }
+        }
+        finish("已停止连续执行，请核对当前任务状态。");
+      };
+      runtime.delivery = {
+        interrupt: () => finish("连接中断，已停止后续任务。请核对当前运行。"),
+        receive: msg => {
+          const current = useStore.getState();
+          if (current.sessionId !== state.sessionId || current.fileTreeRoot !== cwd || msg.type === "run_queued") {
+            return finish("项目、会话或运行队列发生变化，请核对当前任务。");
+          }
+          if (msg.type === "run_attached") {
+            if (msg.session_id !== state.sessionId || msg.prompt !== null || evidence.run) return finish("检测到其他运行。");
+            evidence.run = msg.run_id;
+          } else if (msg.type === "error" && (!msg.run_id || msg.run_id === evidence.run)) {
+            finish(sanitizeBrowserText(msg.message));
+          } else if ((msg.type === "done" || msg.type === "event") && evidence.run &&
+                     msg.run_id === evidence.run && msg.session_id === state.sessionId) {
+            if (msg.type === "event") return observe(msg.event);
+            if (current.cancelling || msg.stop_reason !== "end_turn") return finish("运行未正常结束，已停止。");
+            evidence.summary = msg.text;
+            finish();
+          }
+        },
+      };
+      signal.addEventListener("abort", cancel);
+      const selected = state.availableModels.find(m => m.name === state.model);
+      try {
+        socket.send(JSON.stringify({type: "run", prompt, model: selected?.name, harness_mode: state.harnessMode,
+          reasoning_effort: selected?.reasoning_efforts?.includes(state.reasoningEffort ?? "") ? state.reasoningEffort : undefined}));
+      } catch { return interruptWrites(runtime); }
+      state.setAgentRunning(true);
+      state.addMessage({id: "sdd-" + Date.now(), role: "user", content: prompt});
+    });
+  }
+
+  const sequence = useRef(0);
+  const sddAction = useCallback((cwd: string, action: SddAction, afterRun = false): Promise<SddResult> => {
+    const runtime = runtimeRef.current;
+    const socket = runtime.socket;
+    const id = ++sequence.current;
+    if (runtime.sddPending || runtime.projectPending || socket?.readyState !== WebSocket.OPEN
+        || cwd !== useStore.getState().fileTreeRoot) {
+      return Promise.resolve({ type: "sdd_result", cwd, request_id: id, view: null,
+        error: "请确认项目连接，待当前操作完成后再刷新。" });
+    }
+    return new Promise(resolve => {
+      const timer = window.setTimeout(forceReconnect, 120_000);
+      runtime.sddPending = { cwd, id, finish: result => {
+        window.clearTimeout(timer);
+        runtime.sddPending = undefined;
+        resolve(result);
+      }};
+      try { socket.send(JSON.stringify({ type: "sdd_action", cwd, request_id: id, after_run: afterRun, action })); }
+      catch { interruptWrites(runtime); }
+    });
+  }, [forceReconnect]);
+
   function changeProject(request: ProjectChangeRequest): Promise<ProjectChangeResult> {
     const runtime = runtimeRef.current;
     const socket = runtime.socket;
@@ -323,7 +416,7 @@ export function useWebSocket(url: string) {
   }
 
   const send = useCallback((message: ClientMsg) => {
-    if (message.type === "git_action" || message.type === "create_project" || message.type === "migrate_workspace") return;
+    if (message.type === "sdd_action" || message.type === "git_action" || message.type === "create_project" || message.type === "migrate_workspace") return;
     if (message.type === "run") {
       const mode = useStore.getState().harnessMode;
       if (mode) message = { ...message, harness_mode: mode };
@@ -332,7 +425,7 @@ export function useWebSocket(url: string) {
     const socket = runtime.socket;
     const healthy = !!socket
       && socket.readyState === WebSocket.OPEN
-      && (runtime.gitPending || runtime.projectPending || runtime.awaitingTree || message.type === "file_tree" || message.type === "open_file"
+      && (runtime.sddPending || runtime.gitPending || runtime.projectPending || runtime.awaitingTree || message.type === "file_tree" || message.type === "open_file"
         || message.type === "git_show" || message.type === "git_refresh" || Date.now() - runtime.lastMessageAt < STALE_AFTER_MS);
     if (healthy) {
       try {
@@ -362,7 +455,7 @@ export function useWebSocket(url: string) {
       const stale = !current.socket
         || current.socket.readyState !== WebSocket.OPEN
         || Date.now() - current.lastMessageAt > FOREGROUND_STALE_AFTER_MS;
-      if (stale && !current.gitPending && !current.projectPending && !current.awaitingTree) forceReconnect();
+      if (stale && !current.sddPending && !current.gitPending && !current.projectPending && !current.awaitingTree) forceReconnect();
     };
     document.addEventListener("visibilitychange", onVisibility);
 
@@ -405,7 +498,7 @@ export function useWebSocket(url: string) {
     send({ type: "git_refresh" });
   }
 
-  return { send, gitAction, changeProject, workspaceError, retrying, retryWorkspace, forceReconnect, blockedSwitch, resolveSwitch };
+  return { send, gitAction, executeSdd, sddAction, changeProject, workspaceError, retrying, retryWorkspace, forceReconnect, blockedSwitch, resolveSwitch };
 }
 
 export function supportsProtocol(version: number | undefined): boolean {
