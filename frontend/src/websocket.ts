@@ -533,6 +533,14 @@ function acceptRunMessage(
   }, terminal);
 }
 
+function displayErrorMessage(message: Extract<ServerMsg, { type: "error" }>): string {
+  const text = sanitizeBrowserText(message.message || "");
+  if (text && text !== "operation failed") return text;
+  const operation = sanitizeBrowserText(message.operation || "");
+  if (operation) return `操作失败（${operation}）`;
+  return "操作失败";
+}
+
 /**
  * Streaming-delta frame coalescing: providers emit many small text/thinking
  * deltas per turn; committing each one to the store re-renders the whole
@@ -859,7 +867,7 @@ export function dispatchServerMessage(message: ServerMsg): void {
       // the chat trace.
       const safeMessage = nativeOpenFailed
         ? "未能在 VM 桌面打开文件，请确认路径及桌面是否可用。"
-        : sanitizeBrowserText(message.message || "operation failed");
+        : displayErrorMessage(message);
       if (nativeOpenFailed) state.setVmScreenError(safeMessage);
       const setupFailed = !state.activeRunId && (
         !message.operation || ["run", "run_lease", "queue_full", "build_model_client", "build_subagent_client"].includes(message.operation)
@@ -881,14 +889,24 @@ export function dispatchServerMessage(message: ServerMsg): void {
       if (message.run_id !== undefined) {
         state.addTraceEntry(traceTerminalEntry(message, "wire_error", { message: safeMessage }));
         breathController.consumeTerminal("error", safeMessage);
+        state.addMessage({
+          id: `err-${message.run_id ?? message.timestamp_ms ?? Date.now()}`,
+          role: "system",
+          content: `Error: ${safeMessage}`,
+        });
       } else {
+        // A background refresh or bridge check must not become a fake chat
+        // turn. Keep it in the execution trace so the failed operation and
+        // trace ID remain available without placing a red error below the
+        // user's unrelated successful answer.
+        state.addTraceEntry(traceTerminalEntry(message, "wire_error", {
+          message: safeMessage,
+          operation: message.operation,
+          code: message.code,
+          trace_id: message.trace_id,
+        }));
         breathController.signalError(safeMessage);
       }
-      state.addMessage({
-        id: `err-${message.run_id ?? message.timestamp_ms ?? Date.now()}`,
-        role: "system",
-        content: `Error: ${safeMessage}`,
-      });
       break;
     }
   }

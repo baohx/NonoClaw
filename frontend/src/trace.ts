@@ -210,7 +210,12 @@ export function traceTerminalEntry(meta: RunWireMeta, kind: "done" | "wire_error
     status: failed ? "failure" : values.stop_reason === "cancelled" ? "cancel" : "success",
     kind,
     summary: failed ? `Run failed · ${text(values.message, "error")}` : `Run complete · ${text(values.stop_reason, "finished")}`,
-    details: failed ? detail({ message: values.message }) : { ...usageDetails(values.usage, "total"), ...detail({ turns: values.turns, stop_reason: values.stop_reason }) },
+    details: failed ? detail({
+      message: values.message,
+      operation: values.operation,
+      code: values.code,
+      trace_id: values.trace_id,
+    }) : { ...usageDetails(values.usage, "total"), ...detail({ turns: values.turns, stop_reason: values.stop_reason }) },
   };
 }
 
