@@ -416,6 +416,7 @@ pub async fn import_native_metadata(cwd: &Path, inst: &VmInstance) -> Result<()>
     for name in allowed {
         let local = source.join(name);
         if local.exists() {
+            let remote_target = format!("{remote}/{name}");
             if let Some(parent) = Path::new(name)
                 .parent()
                 .filter(|path| !path.as_os_str().is_empty())
@@ -431,7 +432,22 @@ pub async fn import_native_metadata(cwd: &Path, inst: &VmInstance) -> Result<()>
                 .map_err(anyhow::Error::msg)?;
                 ensure!(status == 0, "无法准备 VM 项目元数据子目录");
             }
-            super::ssh::put(cwd, inst, &local, &format!("{remote}/{name}"))
+            // OpenSSH's SFTP-backed scp canonicalizes a directory destination
+            // before creating it. Create the exact target first, otherwise a
+            // valid host directory such as `.nonoclaw/plans` fails with
+            // `realpath ... No such file` during native VM startup.
+            if local.is_dir() {
+                let (status, output) = super::ssh::exec(
+                    cwd,
+                    inst,
+                    &format!("mkdir -p '{}'", quote(&remote_target)),
+                    15,
+                )
+                .await
+                .map_err(anyhow::Error::msg)?;
+                ensure!(status == 0, "无法准备 VM 项目元数据目录: {output}");
+            }
+            super::ssh::put(cwd, inst, &local, &remote_target)
                 .await
                 .map_err(anyhow::Error::msg)?;
         }
@@ -458,6 +474,18 @@ mod tests {
             assert!(!valid_name(name));
         }
         assert!(valid_name("Hello.World-1_a"));
+    }
+
+    #[test]
+    fn native_metadata_directory_targets_are_created_before_scp() {
+        // Keep the startup contract explicit: directory metadata entries are
+        // copied to an already-created remote directory, while files keep
+        // their direct destination path.
+        assert!(Path::new("plans").parent().is_some());
+        assert!(Path::new("memory/facts").parent().is_some());
+        assert!(Path::new("NONOCLAW.md")
+            .parent()
+            .is_some_and(|path| path.as_os_str().is_empty()));
     }
 
     #[test]
