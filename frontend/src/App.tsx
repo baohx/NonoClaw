@@ -48,6 +48,7 @@ export default function App() {
   const showVmScreen = useStore((s) => s.showVmScreen);
   const setShowApiLog = useStore((s) => s.setShowApiLog);
   const setShowVmScreen = useStore((s) => s.setShowVmScreen);
+  const setVmScreenError = useStore((s) => s.setVmScreenError);
   const showGovernance = useStore((s) => s.showGovernance);
   const setShowGovernance = useStore((s) => s.setShowGovernance);
   const showVideoStudio = useStore((s) => s.showVideoStudio);
@@ -439,10 +440,13 @@ export default function App() {
 
   const handleOpenFile = useCallback(
     (path: string, forceCode: boolean) => {
-      if (native) setShowVmScreen(true);
+      if (native) {
+        setVmScreenError(null);
+        setShowVmScreen(true);
+      }
       send({ type: "open_file", path, force_code: forceCode && !native });
     },
-    [send, native, setShowVmScreen]
+    [send, native, setShowVmScreen, setVmScreenError]
   );
 
   const bodyClass = [
@@ -664,7 +668,10 @@ export default function App() {
       )}
       {showQr && <QrDialog onClose={() => setShowQr(false)} />}
       {showApiLog && <ApiLogDrawer onClose={() => setShowApiLog(false)} />}
-      {showVmScreen && <VmScreenDrawer onClose={() => setShowVmScreen(false)} />}
+      {showVmScreen && <VmScreenDrawer onClose={() => {
+        setShowVmScreen(false);
+        setVmScreenError(null);
+      }} />}
       {showGovernance && <TrajectoryGovernance onClose={() => setShowGovernance(false)} />}
       {showVideoStudio && <VideoStudio onClose={() => setShowVideoStudio(false)} />}
     </>

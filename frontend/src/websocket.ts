@@ -852,10 +852,15 @@ export function dispatchServerMessage(message: ServerMsg): void {
       if (!acceptRunMessage(message, message.run_id !== undefined)) break;
       const nativeOpenFailed = message.operation === "open_file" &&
         state.projects.some(p => p.path === state.fileTreeRoot && p.mode === "native");
-      if (nativeOpenFailed) state.setShowVmScreen(false);
+      // Keep the VM viewer mounted when a file cannot be opened.  The open
+      // request is sent after the viewer is shown, so closing it here made a
+      // failed bead/fact click look like a one-frame flash.  The viewer can
+      // surface its own connection state while the error remains visible in
+      // the chat trace.
       const safeMessage = nativeOpenFailed
         ? "未能在 VM 桌面打开文件，请确认路径及桌面是否可用。"
         : sanitizeBrowserText(message.message || "operation failed");
+      if (nativeOpenFailed) state.setVmScreenError(safeMessage);
       const setupFailed = !state.activeRunId && (
         !message.operation || ["run", "run_lease", "queue_full", "build_model_client", "build_subagent_client"].includes(message.operation)
       );

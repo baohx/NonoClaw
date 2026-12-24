@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
     io,
+    io::Write,
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
@@ -55,6 +56,35 @@ fn identity(cwd: &Path) -> PathBuf {
 
 fn storage(cwd: &Path) -> PathBuf {
     backend::private_data_root(cwd).join("native-vms/.migrations")
+}
+
+fn metadata_marker(cwd: &Path) -> PathBuf {
+    backend::project_key(cwd).join("native-metadata-imported")
+}
+
+pub(super) fn needs_metadata_import(cwd: &Path) -> bool {
+    read(cwd).is_ok_and(|migration| {
+        migration.is_some_and(|m| m.state == State::Native && !metadata_marker(cwd).exists())
+    })
+}
+
+pub(super) fn mark_metadata_imported(cwd: &Path) -> Result<()> {
+    let path = metadata_marker(cwd);
+    let parent = path.parent().context("迁移元数据目录不可用")?;
+    fs::create_dir_all(parent)?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(b"imported\n")?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    Ok(())
+}
+
+fn clear_metadata_marker(cwd: &Path) -> Result<()> {
+    match fs::remove_file(metadata_marker(cwd)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn read(cwd: &Path) -> Result<Option<Migration>> {
@@ -214,7 +244,7 @@ fn offline(dir: &Path, hybrid: bool) -> Result<Disk> {
 }
 
 fn copy_files(cwd: &Path, src: &Path, dest: &Path) -> Result<()> {
-    fs::create_dir(dest)?;
+    fs::create_dir_all(dest)?;
     for name in ["rootfs.img", "state.json", "known_hosts"] {
         let source = src.join(name);
         if name == "known_hosts" && !source.try_exists()? && !source.is_symlink() {
@@ -286,6 +316,7 @@ pub(super) fn change_mode(cwd: &Path, action: MigrationAction) -> Result<PathBuf
             );
             super::sync::verify_migration(&cwd, &hybrid)?;
             save(&cwd, &migration)?;
+            clear_metadata_marker(&cwd)?;
             let _ = staged.keep();
             Ok(hybrid.join("rootfs.img"))
         }

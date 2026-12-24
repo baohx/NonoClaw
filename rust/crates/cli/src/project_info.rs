@@ -333,8 +333,28 @@ pub async fn gather(
 
     let docs = collect_doc_layers(cwd);
 
-    // Mneme memory: facts by importance desc, beads active-only by priority desc.
-    let mut facts = nonoclaw_tools::memory::load_facts(cwd);
+    // Mneme memory: native workspaces read facts and beads from the guest.
+    // The host checkout is only an identity in native mode and may be stale.
+    let native_memory = nonoclaw_tools::vm::backend::is_native(cwd);
+    let memory_root = if native_memory {
+        Some(nonoclaw_tools::vm::workspace::workspace_root(cwd))
+    } else {
+        None
+    };
+    let mut facts = if native_memory {
+        match nonoclaw_tools::vm::project::native_memory_files(cwd, "facts").await {
+            Ok(files) => files
+                .into_iter()
+                .filter_map(|(_, content)| nonoclaw_tools::memory::Fact::from_markdown(&content))
+                .collect(),
+            Err(error) => {
+                tracing::warn!(%error, "native VM facts unavailable");
+                Vec::new()
+            }
+        }
+    } else {
+        nonoclaw_tools::memory::load_facts(cwd)
+    };
     facts.sort_by(|a, b| {
         b.importance
             .partial_cmp(&a.importance)
@@ -348,28 +368,49 @@ pub async fn gather(
             fact_type: format!("{:?}", f.fact_type).to_lowercase(),
             importance: f.importance,
             confidence: f.confidence,
-            path: cwd
-                .join(".nonoclaw/memory/facts")
-                .join(format!("{}.md", f.name))
-                .to_string_lossy()
-                .into_owned(),
+            path: memory_root
+                .as_ref()
+                .map(|root| format!("{root}/.nonoclaw/memory/facts/{}.md", f.name))
+                .unwrap_or_else(|| {
+                    cwd.join(".nonoclaw/memory/facts")
+                        .join(format!("{}.md", f.name))
+                        .to_string_lossy()
+                        .into_owned()
+                }),
         })
         .collect();
-    let beads: Vec<BeadInfo> =
-        nonoclaw_tools::memory::active_beads(&nonoclaw_tools::memory::load_beads(cwd))
-            .into_iter()
-            .map(|b| BeadInfo {
-                id: b.id.clone(),
-                title: b.title.clone(),
-                status: format!("{:?}", b.status).to_lowercase(),
-                priority: b.priority,
-                path: cwd
-                    .join(".nonoclaw/memory/beads")
-                    .join(format!("{}.md", b.id))
-                    .to_string_lossy()
-                    .into_owned(),
-            })
-            .collect();
+    let bead_files = if native_memory {
+        match nonoclaw_tools::vm::project::native_memory_files(cwd, "beads").await {
+            Ok(files) => files
+                .into_iter()
+                .filter_map(|(_, content)| nonoclaw_tools::memory::Bead::from_markdown(&content))
+                .collect(),
+            Err(error) => {
+                tracing::warn!(%error, "native VM beads unavailable");
+                Vec::new()
+            }
+        }
+    } else {
+        nonoclaw_tools::memory::load_beads(cwd)
+    };
+    let beads: Vec<BeadInfo> = nonoclaw_tools::memory::active_beads(&bead_files)
+        .into_iter()
+        .map(|b| BeadInfo {
+            id: b.id.clone(),
+            title: b.title.clone(),
+            status: format!("{:?}", b.status).to_lowercase(),
+            priority: b.priority,
+            path: memory_root
+                .as_ref()
+                .map(|root| format!("{root}/.nonoclaw/memory/beads/{}.md", b.id))
+                .unwrap_or_else(|| {
+                    cwd.join(".nonoclaw/memory/beads")
+                        .join(format!("{}.md", b.id))
+                        .to_string_lossy()
+                        .into_owned()
+                }),
+        })
+        .collect();
 
     let settings = collect_settings_layers(cwd);
     let config_diagnostics = config

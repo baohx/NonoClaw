@@ -306,6 +306,139 @@ pub async fn native_files(
     Ok(out)
 }
 
+/// Open a native-workspace file in the guest desktop. Memory files can be
+/// created by the host-side session service even though the native checkout
+/// itself lives only in the VM. Import a missing memory file once so Insight
+/// links remain usable, while never replacing a guest version that already
+/// exists.
+pub async fn native_open_file(cwd: &Path, target: &str) -> Result<()> {
+    ensure!(is_native(cwd), "requires a native workspace");
+    let guest_root = super::workspace::workspace_root(cwd);
+    let relative = Path::new(target)
+        .strip_prefix(&guest_root)
+        .or_else(|_| Path::new(target).strip_prefix(cwd))
+        .ok()
+        .and_then(Path::to_str)
+        .unwrap_or(target);
+    let relative_path = Path::new(relative);
+    let safe = relative_path.components().all(|component| {
+        matches!(component, std::path::Component::Normal(name)
+            if name != ".git" && !name.to_string_lossy().starts_with(".nonoclaw-sync-"))
+            || matches!(component, std::path::Component::CurDir)
+    });
+    ensure!(
+        safe && !relative.is_empty(),
+        "invalid native workspace path"
+    );
+    let (inst, _guard) = super::workspace::prepare(cwd, "default", true).await?;
+    let root = guest_root;
+    let quote = |value: &str| value.replace('\'', "'\\''");
+    // Native VM contents are authoritative. A missing file is reported to the
+    // UI and is never silently repopulated from the host checkout.
+    let args = serde_json::to_string(&(root, Some(relative), Vec::<&str>::new(), 0_u32, 0_usize))?;
+    let cmd = format!(
+        "python3 -I -c '{}' '{}'",
+        quote(include_str!("native_tree.py")),
+        quote(&args)
+    );
+    let (open_status, _) = super::ssh::exec(cwd, &inst, &cmd, 20)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    ensure!(open_status == 0, "无法在 VM 桌面打开文件，请检查文件路径");
+    Ok(())
+}
+
+/// Read project memory from the native VM. Native workspaces have no
+/// host-side project checkout, so Insight and the memory tool must use the
+/// guest as their source of truth.
+pub async fn native_memory_files(cwd: &Path, kind: &str) -> Result<Vec<(String, String)>> {
+    ensure!(is_native(cwd), "requires a native workspace");
+    ensure!(
+        matches!(kind, "facts" | "beads"),
+        "invalid native memory kind"
+    );
+    let (inst, _guard) = super::workspace::prepare(cwd, "default", true).await?;
+    let root = format!(
+        "{}/.nonoclaw/memory/{kind}",
+        super::workspace::workspace_root(cwd)
+    );
+    let quote = |value: &str| value.replace('\'', "'\\''");
+    let script = r#"import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+files = []
+if root.is_dir():
+    for path in sorted(root.glob('*.md')):
+        if path.is_file():
+            files.append((path.name, path.read_text(encoding='utf-8', errors='replace')))
+print(json.dumps(files, ensure_ascii=False))"#;
+    let cmd = format!("python3 -I -c '{}' '{}'", quote(script), quote(&root));
+    let (status, output) = super::ssh::exec(cwd, &inst, &cmd, 20)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    ensure!(status == 0, "无法读取 VM 记忆目录");
+    serde_json::from_str(&output).map_err(|_| anyhow::anyhow!("VM 记忆内容格式无效"))
+}
+
+/// Copy project-local NonoClaw metadata into a newly migrated native VM.
+/// Runtime caches, sessions and VM state stay host-owned. User-authored
+/// rules, artifacts, memory and SDD data move with the project.
+pub async fn import_native_metadata(cwd: &Path, inst: &VmInstance) -> Result<()> {
+    ensure!(is_native(cwd), "requires a native workspace");
+    let source = cwd.join(".nonoclaw");
+    if !source.is_dir() {
+        return Ok(());
+    }
+    let root = super::workspace::workspace_root(cwd);
+    let remote = format!("{root}/.nonoclaw");
+    let quote = |value: &str| value.replace('\'', "'\\''");
+    let (status, _) = super::ssh::exec(cwd, inst, &format!("mkdir -p '{}'", quote(&remote)), 15)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    ensure!(status == 0, "无法准备 VM 项目元数据目录");
+    // Keep session/vector indexes host-owned. They are derived caches and can
+    // be rebuilt, while facts and beads are project-authored metadata.
+    let allowed = [
+        "NONOCLAW.md",
+        "NONOCLAW.local.md",
+        "rules",
+        "memory/facts",
+        "memory/beads",
+        "artifacts",
+        "plans",
+        "agents",
+        "skills",
+        "graphs",
+        "todo.md",
+        "todo-pi-borrow.md",
+        "todo-round2.md",
+        "todo-round3.md",
+    ];
+    for name in allowed {
+        let local = source.join(name);
+        if local.exists() {
+            if let Some(parent) = Path::new(name)
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+            {
+                let remote_parent = format!("{remote}/{}", parent.to_string_lossy());
+                let (status, _) = super::ssh::exec(
+                    cwd,
+                    inst,
+                    &format!("mkdir -p '{}'", quote(&remote_parent)),
+                    15,
+                )
+                .await
+                .map_err(anyhow::Error::msg)?;
+                ensure!(status == 0, "无法准备 VM 项目元数据子目录");
+            }
+            super::ssh::put(cwd, inst, &local, &format!("{remote}/{name}"))
+                .await
+                .map_err(anyhow::Error::msg)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

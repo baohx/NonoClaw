@@ -207,16 +207,9 @@ impl ProjectService {
                 .ok()
                 .and_then(Path::to_str)
                 .unwrap_or(relative);
-            return nonoclaw_tools::vm::project::native_files(
-                project.cwd(),
-                Some(relative),
-                &[],
-                0,
-                0,
-            )
-            .await
-            .map(|_| ())
-            .map_err(std::io::Error::other);
+            return nonoclaw_tools::vm::project::native_open_file(project.cwd(), relative)
+                .await
+                .map_err(std::io::Error::other);
         }
         let roots = open_roots(project.cwd());
         let full = resolve_within(&roots, relative).ok_or_else(|| {
