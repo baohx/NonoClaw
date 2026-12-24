@@ -310,6 +310,9 @@ async fn pass(cwd: &Path, inst: &VmInstance, background: bool) -> Result<bool> {
         .chain(state.base.keys())
         .chain(state.checkout.keys())
         .chain(state.conflicts.keys())
+        // A stale manifest may still contain directories excluded by a newer
+        // client. Never let those paths reach the guest bridge.
+        .filter(|path| workspace::is_sync_path_allowed(path))
         .cloned()
         .collect();
     let mut pending = BTreeMap::new();
@@ -319,14 +322,8 @@ async fn pass(cwd: &Path, inst: &VmInstance, background: bool) -> Result<bool> {
     let mut transferred = false;
     for path in paths {
         let checkout = state.checkout.get(&path);
-        if path.split('/').any(|part| {
-            part.is_empty()
-                || part == "."
-                || part == ".."
-                || part.contains(['\\', ':', '\0'])
-                || part.starts_with(".nonoclaw-sync-")
-                || workspace::is_sync_excluded(part.as_ref())
-        }) || crate::sensitive::is_sensitive_path(&cwd.join(&path))
+        if !workspace::is_sync_path_allowed(&path)
+            || crate::sensitive::is_sensitive_path(&cwd.join(&path))
             || Path::new(&path)
                 .ancestors()
                 .any(|p| blocked.contains(p.to_str().unwrap_or_default()))
@@ -606,6 +603,15 @@ pub fn sync_conflicts(cwd: &Path) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_manifests_cannot_reintroduce_excluded_paths() {
+        assert!(!workspace::is_sync_path_allowed(".nonoclaw/plans/plan.md"));
+        assert!(!workspace::is_sync_path_allowed(
+            "node_modules/pkg/index.js"
+        ));
+        assert!(workspace::is_sync_path_allowed("src/main.rs"));
+    }
     #[test]
     fn migration_only_accepts_the_final_shared_versions() {
         let project = tempfile::tempdir().unwrap();

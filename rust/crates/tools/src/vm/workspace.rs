@@ -54,6 +54,20 @@ pub(super) fn is_sync_excluded(name: &std::ffi::OsStr) -> bool {
         .any(|excluded| name == std::ffi::OsStr::new(excluded))
 }
 
+/// Validate a relative path before it is taken from a sync manifest. This is
+/// deliberately shared by file tools and reconciliation so old manifests
+/// cannot reintroduce excluded metadata such as `.nonoclaw/plans`.
+pub(super) fn is_sync_path_allowed(path: &str) -> bool {
+    !path.split('/').any(|part| {
+        part.is_empty()
+            || part == "."
+            || part == ".."
+            || part.contains(['\\', ':', '\0'])
+            || part.starts_with(".nonoclaw-sync-")
+            || is_sync_excluded(part.as_ref())
+    })
+}
+
 fn isolated(settings: &crate::vm::VmSettings) -> bool {
     settings.workspace_mode.as_deref() == Some("isolated")
 }
@@ -288,8 +302,8 @@ pub async fn run(
     let sync_write =
         isolated && !native && matches!(request["op"].as_str(), Some("write" | "edit"));
     if sync_write
-        && (relative.is_empty()
-            || relative.split('/').any(|p| is_sync_excluded(p.as_ref()))
+        && (!is_sync_path_allowed(&relative)
+            || relative.is_empty()
             || crate::sensitive::is_sensitive_path(&cwd.join(&relative)))
     {
         return Err(unavailable("file excluded from isolated workspace sync"));
