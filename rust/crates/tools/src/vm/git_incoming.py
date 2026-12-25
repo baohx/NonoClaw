@@ -38,7 +38,7 @@ def incoming_diff(old, new, paths, binary=False):
         return data
 
 
-def incoming_rows(old, new):
+def incoming_rows(old, new, allow_metadata_deletes=False):
     raw = git("diff-tree", "-r", "--raw", "--no-abbrev", "--no-renames", "-z", old, new)
     rows = {}
     parts = iter(raw.split("\0"))
@@ -49,8 +49,11 @@ def incoming_rows(old, new):
         before, after, a, b, _ = row[1:].split()
         require({before, after} <= {"000000", "100644", "100755"},
                 "不支持导入符号链接或子模块")
-        require(len(rows) < 4096 and not any(p in ("", ".", "..", ".git", ".nonoclaw")
-                                            for p in path.split("/"))
+        path_parts = path.split("/")
+        metadata_delete = allow_metadata_deletes and after == "000000" and ".nonoclaw" in path_parts
+        require(len(rows) < 4096 and not any(p in ("", ".", "..", ".git")
+                                            for p in path_parts)
+                and (".nonoclaw" not in path_parts or metadata_delete)
                 and not any(ord(c) < 32 for c in path), "路径异常或变更文件过多")
         rows[path] = ((before, a), (after, b))
     if rows:
@@ -327,7 +330,10 @@ def incoming_execute(action, view):
             conflicts.append("当前 VM 分支和远端都包含独有提交，请使用“合并远端更新”")
         commit_range = target + ".." + head if undo else head + ".." + target
         commits = git("log", "-100", "--format=%h %s", commit_range).splitlines()
-    rows = incoming_rows(old, target)
+    # Remote/rollback checkouts may legitimately remove metadata files that
+    # were committed by an earlier NonoClaw version. Host imports still reject
+    # every `.nonoclaw` path so private metadata is never imported from host.
+    rows = incoming_rows(old, target, allow_metadata_deletes=source in ("remote", "rollback"))
     staged = incoming_staged()
     collisions = incoming_collisions(staged, rows) | incoming_intent(rows)
     dirty = {f["path"]: f for f in view["files"]}
@@ -359,6 +365,12 @@ def incoming_execute(action, view):
                 next_work = saved["work"].get(path, MISSING)
             elif index == current == before and not change:
                 next_index = next_work = after
+            elif current == after and index == before:
+                # The worktree already has the remote version. This includes
+                # a deletion performed by metadata cleanup. Advance the index
+                # without treating the matching worktree as a conflict.
+                next_index = next_work = after
+                skipped += 1
             elif undo or not change or index[0] not in ("000000", "100644", "100755") or change["y"] == "A":
                 conflicts.append(path)
                 continue
