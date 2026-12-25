@@ -377,7 +377,10 @@ async fn execute(cwd: &Path, action: Action, request_id: Option<String>) -> Resu
             github_missing: false,
         }
     } else {
-        if !native {
+        // Read-only inspection must not wait for a full host↔VM reconciliation.
+        // The lifecycle watcher keeps the workspace status current in the background.
+        let read_only = matches!(action, Action::Inspect | Action::AlignmentStatus);
+        if !native && !read_only {
             sync::reconcile(cwd, &inst)
                 .await
                 .map_err(|err| anyhow::anyhow!("同步尚未完成，已停止 Git 操作。{err}"))?;

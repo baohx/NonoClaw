@@ -97,7 +97,8 @@ export default function VmGitManager({ git, native, hostImport, onAction, sdd }:
   return <>
     <button className="git-manage" disabled={git.state === "unavailable"}
       onClick={() => {
-        setResult(null);
+        // Keep the last successful view visible while the fresh VM check runs.
+        // The panel can render immediately instead of flashing an empty shell.
         setPlan(null);
         setPreviewKey("");
         dialog.current?.showModal();
