@@ -382,6 +382,8 @@ pub(super) enum ServerMsg {
     ProjectSwitchBlocked {
         path: String,
         active_runs: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        active_summary: Option<String>,
     },
     WorkspaceMigration {
         cwd: String,

@@ -284,6 +284,7 @@ async fn run_handler_inner(
             )
         }
     };
+    run_lease.set_description(req.prompt.clone()).await;
     // Tag freshly created dream sessions so auto-resume skips them.
     if req.dream && req.session_id.is_none() {
         if let Err(e) = session

@@ -173,7 +173,7 @@ pub struct Outcome {
 }
 
 impl Outcome {
-    pub fn failed(message: &str) -> Self {
+    pub fn failed(message: impl Into<String>) -> Self {
         Self {
             ok: false,
             message: message.into(),

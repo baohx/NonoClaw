@@ -204,7 +204,12 @@ pub(super) async fn wait_for_shutdown(
         let force = failed && command.as_deref() == Some("force");
         let guard = state.projects.lock_transition().await;
         if command.as_deref() == Some("close") && state.session_hub.outstanding_count().await > 0 {
-            println!("NONOCLAW_BACKGROUND");
+            let detail = state
+                .session_hub
+                .outstanding_summary()
+                .await
+                .unwrap_or_else(|| "后台任务".into());
+            println!("NONOCLAW_BACKGROUND|{detail}");
             continue;
         }
         match state

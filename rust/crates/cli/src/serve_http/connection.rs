@@ -1421,7 +1421,12 @@ async fn handle_ws(
                     serde_json::json!({"type":"proxy_status","proxy":proxy}).to_string()
                 }
             };
-            if tx_ping.lock().await.send(WsMessage::Text(frame)).await.is_err()
+            if tx_ping
+                .lock()
+                .await
+                .send(WsMessage::Text(frame))
+                .await
+                .is_err()
             {
                 break;
             }
@@ -1792,7 +1797,12 @@ async fn handle_ws(
                 } else if !matches!(action, sdd::Action::Status)
                     && state.session_hub.outstanding_count().await != 0
                 {
-                    Err("请等待当前任务结束后再修改需求".to_string())
+                    let detail = state
+                        .session_hub
+                        .outstanding_summary()
+                        .await
+                        .unwrap_or_else(|| "后台任务".into());
+                    Err(format!("请等待当前任务结束后再修改需求。{detail}"))
                 } else {
                     sdd::apply(project.cwd(), action)
                         .await
@@ -1826,7 +1836,12 @@ async fn handle_ws(
                 } else if cwd != nonoclaw_core::display_path(project.cwd()) {
                     Outcome::failed("项目已切换，请刷新")
                 } else if state.session_hub.outstanding_count().await != 0 {
-                    Outcome::failed("请等待当前任务结束后再进行 Git 操作")
+                    let detail = state
+                        .session_hub
+                        .outstanding_summary()
+                        .await
+                        .unwrap_or_else(|| "后台任务".into());
+                    Outcome::failed(format!("请等待当前任务结束后再进行 Git 操作。{detail}"))
                 } else {
                     if matches!(
                         action,
@@ -2080,6 +2095,7 @@ async fn handle_ws(
                 let hub = &state.session_hub;
                 if hub.queue_len(&session_id).await.is_none() {
                     if let Ok(lease) = hub.try_acquire_run(&session_id, None).await {
+                        lease.set_description(request.prompt.clone()).await;
                         tokio::spawn(launch_run(
                             state.clone(),
                             project,
@@ -2364,8 +2380,13 @@ async fn handle_ws(
                     let active_runs = state.session_hub.outstanding_count().await;
                     if active_runs > 0 {
                         drop(project_transition);
+                        let active_summary = state.session_hub.outstanding_summary().await;
                         socket
-                            .send_current(ServerMsg::ProjectSwitchBlocked { path, active_runs })
+                            .send_current(ServerMsg::ProjectSwitchBlocked {
+                                path,
+                                active_runs,
+                                active_summary,
+                            })
                             .await;
                         continue;
                     }
@@ -4139,6 +4160,7 @@ mod characterization_tests {
             ServerMsg::ProjectSwitchBlocked {
                 path: "/other".into(),
                 active_runs: 2,
+                active_summary: Some("执行中：测试任务".into()),
             },
         ];
         let tags: Vec<_> = messages

@@ -588,7 +588,8 @@ export default function App() {
             <>
               <div className="dialog__title" id="switch-title">停止任务并切换项目？</div>
               <div className="dialog__body">
-                当前项目有 {blockedSwitch.active_runs} 个任务正在运行。切换会停止当前项目的所有任务，包括其他会话和后台任务。
+                当前有 {blockedSwitch.active_runs} 个任务正在运行或排队。切换会停止当前项目的所有任务，包括其他会话和后台任务。
+                {blockedSwitch.active_summary && <><br /><strong>{blockedSwitch.active_summary}</strong></>}
               </div>
             </>
           ) : syncing ? (

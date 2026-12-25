@@ -723,7 +723,7 @@ export interface ProjectsListMsg {
 }
 
 export type ProjectSwitchNotice =
-  | { type: "project_switch_blocked"; path: string; active_runs: number }
+  | { type: "project_switch_blocked"; path: string; active_runs: number; active_summary?: string }
   | { type: "project_sync"; path: string; status: "syncing" | "failed" | "completed" };
 
 export type ServerMsg =

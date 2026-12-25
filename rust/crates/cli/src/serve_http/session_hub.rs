@@ -28,6 +28,8 @@ struct SharedEntry {
 
 struct ActiveRun {
     lease_id: u64,
+    /// Human-readable work label shown when an exclusive operation is blocked.
+    description: String,
     controller: Option<RunController>,
     done: watch::Receiver<bool>,
 }
@@ -74,6 +76,18 @@ impl RunLease {
         run.controller = Some(controller.clone());
         self.controller = Some(controller);
         Ok(())
+    }
+
+    /// Set the user-facing label once the run request is known. The generic
+    /// session label remains in place for short internal work such as compact.
+    pub(super) async fn set_description(&self, description: impl Into<String>) {
+        let description = description.into();
+        let mut active = self.active_runs.lock().await;
+        if let Some(run) = active.get_mut(&self.session_id) {
+            if run.lease_id == self.lease_id && !description.trim().is_empty() {
+                run.description = description;
+            }
+        }
     }
 
     pub(super) async fn finish(mut self) {
@@ -205,6 +219,19 @@ pub(super) enum QueueError {
     Full,
 }
 
+fn compact_work_label(value: &str) -> String {
+    let mut text = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() {
+        text = "后台任务".into();
+    }
+    const LIMIT: usize = 96;
+    if text.chars().count() > LIMIT {
+        text = text.chars().take(LIMIT).collect::<String>();
+        text.push('…');
+    }
+    text
+}
+
 impl SessionHub {
     pub(super) fn new() -> Self {
         Self::default()
@@ -230,6 +257,7 @@ impl SessionHub {
             session_id.to_string(),
             ActiveRun {
                 lease_id,
+                description: format!("会话 {}", session_id.chars().take(8).collect::<String>()),
                 controller,
                 done,
             },
@@ -566,6 +594,28 @@ impl SessionHub {
             tokio::time::timeout(RUN_CANCEL_WAIT_TIMEOUT, done.wait_for(|finished| *finished))
                 .await;
         matches!(result, Ok(Ok(_)))
+    }
+
+    /// A compact explanation for UI guards. Keep this in the server so every
+    /// client sees the same global queue, including work from another tab.
+    pub(super) async fn outstanding_summary(&self) -> Option<String> {
+        let active = self.active_runs.lock().await;
+        let queued = self.queued_runs.lock().await;
+        let mut items = Vec::new();
+        for run in active.values() {
+            items.push(format!("执行中：{}", compact_work_label(&run.description)));
+        }
+        for (session_id, runs) in queued.iter() {
+            let sid = session_id.chars().take(8).collect::<String>();
+            for run in runs {
+                items.push(format!(
+                    "排队中：会话 {} · {}",
+                    sid,
+                    compact_work_label(&run.prompt)
+                ));
+            }
+        }
+        (!items.is_empty()).then(|| items.join("；"))
     }
 
     pub(super) async fn outstanding_count(&self) -> usize {

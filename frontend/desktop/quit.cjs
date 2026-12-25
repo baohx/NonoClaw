@@ -5,10 +5,14 @@ const { createInterface } = require("node:readline");
 module.exports = function guardQuit(proc, { app, BrowserWindow, dialog }, getWindow) {
   let phase = "idle";
   let progress;
+  let backgroundDetail = "";
   const lines = createInterface({ input: proc.stdout, crlfDelay: Infinity });
   lines.on("line", line => {
     if (line === "NONOCLAW_SYNC_FAILED") failed();
-    if (line === "NONOCLAW_BACKGROUND" && phase === "waiting") void background();
+    if (line.startsWith("NONOCLAW_BACKGROUND") && phase === "waiting") {
+      backgroundDetail = line.slice("NONOCLAW_BACKGROUND".length).replace(/^\|/, "").trim();
+      void background();
+    }
   });
   proc.stdin.on("error", failed);
 
@@ -43,7 +47,7 @@ module.exports = function guardQuit(proc, { app, BrowserWindow, dialog }, getWin
     const parent = getWindow();
     const { response } = await dialog.showMessageBox(...(parent ? [parent] : []), {
       type: "question", title: "NonoClaw", message: "还有任务正在执行或排队",
-      detail: "后台运行会隐藏窗口。再次打开 NonoClaw 可查看进度。请保持电脑开机。",
+      detail: `${backgroundDetail || "检测到后台任务"}\n\n后台运行会隐藏窗口。再次打开 NonoClaw 可查看进度。请保持电脑开机。`,
       buttons: ["后台继续运行", "停止任务并退出", "取消"],
       defaultId: 0, cancelId: 2, noLink: true,
     }).catch(() => ({ response: 2 }));
