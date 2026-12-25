@@ -829,6 +829,15 @@ pub async fn serve(
     // Load persisted pending permissions (survives server restarts).
     state.load_pending_permissions().await;
 
+    // Start VM prewarming before the remaining server setup and index work.
+    // The previous placement was just before `axum::serve`, which made the
+    // first WebSocket handshake race a cold VM boot.
+    let stop = tokio_util::sync::CancellationToken::new();
+    let watcher = tokio::spawn(super::vm_lifecycle::VmLifecycle::watch(
+        Arc::clone(&state),
+        stop.clone(),
+    ));
+
     // AutoDream: consolidate memory while the user is idle.
     super::dream::spawn_dream_scheduler(Arc::clone(&state), Arc::clone(&state.last_activity));
 
@@ -1005,13 +1014,8 @@ pub async fn serve(
         app
     };
 
-    let stop = tokio_util::sync::CancellationToken::new();
     let skills =
         crate::skill_watcher::spawn_project_skill_watcher(state.projects.clone(), stop.clone());
-    let watcher = tokio::spawn(super::vm_lifecycle::VmLifecycle::watch(
-        Arc::clone(&state),
-        stop.clone(),
-    ));
     let _transition = tokio::select! {
         result = async { axum::serve(
             listener,
@@ -1275,6 +1279,7 @@ async fn handle_ws(
 
     // Connect handshake.
     {
+        let handshake_started = std::time::Instant::now();
         let initial_sessions = list_sessions_wire_for(
             state.session_service.clone(),
             initial_project.cwd().to_path_buf(),
@@ -1378,25 +1383,40 @@ async fn handle_ws(
                 created_path: None,
             })
             .await;
-        // Send the project file tree so the frontend can render the left rail.
+        // The file tree may be the first operation that boots a native VM.
+        // Start the project snapshot at the same time so host-side probing
+        // and VM boot overlap instead of appearing as two serial waits.
         if !socket.ensure_current().await {
             state.session_hub.disconnect(&sid, &tx).await;
             return;
         }
-        if !socket.send_file_tree().await {
+        let snapshot_started = std::time::Instant::now();
+        let (file_tree_ok, info) = tokio::join!(
+            socket.send_file_tree(),
+            state
+                .project_service
+                .snapshot_for(Arc::clone(&initial_project), &initial_model),
+        );
+        if !file_tree_ok {
             state.session_hub.disconnect(&sid, &tx).await;
             return;
         }
+        tracing::info!(
+            elapsed_ms = handshake_started.elapsed().as_millis() as u64,
+            project = %initial_project.cwd().display(),
+            "initial project file tree ready"
+        );
 
         // Send the full project context for the Insight rail + Git pane.
         if !socket.ensure_current().await {
             state.session_hub.disconnect(&sid, &tx).await;
             return;
         }
-        let info = state
-            .project_service
-            .snapshot_for(Arc::clone(&initial_project), &initial_model)
-            .await;
+        tracing::info!(
+            elapsed_ms = snapshot_started.elapsed().as_millis() as u64,
+            project = %initial_project.cwd().display(),
+            "initial project snapshot ready for websocket"
+        );
         if !socket.send_current(ServerMsg::ProjectInfo { info }).await {
             state.session_hub.disconnect(&sid, &tx).await;
             return;

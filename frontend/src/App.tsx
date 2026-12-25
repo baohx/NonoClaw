@@ -538,8 +538,12 @@ export default function App() {
                 <ChatView key={JSON.stringify([projectPath, sessionId])} toolsHidden={toolsHidden} send={send} />
               </div>
             </div>
-            {native && !projectInfo && !workspaceError && connectionStatus === "connected" &&
-              <div className="workspace-status" role="status">正在准备 VM 工作区…</div>}
+            {!projectInfo && !workspaceError && connectionStatus === "connected" &&
+              <div className="workspace-status" role="status">
+                {native
+                  ? (fileTreeRoot ? "正在加载 VM 项目资料…" : "正在准备 VM 工作区…")
+                  : "正在加载项目资料…"}
+              </div>}
             {workspaceError && <div className="workspace-status" role="alert">
               <span>{workspaceError}</span>
               <button className="btn btn--ghost" disabled={retrying} onClick={retryWorkspace}>{retrying ? "重试中…" : "重试"}</button>

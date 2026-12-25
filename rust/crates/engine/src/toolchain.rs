@@ -138,28 +138,47 @@ where
     };
     report.python_venv.required = required;
 
-    for (index, name) in EXECUTABLE_NAMES.iter().enumerate() {
+    // Publish the checking states before starting the probes so the UI still
+    // gets the same incremental progress reports. The actual subprocesses are
+    // independent, so running them one by one made a cold ProjectInfo load
+    // pay the timeout budget nine times in series.
+    for (index, _name) in EXECUTABLE_NAMES.iter().enumerate() {
+        let previous_entry = report.entries[index].clone();
         let mut checking = report.entries[index].clone();
         checking.status = "checking".into();
         checking.diagnostic = None;
         checking.suggestion = None;
         report.entries[index] = checking;
         on_update(report.clone());
-        report.entries[index] = probe_one(config, settings, name, timeout, output_limit).await;
-        on_update(report.clone());
+        report.entries[index] = previous_entry;
     }
+    let probes = futures::future::join_all(EXECUTABLE_NAMES.iter().map(|name| {
+        probe_one(config, settings, name, timeout, output_limit)
+    }))
+    .await;
+    for (index, probe) in probes.into_iter().enumerate() {
+        report.entries[index] = probe;
+    }
+    on_update(report.clone());
     let python = report
         .entries
         .iter()
         .find(|entry| entry.name == "python.python");
-    report.python_venv = probe_python_venv(python, required, timeout, output_limit).await;
     // MarkItDown is a Python CLI with a slow cold start (~3–4 s on first
     // invocation while it imports magika/charset_normalizer). The generic
     // probe budget (default 3 s) would kill `--version` before it finishes,
     // misreporting an installed tool as invalid. Give it a dedicated,
     // generous floor instead.
     let markitdown_timeout = timeout.max(Duration::from_secs(20));
-    report.markitdown = probe_markitdown(settings, markitdown_timeout, output_limit).await;
+    // These probes are independent too. Running them together prevents a
+    // cold startup from paying Python venv discovery and MarkItDown import
+    // time back-to-back.
+    let (python_venv, markitdown) = tokio::join!(
+        probe_python_venv(python, required, timeout, output_limit),
+        probe_markitdown(settings, markitdown_timeout, output_limit),
+    );
+    report.python_venv = python_venv;
+    report.markitdown = markitdown;
     report.completed_at_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()

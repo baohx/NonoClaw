@@ -77,9 +77,15 @@ impl ProjectService {
         project: Arc<ProjectContext>,
         model: &str,
     ) -> ProjectInfo {
+        let started = std::time::Instant::now();
         let _refresh = self.refresh_gate.lock().await;
-        let balances = self.fetch_balances(project.config()).await;
-        self.gather_with(
+        // A provider outage must not hold the first screen hostage. The
+        // regular refresh path keeps its longer budget, while the initial
+        // snapshot uses a short best-effort window and can be refreshed later.
+        let balances = self
+            .fetch_balances_with_timeout(project.config(), Some(std::time::Duration::from_secs(3)))
+            .await;
+        let info = self.gather_with(
             &project,
             model,
             project.config(),
@@ -88,7 +94,13 @@ impl ProjectService {
             &mut |_| {},
             balances,
         )
-        .await
+        .await;
+        tracing::info!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            project = %project.cwd().display(),
+            "initial project snapshot ready"
+        );
+        info
     }
 
     pub(super) async fn refresh_for<F>(
@@ -111,7 +123,7 @@ impl ProjectService {
             .rescan(project.cwd());
         let config = project.config().reload();
         config.log_diagnostics();
-        let balances = self.fetch_balances(&config).await;
+        let balances = self.fetch_balances_with_timeout(&config, None).await;
         self.gather_with(
             &project,
             model,
@@ -124,15 +136,30 @@ impl ProjectService {
         .await
     }
 
-    async fn fetch_balances(
+    async fn fetch_balances_with_timeout(
         &self,
         config: &ResolvedConfig,
+        timeout: Option<std::time::Duration>,
     ) -> Vec<nonoclaw_engine::ProviderBalance> {
         let entries = config.provider_billing_entries();
         if entries.is_empty() {
             return vec![];
         }
-        crate::billing::query_balances(&entries).await
+        let query = crate::billing::query_balances(&entries);
+        match timeout {
+            Some(limit) => match tokio::time::timeout(limit, query).await {
+                Ok(balances) => balances,
+                Err(_) => {
+                    tracing::warn!(
+                        timeout_ms = limit.as_millis() as u64,
+                        providers = entries.len(),
+                        "initial provider balance lookup timed out"
+                    );
+                    vec![]
+                }
+            },
+            None => query.await,
+        }
     }
 
     async fn gather_with(
