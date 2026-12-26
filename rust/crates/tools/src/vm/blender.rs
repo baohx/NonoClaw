@@ -150,7 +150,11 @@ impl Tool for VmBlenderTool {
             // Background Blender renders are guest writes in isolated mode.
             // Reconcile them immediately so the result is available to the
             // host project and the next tool call sees one consistent tree.
-            super::sync::reconcile(ctx.cwd, &inst).await?;
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(Error::Cancelled),
+                result = super::sync::reconcile(ctx.cwd, &inst) => result?,
+            }
         }
         let prefix = match action {
             "status" => "Blender status",

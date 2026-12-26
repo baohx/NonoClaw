@@ -62,8 +62,14 @@ pub async fn maybe_run_in_vm(
     match result {
         Ok((exit_code, output)) => {
             if isolated && !native {
-                if let Err(e) = super::sync::reconcile(cwd, &inst).await {
-                    return Some(Err(vm_required(e.to_string())));
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Some(Err(Error::Cancelled)),
+                    result = super::sync::reconcile(cwd, &inst) => {
+                        if let Err(e) = result {
+                            return Some(Err(vm_required(e.to_string())));
+                        }
+                    }
                 }
             }
             Some(Ok(ToolResult::ok(format!(

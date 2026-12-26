@@ -680,8 +680,11 @@ impl Tool for VmExecTool {
         &self,
         input: Value,
         ctx: &ToolCtx<'_>,
-        _cancel: CancellationToken,
+        cancel: CancellationToken,
     ) -> Result<ToolResult> {
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
         let name = input["vm"].as_str().unwrap_or("default");
         let command = input["command"].as_str().unwrap_or_default().to_string();
         let timeout_ms = input["timeoutMs"].as_u64().unwrap_or(60_000);
@@ -691,9 +694,12 @@ impl Tool for VmExecTool {
             super::workspace::workspace_root(ctx.cwd)
         } else {
             let mount = super::firecracker::WORKSPACE_MOUNT;
-            let (status, _) = ssh::exec(ctx.cwd, &inst, &format!("mountpoint -q {mount}"), 15)
-                .await
-                .map_err(Error::Other)?;
+            let mount_check = format!("mountpoint -q {mount}");
+            let (status, _) = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(Error::Cancelled),
+                result = ssh::exec(ctx.cwd, &inst, &mount_check, 15) => result.map_err(Error::Other)?,
+            };
             if status != 0 {
                 return Err(Error::Other(format!("VM workspace {mount} is not mounted")));
             }
@@ -711,9 +717,17 @@ impl Tool for VmExecTool {
                 shell_quote(&workdir)
             ))
         );
-        let result = ssh::exec_network(ctx.cwd, &inst, &cmdline, timeout_ms / 1000).await;
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(Error::Cancelled),
+            result = ssh::exec_network(ctx.cwd, &inst, &cmdline, timeout_ms / 1000) => result,
+        };
         if isolated {
-            super::sync::reconcile(ctx.cwd, &inst).await?;
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(Error::Cancelled),
+                result = super::sync::reconcile(ctx.cwd, &inst) => result?,
+            }
         }
         match result {
             Ok((code, out)) => Ok(ToolResult::ok(format!("[exit {code}]\n{out}"))),

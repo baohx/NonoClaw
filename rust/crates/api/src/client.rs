@@ -825,6 +825,13 @@ async fn fold_stream(
         }
         parser.feed_bytes(&bytes);
         while let Some(frame) = parser.next_frame() {
+            // A single provider chunk can contain many SSE frames. Yield
+            // between them so the websocket cancellation handler gets a turn
+            // before a buffered thinking tail becomes tool calls. The engine
+            // checks the token immediately after this turn and will discard
+            // the tool calls while still forwarding the terminal thinking
+            // state for a clean UI transition.
+            tokio::task::yield_now().await;
             match &mut state {
                 StreamState::Anthropic(state) => {
                     handle_frame(

@@ -31,6 +31,10 @@ struct ActiveRun {
     /// Human-readable work label shown when an exclusive operation is blocked.
     description: String,
     controller: Option<RunController>,
+    /// A stop can arrive during run startup, before the controller has been
+    /// attached. Keep it until `set_controller` makes cancellation visible to
+    /// the engine instead of returning a false no-op.
+    pending_cancel: Option<String>,
     done: watch::Receiver<bool>,
 }
 
@@ -74,7 +78,15 @@ impl RunLease {
             return Err(());
         }
         run.controller = Some(controller.clone());
+        let pending_cancel = run.pending_cancel.take();
         self.controller = Some(controller);
+        drop(active);
+        if let Some(reason) = pending_cancel {
+            self.controller
+                .as_ref()
+                .expect("controller was just attached")
+                .cancel(reason);
+        }
         Ok(())
     }
 
@@ -259,6 +271,7 @@ impl SessionHub {
                 lease_id,
                 description: format!("会话 {}", session_id.chars().take(8).collect::<String>()),
                 controller,
+                pending_cancel: None,
                 done,
             },
         );
@@ -360,15 +373,23 @@ impl SessionHub {
     }
 
     pub(super) async fn cancel_run(&self, session_id: &str, reason: &str) -> CancelRunResult {
+        // Stopping a run is also a user request to discard prompts that were
+        // submitted while the run was busy. Otherwise the active run would
+        // stop, its lease would drain, and every queued prompt would start in
+        // turn, which makes the Stop button appear ineffective.
+        self.clear_queue(session_id).await;
         let controller = {
-            let active = self.active_runs.lock().await;
-            let Some(run) = active.get(session_id) else {
+            let mut active = self.active_runs.lock().await;
+            let Some(run) = active.get_mut(session_id) else {
                 return CancelRunResult::NotFound;
             };
+            if run.controller.is_none() {
+                run.pending_cancel = Some(reason.to_owned());
+            }
             run.controller.clone()
         };
         let Some(controller) = controller else {
-            return CancelRunResult::NotCancellable;
+            return CancelRunResult::Cancelling;
         };
         controller.cancel(reason);
         CancelRunResult::Cancelling
@@ -379,6 +400,7 @@ impl SessionHub {
         session_id: &str,
         reason: &str,
     ) -> CancelRunResult {
+        self.clear_queue(session_id).await;
         let (controller, mut done) = {
             let active = self.active_runs.lock().await;
             let Some(run) = active.get(session_id) else {
@@ -801,6 +823,57 @@ mod tests {
         assert_eq!(hub.outstanding_count().await, 1);
         hub.cancel_all_runs_and_wait("shutdown").await.unwrap();
         assert_eq!(hub.outstanding_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn stopping_active_run_drops_queued_successors() {
+        let hub = SessionHub::new();
+        let controller = RunController::new(nonoclaw_engine::RunContext::new(
+            "s1",
+            "/fixture".into(),
+            "model",
+            Default::default(),
+        ));
+        let lease = hub
+            .try_acquire_run("s1", Some(controller.clone()))
+            .await
+            .unwrap();
+        hub.queue_run("s1", queued("a")).await.unwrap();
+        hub.queue_run("s1", queued("b")).await.unwrap();
+
+        assert_eq!(
+            hub.cancel_run("s1", "user requested cancellation").await,
+            CancelRunResult::Cancelling
+        );
+        assert_eq!(hub.queue_len("s1").await, None);
+        assert_eq!(
+            controller.context().cancellation_reason().as_deref(),
+            Some("user requested cancellation")
+        );
+        lease.finish().await;
+    }
+
+    #[tokio::test]
+    async fn stop_during_run_startup_is_applied_when_controller_attaches() {
+        let hub = SessionHub::new();
+        let mut lease = hub.try_acquire_run("s1", None).await.unwrap();
+        assert_eq!(
+            hub.cancel_run("s1", "user requested cancellation").await,
+            CancelRunResult::Cancelling
+        );
+        let controller = RunController::new(nonoclaw_engine::RunContext::new(
+            "s1",
+            "/fixture".into(),
+            "model",
+            Default::default(),
+        ));
+        lease.set_controller(controller.clone()).await.unwrap();
+        assert!(controller.context().cancel.is_cancelled());
+        assert_eq!(
+            controller.context().cancellation_reason().as_deref(),
+            Some("user requested cancellation")
+        );
+        lease.finish().await;
     }
 
     #[tokio::test]

@@ -2150,9 +2150,10 @@ async fn handle_ws(
 
             // ── Cancel ──────────────────────────────────────────────────────
             ClientMsg::Cancel => {
-                let Some((_guard, _)) = socket.lock_project().await else {
-                    continue;
-                };
+                // Cancellation is deliberately independent of the project
+                // transition gate. A VM/file operation may temporarily hold
+                // that gate, and waiting for it here would leave the Stop
+                // button stuck while the run continues executing tools.
                 if let Some(ref sid) = shared_sid {
                     let _ = state
                         .session_hub

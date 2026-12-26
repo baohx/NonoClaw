@@ -294,7 +294,12 @@ impl ToolExecutor {
             return cancelled_result(call, metadata, trace);
         }
 
-        match tool.validate_input(&call.input, &tool_context).await {
+        let validation = tokio::select! {
+            biased;
+            _ = context.cancel.cancelled() => return cancelled_result(call, metadata, trace),
+            result = tool.validate_input(&call.input, &tool_context) => result,
+        };
+        match validation {
             ValidationResult::Ok => {
                 trace.push(trace_record(ToolTraceStage::Validate, true, "input valid"))
             }
@@ -317,7 +322,11 @@ impl ToolExecutor {
         }
 
         let permission_started = Instant::now();
-        let tool_decision = tool.check_permissions(&call.input, &tool_context).await;
+        let tool_decision = tokio::select! {
+            biased;
+            _ = context.cancel.cancelled() => return cancelled_result(call, metadata, trace),
+            result = tool.check_permissions(&call.input, &tool_context) => result,
+        };
         let mut decision = self
             .gate
             .decide(&call.name, metadata.read_only, &tool_decision);
@@ -334,15 +343,21 @@ impl ToolExecutor {
             if context.is_non_interactive {
                 decision = self.gate.headless_resolve(decision);
             } else if let Some(resolver) = &self.permission_resolver {
-                decision = resolver
-                    .resolve(ToolPermissionRequest {
+                decision = tokio::select! {
+                    biased;
+                    _ = context.cancel.cancelled() => return cancelled_result(call, metadata, trace),
+                    result = resolver.resolve(ToolPermissionRequest {
                         tool_use_id: call.id.clone(),
                         tool_name: call.name.clone(),
                         input: call.input.clone(),
                         message: message.clone(),
-                    })
-                    .await;
+                    }) => result,
+                };
             }
+        }
+
+        if context.cancel.is_cancelled() {
+            return cancelled_result(call, metadata, trace);
         }
 
         let mut effective_input = match decision {
@@ -394,20 +409,29 @@ impl ToolExecutor {
             }
         };
 
-        let mut pre_decision = self.hooks.pre_tool_use(&call.name, &effective_input).await;
+        let mut pre_decision = tokio::select! {
+            biased;
+            _ = context.cancel.cancelled() => return cancelled_result(call, metadata, trace),
+            result = self.hooks.pre_tool_use(&call.name, &effective_input) => result,
+        };
         if let PermissionDecision::Ask { message } = &pre_decision {
             if context.is_non_interactive {
                 pre_decision = self.gate.headless_resolve(pre_decision);
             } else if let Some(resolver) = &self.permission_resolver {
-                pre_decision = resolver
-                    .resolve(ToolPermissionRequest {
+                pre_decision = tokio::select! {
+                    biased;
+                    _ = context.cancel.cancelled() => return cancelled_result(call, metadata, trace),
+                    result = resolver.resolve(ToolPermissionRequest {
                         tool_use_id: call.id.clone(),
                         tool_name: call.name.clone(),
                         input: effective_input.clone(),
                         message: message.clone(),
-                    })
-                    .await;
+                    }) => result,
+                };
             }
+        }
+        if context.cancel.is_cancelled() {
+            return cancelled_result(call, metadata, trace);
         }
         match pre_decision {
             PermissionDecision::Allow { updated_input } => {

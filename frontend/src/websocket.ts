@@ -423,9 +423,14 @@ export function useWebSocket(url: string) {
     }
     const runtime = runtimeRef.current;
     const socket = runtime.socket;
+    // Control messages must not wait for a fresh stream event. A model can
+    // spend a long time in a provider/tool call with no websocket traffic,
+    // and delaying cancel until the stale-connection recovery path leaves
+    // the UI in "stopping" while the run keeps working.
+    const isControlMessage = message.type === "cancel" || message.type === "clear" || message.type === "compact";
     const healthy = !!socket
       && socket.readyState === WebSocket.OPEN
-      && (runtime.sddPending || runtime.gitPending || runtime.projectPending || runtime.awaitingTree || message.type === "file_tree" || message.type === "open_file"
+      && (isControlMessage || runtime.sddPending || runtime.gitPending || runtime.projectPending || runtime.awaitingTree || message.type === "file_tree" || message.type === "open_file"
         || message.type === "git_show" || message.type === "git_refresh" || Date.now() - runtime.lastMessageAt < STALE_AFTER_MS);
     if (healthy) {
       try {
@@ -798,6 +803,10 @@ export function dispatchServerMessage(message: ServerMsg): void {
       flushDeltas();
       state.finishStreaming();
       state.setCompacting(false);
+      // A user stop cancels the whole multi-model sequence. Treating the
+      // cancelled run like a successful step would immediately schedule the
+      // next model and make commands continue after Stop was clicked.
+      if (message.stop_reason === "cancelled") state.cancelMultiRun();
       breathController.consumeTerminal("success", message.stop_reason ?? undefined);
       state.addTraceEntry(traceTerminalEntry(message, "done", {
         usage: message.usage,

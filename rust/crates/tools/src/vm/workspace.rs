@@ -328,7 +328,11 @@ pub async fn run(
     }
     let value = execute(cwd, &inst, &request, cancel).await?;
     if sync_write {
-        super::sync::reconcile(cwd, &inst).await?;
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(Error::Cancelled),
+            result = super::sync::reconcile(cwd, &inst) => result?,
+        }
         if value["ok"] == true && value["hash"] != super::sync::expected(cwd, &inst, &relative)? {
             return Err(unavailable(
                 "Concurrent host save took precedence. Re-read the file before editing again.",

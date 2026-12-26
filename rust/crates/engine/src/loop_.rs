@@ -3148,6 +3148,13 @@ impl QueryEngine {
                 }
             };
 
+            // The stop request can win just after the provider returns its
+            // final frame. Do not emit or execute the tool calls from that
+            // turn in that race window.
+            if cancel.is_cancelled() {
+                return Err(nonoclaw_core::Error::Cancelled);
+            }
+
             self.cache.total_usage.accumulate(&turn.usage);
             // Accumulate the estimated USD cost for this turn so the budget
             // gate can fire on the next iteration. Unknown models contribute
