@@ -6,7 +6,7 @@ import { VmGitDiff } from "./VmGitDiff";
 import { VmGitGithub } from "./VmGitGithub";
 import { VmGitPublish } from "./VmGitPublish";
 import { VmGitRepo } from "./VmGitRepo";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { GitAction, GitInfo, GitResult } from "../types";
 import { sanitizeBrowserText } from "../security";
 
@@ -41,6 +41,7 @@ export default function VmGitManager({ git, native, hostImport, onAction, sdd }:
   const [target, setTarget] = useState("");
   const [plan, setPlan] = useState<Plan | null>(null);
   const [partial, setPartial] = useState(false);
+  const [selectedPaths, setSelectedPaths] = useState<Set<string>>(() => new Set());
   const view = result?.view;
   const alignment = !native && view?.extra?.hostAlignment;
   const cursorOrigin = view?.extra?.cursorOrigin;
@@ -51,11 +52,21 @@ export default function VmGitManager({ git, native, hostImport, onAction, sdd }:
   const clean = !!view?.head && view.files.length === 0;
   const staged = view?.files.filter(({ x }) => x !== " " && x !== "?") ?? [];
   const changed = staged.some(({ y }) => y !== " ");
+  const stageablePaths = view?.files.filter(({ y }) => y !== " ").map(({ path }) => path) ?? [];
+  const allStageableSelected = stageablePaths.length > 0 && stageablePaths.every(path => selectedPaths.has(path));
   const setup = git.state === "no_repo" && !view;
   const [previewKey, setPreviewKey] = useState("");
   const importKey = JSON.stringify([source, branch, remote]);
   const expected = previewKey === importKey ? result?.preview : undefined;
   const bundle = source.trim().endsWith(".bundle");
+
+  useEffect(() => {
+    setSelectedPaths(current => {
+      const available = new Set(stageablePaths);
+      const next = new Set([...current].filter(path => available.has(path)));
+      return next.size === current.size ? current : next;
+    });
+  }, [result?.view?.version]);
 
   async function run(action: GitAction, quick = false) {
     if (busy) return;
@@ -88,7 +99,21 @@ export default function VmGitManager({ git, native, hostImport, onAction, sdd }:
     if (action.kind === "import" && next.preview) setPreviewKey(importKey);
     if (next.ok && action.kind === "create") setNewBranch("");
     if (next.ok && action.kind === "commit") setMessage("");
+    if (next.ok && action.kind === "stage") setSelectedPaths(new Set());
     setPending(null);
+  }
+
+  function toggleStagePath(path: string) {
+    setSelectedPaths(current => {
+      const next = new Set(current);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
+  }
+
+  function toggleAllStageable() {
+    setSelectedPaths(allStageableSelected ? new Set() : new Set(stageablePaths));
   }
 
   const publishButton = firstPublish && view && <button disabled={!view.head || !view.branch}
@@ -237,10 +262,23 @@ export default function VmGitManager({ git, native, hostImport, onAction, sdd }:
           <VmGitRepo native={native} view={view} run={run} />
           <VmGitGithub subject={subject} key={view.version+"-pr"} view={view} run={run} />
           <GitHistory view={view} />
-          <strong>文件变更 · {view.files.length}　已暂存 · {staged.length}</strong>
+          <div className="vm-git-file-actions">
+            <strong>文件变更 · {view.files.length}　已暂存 · {staged.length}</strong>
+            {stageablePaths.length > 0 && <>
+              <label className="vm-file-select-all">
+                <input type="checkbox" checked={allStageableSelected} onChange={toggleAllStageable} />
+                全选待暂存
+              </label>
+              <button disabled={selectedPaths.size === 0} onClick={() => run({
+                kind: "stage", version: view.version, paths: [...selectedPaths],
+              })}>暂存已选 ({selectedPaths.size})</button>
+            </>}
+          </div>
           <div className="vm-git-files">
             {view.files.map(({ path, x, y }) => (
               <div className="vm-git-file" key={path}>
+                <input type="checkbox" disabled={y === " "} checked={selectedPaths.has(path)}
+                  onChange={() => toggleStagePath(path)} aria-label={`选择暂存 ${path}`} />
                 <code title="暂存区 / 工作区">{x}{y}</code><bdi>{path}</bdi>
                 {x !== " " && x !== "?" && <button onClick={() => run({ kind: "unstage", version: view.version, paths: [path] })}>取消暂存</button>}
                 {y !== " " && <button onClick={() => run({ kind: "stage", version: view.version, paths: [path] })}>暂存</button>}
