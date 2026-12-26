@@ -155,6 +155,16 @@ def inspect_repo():
         require(len(files) < 5000 and item[:2] not in ("UU", "AA", "DD", "AU", "UA", "DU", "UD"),
                 "文件过多或存在未解决的合并冲突，请在 VM 中检查")
         path = item[3:]
+        # Git cannot track empty directories. `status --untracked-files=all`
+        # still reports one as `?? name/`, and treating that synthetic row as
+        # a file makes the whole inspection fail with the misleading
+        # "submodule or directory" error. Ignore only a real, non-symlink
+        # empty directory. Symlinks and populated directories remain subject
+        # to the checks below.
+        target = Path(path)
+        if target.is_dir() and not target.is_symlink():
+            require(not any(target.iterdir()), "暂不支持子模块或目录，请在 VM 中检查")
+            continue
         files.append(dict(path=path, x=item[0], y=item[1]))
         if Path(path).is_dir() and git("ls-files", "--stage", "-z", "--", path).startswith("160000 "):
             hashes[path] = None
