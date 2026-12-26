@@ -143,14 +143,24 @@ pub fn supervisor_owned_by(cwd: &Path, name: &str) -> bool {
 // QEMU pidfiles are project-local but the owner record is shared by name.
 // Do not orphan a guest when another client opens a different project.
 pub(super) fn other_owner_live(cwd: &Path, name: &str) -> bool {
-    let Some(owner) = supervisor_owner_file(cwd, name).and_then(|p| fs::read_to_string(p).ok())
-    else {
+    let Some(owner_file) = supervisor_owner_file(cwd, name) else {
+        return false;
+    };
+    let Ok(owner) = fs::read_to_string(&owner_file) else {
         return false;
     };
     let other = Path::new(owner.trim());
-    other.is_absolute()
-        && !same_dir(cwd, other)
-        && load_instance(other, name).is_some_and(|i| supervisor_process_up(other, &i))
+    if !other.is_absolute() || same_dir(cwd, other) {
+        return false;
+    }
+    let live = load_instance(other, name).is_some_and(|i| supervisor_process_up(other, &i));
+    if !live {
+        // A crashed or externally stopped server can leave this shared marker
+        // behind. It is safe to reclaim only after the guest process is gone.
+        // The disk and state record remain intact for the original project.
+        let _ = fs::remove_file(owner_file);
+    }
+    live
 }
 
 pub fn same_dir(a: &Path, b: &Path) -> bool {
