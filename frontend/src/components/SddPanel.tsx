@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { sddPrompt, type SddAction, type SddDoc, type SddView } from "../sdd";
+import { sddCollaborationPrompt, sddPrompt, type SddAction, type SddDoc, type SddView } from "../sdd";
 import { Icon } from "./Icon";
 import { SddGit, type SddGitProps, gitArchive } from "./SddGit";
 import "./SddPanel.css";
@@ -102,6 +102,8 @@ export default function SddPanel({ view, busy: saving, running, onStop, onExecut
       {view?.enabled && <button disabled={locked} title="停用 SDD，保留规格文件和进度"
         onClick={() => run({kind:"free"})}>自由开发</button>}
       <button disabled={locked} onClick={() => run({kind:"status"})}>刷新</button>
+      {active && <button disabled={locked} title="先通过聊天澄清想法，再由模型生成并经你确认后写入当前文档"
+        onClick={() => onDraft(sddCollaborationPrompt(view!))}>对话打磨</button>}
       <button className="sdd-close" disabled={saving} onClick={close}>关闭</button>
     </header>
     {progress && <div className="sdd-run" role="status">{progress}
@@ -200,7 +202,7 @@ export default function SddPanel({ view, busy: saving, running, onStop, onExecut
       </section> : <div className="sdd-empty">
         <Icon name="write" size={26}/>
         <h3>从第一条需求开始</h3>
-        <p>也可以在聊天框输入 <code>/sdd new 需求标题</code>，用 <code>/sdd resume</code> 继续当前需求。</p>
+        <p>也可以在聊天框输入 <code>/sdd new 需求标题</code>，用 <code>/sdd discuss</code> 通过对话打磨当前文档。</p>
         <p>点击「新建需求」，写下你想解决的问题。确认规格后即可设计方案、拆解任务并跟踪验收。</p>
       </div>}
     </div>)}

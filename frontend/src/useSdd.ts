@@ -1,7 +1,7 @@
 import { checkProgress, executionPrompt, record, type Execution, type Evidence } from "./sddDelivery";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useStore } from "./store";
-import { sddCommand, sddPrompt, type SddAction, type SddIntent, type SddResult, type SddView } from "./sdd";
+import { sddCollaborationPrompt, sddCommand, sddPrompt, type SddAction, type SddIntent, type SddResult, type SddView } from "./sdd";
 
 export function useSdd(cwd: string, request: (cwd: string, action: SddAction, afterRun?: boolean) => Promise<SddResult>,
   execute: (cwd: string, prompt: string, signal: AbortSignal) => Promise<Evidence>) {
@@ -59,6 +59,7 @@ export function useSdd(cwd: string, request: (cwd: string, action: SddAction, af
     setView(result.view);
     if (intent?.error) setError(intent.error);
     if (intent?.resume) draft(sddPrompt(result.view));
+    if (intent?.collaborate) draft(sddCollaborationPrompt(result.view));
     return true;
   }, [cwd, request, draft]);
 
