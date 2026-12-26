@@ -184,6 +184,7 @@ export default function ProjectTree({ projects, activePath, send, changeProject,
                   ))}
                 </div>
                 <p>{modeDescription[mode]}</p>
+                {mode !== "native" && <p>新项目可以选择已存在的空文件夹。已有文件的项目请使用“添加已有目录”。</p>}
                 <div className="projecttree__modes" role="group" aria-label="开发流程"
                   style={{gridTemplateColumns:"1fr 1fr"}}>
                   <button type="button" aria-pressed={!sdd} onClick={() => setSdd(false)}>自由开发</button>
@@ -202,7 +203,7 @@ export default function ProjectTree({ projects, activePath, send, changeProject,
                 {cloning && <label>分支（可选）
                   <input placeholder="仓库默认分支" value={branch} spellCheck={false} onChange={e => setBranch(e.target.value)} />
                 </label>}
-              </> : <label>{page === "add" ? "已有项目文件夹" : "新项目文件夹"}
+              </> : <label>{page === "add" ? "已有项目文件夹" : "新项目文件夹（可选择空文件夹）"}
                 <div className="projecttree__folder-picker">
                   <input autoFocus readOnly={!!window.nonoDesktop?.chooseFolder}
                     placeholder="请选择文件夹" value={path} onChange={e => setPath(e.target.value)} />

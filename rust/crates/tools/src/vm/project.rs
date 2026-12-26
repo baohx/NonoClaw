@@ -224,23 +224,44 @@ pub fn create_project(
     );
     let path = Path::new(path);
     ensure!(path.is_absolute(), "请选择新目录的绝对路径");
-    let parent = path
-        .parent()
-        .context("missing project parent")?
-        .canonicalize()?;
-    let cwd = parent.join(path.file_name().context("missing project name")?);
+    let existed = path.exists();
+    let cwd = if existed {
+        ensure!(path.is_dir(), "所选项目路径不是文件夹");
+        let cwd = path
+            .canonicalize()
+            .context("无法解析所选项目文件夹")?;
+        ensure!(
+            cwd.read_dir()?.next().is_none(),
+            "所选项目文件夹不为空，请使用“添加已有目录”打开现有项目"
+        );
+        cwd
+    } else {
+        let parent = path
+            .parent()
+            .context("missing project parent")?
+            .canonicalize()?;
+        parent.join(path.file_name().context("missing project name")?)
+    };
     ensure!(
         !cwd.starts_with(&base),
         "不能在 NonoClaw 管理目录下创建本地目录"
     );
     let dir = base.join("project-modes");
     fs::create_dir_all(&dir)?;
+    ensure!(
+        !policy_path(&base, &cwd).exists(),
+        "该目录已经注册为项目，请直接切换或使用“添加已有目录”"
+    );
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     serde_json::to_writer(&mut file, &mode)?;
     file.as_file().sync_all()?;
-    fs::create_dir(&cwd).context("无法创建项目目录，请选择尚不存在的目录")?;
+    if !existed {
+        fs::create_dir(&cwd).context("无法创建项目目录，请选择一个可创建的文件夹")?;
+    }
     if let Err(e) = file.persist(policy_path(&base, &cwd)) {
-        let _ = fs::remove_dir(&cwd);
+        if !existed {
+            let _ = fs::remove_dir(&cwd);
+        }
         return Err(e.into());
     }
     Ok(cwd)
