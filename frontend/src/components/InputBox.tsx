@@ -20,6 +20,13 @@ interface Props {
 }
 
 const ALLOWED_EXT = ".pdf,.docx,.doc,.txt,.md,.markdown,.png,.jpg,.jpeg";
+type SlashCommand = { name: string; description: string; skill?: boolean };
+const BUILTIN_SLASH_COMMANDS: SlashCommand[] = [
+  { name: "clear", description: "清空当前对话" },
+  { name: "compact", description: "压缩上下文并保留当前任务" },
+  { name: "multi", description: "用多个模型依次比较同一个任务" },
+  { name: "sdd", description: "进入需求驱动开发流程" },
+];
 
 function authenticatedApiUrl(path: string): string {
   const token = getBrowserAccessToken(window.location.search);
@@ -48,15 +55,34 @@ export default function InputBox({ onSubmit, onCancel, onSetPermissionMode, onSe
   const setHarnessMode = useStore((state) => state.setHarnessMode);
   const model = useStore((state) => state.model);
   const availableModels = useStore((state) => state.availableModels);
+  const projectInfo = useStore((state) => state.projectInfo);
   const reasoningEffort = useStore((state) => state.reasoningEffort);
   const permissionMode = useStore((state) => state.permissionMode);
   const [dragOver, setDragOver] = useState(false);
+  const [slashSelection, setSlashSelection] = useState(0);
   const dragCounter = useRef(0);
   // Effort dial for the *current* model only. A stored effort that the newly
   // selected model does not declare is treated as unset so we never send an
   // undeclared level (the server would drop it anyway).
   const effortOptions = availableModels.find((item) => item.name === model)?.reasoning_efforts ?? [];
   const effectiveEffort = effortOptions.includes(reasoningEffort ?? "") ? reasoningEffort : undefined;
+  const slashQuery = draft.match(/^\/([^\s/]*)$/)?.[1];
+  const slashCommands: SlashCommand[] = slashQuery === undefined ? [] : [
+    ...BUILTIN_SLASH_COMMANDS,
+    ...(projectInfo?.skills ?? []).map((skill) => ({ name: skill.name, description: skill.description || "项目技能", skill: true })),
+  ].filter((command, index, all) =>
+    all.findIndex((item) => item.name === command.name) === index &&
+    (!slashQuery || command.name.toLowerCase().includes(slashQuery.toLowerCase()))
+  );
+
+  useEffect(() => {
+    setSlashSelection((current) => Math.min(current, Math.max(0, slashCommands.length - 1)));
+  }, [slashCommands.length, slashQuery]);
+
+  const chooseSlashCommand = useCallback((command: SlashCommand) => {
+    setDraft(`/${command.name}${command.skill || command.name === "sdd" || command.name === "multi" ? " " : ""}`);
+    requestAnimationFrame(() => textareaRef.current?.focus());
+  }, [setDraft]);
 
   useEffect(() => {
     textareaRef.current?.focus();
@@ -226,9 +252,26 @@ export default function InputBox({ onSubmit, onCancel, onSetPermissionMode, onSe
           historyIdx.current = historyRef.current.length;
           setDraft(draftRef.current);
         }
+        return;
+      }
+      if (slashCommands.length > 0 && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+        event.preventDefault();
+        setSlashSelection((current) => event.key === "ArrowDown"
+          ? (current + 1) % slashCommands.length
+          : (current - 1 + slashCommands.length) % slashCommands.length);
+        return;
+      }
+      if (slashCommands.length > 0 && (event.key === "Enter" || event.key === "Tab")) {
+        event.preventDefault();
+        chooseSlashCommand(slashCommands[slashSelection]);
+        return;
+      }
+      if (event.key === "Escape" && slashCommands.length > 0) {
+        event.preventDefault();
+        setDraft("");
       }
     },
-    [draft, setDraft, submit]
+    [chooseSlashCommand, draft, setDraft, slashCommands, slashSelection, submit]
   );
 
   const canSend = draft.trim().length > 0 && !inputLocked && !attachments.some((attachment) => attachment.uploading);
@@ -303,6 +346,27 @@ export default function InputBox({ onSubmit, onCancel, onSetPermissionMode, onSe
         onDrop={handleDrop}
         onPaste={handlePaste}
       >
+        {slashCommands.length > 0 && (
+          <div className="composer__slash-menu" role="listbox" aria-label="斜杠命令">
+            <div className="composer__slash-title">命令和技能</div>
+            {slashCommands.map((command, index) => (
+              <button
+                key={command.name}
+                type="button"
+                role="option"
+                aria-selected={index === slashSelection}
+                className={index === slashSelection ? "is-selected" : ""}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => chooseSlashCommand(command)}
+              >
+                <code>/{command.name}</code>
+                <span>{command.description}</span>
+                {command.skill && <small>技能</small>}
+              </button>
+            ))}
+            <div className="composer__slash-help">↑↓ 选择 · Enter 或 Tab 插入 · Esc 关闭</div>
+          </div>
+        )}
         <textarea
           ref={textareaRef}
           className="composer__textarea"
