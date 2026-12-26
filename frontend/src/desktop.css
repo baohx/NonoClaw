@@ -123,6 +123,8 @@
 .projecttree [role=alert], .workspace-status[role=alert] { color: var(--rose); }
 .workspace-status button { flex: none; }
 .workspace-status span { overflow: auto; max-height: 18vh; }
+.sdd-background { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg-deep); }
+.sdd-background span { flex: 1; min-width: 0; white-space: nowrap; text-overflow: ellipsis; }
 .stage .chat-scroll { padding: 18px var(--gutter) 12px; scrollbar-width: thin; scrollbar-color: light-dark(#c9cacf, #515151) transparent; }
 .stage.is-empty { justify-content: center; padding-bottom: min(9vh,90px); }
 .stage.is-empty .chat-scroll { flex: 0 1 auto; padding: 8px 0 24px; text-align: center; }
