@@ -24,6 +24,14 @@ fn project_policies_survive_switches_without_changing_legacy_defaults() -> anyho
     };
     let hybrid = create(ProjectMode::Hybrid, "mixed")?;
     let local = create(ProjectMode::Local, "local")?;
+    let empty = home.join("empty");
+    fs::create_dir(&empty)?;
+    let empty_project = create_project(ProjectMode::Local, "", empty.to_str().unwrap(), "", "")?;
+    assert_eq!(empty_project, empty.canonicalize()?);
+    let occupied = home.join("occupied");
+    fs::create_dir(&occupied)?;
+    fs::write(occupied.join("keep.txt"), "existing")?;
+    assert!(create_project(ProjectMode::Local, "", occupied.to_str().unwrap(), "", "").is_err());
     let native = create_project(ProjectMode::default(), "app", "", "", "")?;
     assert_eq!(project_mode(&native), ProjectMode::Native);
     assert_eq!(project_mode(&hybrid), ProjectMode::Hybrid);
