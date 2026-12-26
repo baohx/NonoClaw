@@ -28,14 +28,21 @@ export function useSdd(cwd: string, request: (cwd: string, action: SddAction, af
   }, []);
   useEffect(() => { close(); }, [cwd, close]);
 
+  // Closing the panel is only a view change. Project/session changes still
+  // use close() above and remain a hard boundary that stops the run.
+  const dismiss = useCallback(() => {
+    setPanel(undefined);
+    setError("");
+  }, []);
+
   const draft = useCallback((prompt: string) => {
     if (!prompt) return;
     const state = useStore.getState();
     if (state.draft.trim() && state.draft !== prompt && !window.confirm("替换输入框中尚未发送的草稿？")) return;
     state.setDraft(prompt);
-    close();
+    dismiss();
     requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>(".composer__textarea")?.focus());
-  }, [close]);
+  }, [dismiss]);
 
   const run = useCallback(async (action: SddAction, intent?: SddIntent) => {
     setProgress("");
@@ -142,9 +149,14 @@ export function useSdd(cwd: string, request: (cwd: string, action: SddAction, af
 
   return {
     open, handle, setCreated,
+    background: !panel && running ? {
+      progress,
+      open,
+      stop: () => controller.current?.abort(),
+    } : null,
     props: panel?.cwd === cwd ? {
       running, progress, onExecute, onStop: () => controller.current?.abort(),
-      view, error, busy, onClose: close, onDraft: draft,
+      view, error, busy, onClose: dismiss, onDraft: draft,
       initialTitle: panel.intent.title, initialDoc: panel.intent.doc,
       onAction: (action: SddAction) => run({ ...action, version: view?.version }),
     } : null,

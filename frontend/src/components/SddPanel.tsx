@@ -66,7 +66,7 @@ export default function SddPanel({ view, busy: saving, running, onStop, onExecut
   const dirty = !!edit || (view?.enabled && creating && !!(title || description));
   const locked = busy || dirty || pendingTasks !== undefined;
   const close = () => {
-    if (saving || (running && !window.confirm("关闭面板将停止当前执行，确认关闭？"))) return;
+    if (saving) return;
     if (!dirty || window.confirm("还有未保存的内容。放弃修改并关闭？")) onClose();
   };
   const cancel = () => {

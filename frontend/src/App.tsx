@@ -548,6 +548,11 @@ export default function App() {
               <span>{workspaceError}</span>
               <button className="btn btn--ghost" disabled={retrying} onClick={retryWorkspace}>{retrying ? "重试中…" : "重试"}</button>
             </div>}
+            {sdd.background && <div className="workspace-status sdd-background" role="status">
+              <Icon name="spec" size={15}/><span>需求与开发：{sdd.background.progress || "正在执行…"}</span>
+              <button className="btn btn--ghost" onClick={() => sdd.background?.open()}>查看</button>
+              <button className="btn btn--ghost" onClick={() => sdd.background?.stop()}>停止</button>
+            </div>}
             <InputBox
               onSubmit={handleSubmit}
               onCancel={handleCancel}
