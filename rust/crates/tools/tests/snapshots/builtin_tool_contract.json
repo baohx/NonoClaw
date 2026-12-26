@@ -523,6 +523,40 @@
   },
   {
     "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "blendPath": {
+          "description": "Optional project-relative .blend path",
+          "type": "string"
+        },
+        "script": {
+          "description": "Blender Python script for run",
+          "type": "string"
+        },
+        "timeoutMs": {
+          "description": "Command timeout, default 120000 ms",
+          "maximum": 1200000,
+          "minimum": 1000,
+          "type": "integer"
+        },
+        "type": {
+          "enum": [
+            "status",
+            "install",
+            "run"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    "name": "VmBlender"
+  },
+  {
+    "input_schema": {
       "properties": {
         "action": {
           "description": "Action: search, save, forget, beads, bead_save, bead_done, wiki_search, wiki_ingest, wiki_lint",

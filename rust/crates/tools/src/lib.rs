@@ -35,6 +35,7 @@ pub use tool::{
     QuestionUrgency, RecoveredToolResult, SessionReader, SubagentRequest, SubagentRunner, Tool,
     ToolDefinition, ToolOptions, ToolResult,
 };
+pub use vm::blender::VmBlenderTool;
 pub use vm::tools::{VmBrowserTool, VmExecTool, VmFsTool, VmTool};
 
 pub use background::{

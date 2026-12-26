@@ -15,6 +15,7 @@
 mod align;
 pub mod backend;
 pub mod bash_route;
+pub mod blender;
 pub mod cdp;
 pub mod desktop;
 pub mod firecracker;
