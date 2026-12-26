@@ -329,7 +329,9 @@ Environment=DISPLAY=:99
 # mirror the SAME screen the agent drives via CDP. A human VNC viewer and the
 # agent thus share one browser window + profile (hand-off: log in by hand, let
 # the agent continue with the live session). CDP works identically headful.
-ExecStart=/usr/bin/chromium --no-sandbox --disable-gpu \
+ExecStart=/usr/bin/chromium --no-sandbox \
+    --ignore-gpu-blocklist --enable-unsafe-swiftshader \
+    --use-gl=angle --use-angle=swiftshader \
     --remote-debugging-port=9221 --start-maximized \
     --user-data-dir=/root/.chromium-cdp --no-first-run --disable-dev-shm-usage
 Restart=always

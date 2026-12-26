@@ -396,6 +396,10 @@ async fn start_instance(cwd: &Path, mut inst: VmInstance) -> Result<ToolResult> 
 }
 
 async fn setup_workspace(cwd: &Path, inst: &VmInstance) -> Result<()> {
+    // Older VM disks were built with --disable-gpu. Upgrade their browser
+    // service in place so existing projects get software WebGL too, while
+    // newly built images already contain the same flags.
+    ensure_browser_webgl(cwd, inst).await;
     super::project::initialize(cwd, inst)
         .await
         .map_err(|e| Error::Other(format!("{e:#}")))?;
@@ -408,6 +412,19 @@ async fn setup_workspace(cwd: &Path, inst: &VmInstance) -> Result<()> {
     }
     super::github::ensure(cwd, inst).await;
     Ok(())
+}
+
+async fn ensure_browser_webgl(cwd: &Path, inst: &VmInstance) {
+    const SCRIPT: &str = r#"set -eu
+unit=/etc/systemd/system/chromium-cdp.service
+test -f "$unit" || exit 0
+grep -q -- '--enable-unsafe-swiftshader' "$unit" && exit 0
+grep -q -- '--disable-gpu' "$unit" || exit 0
+sed -i 's/--disable-gpu/--ignore-gpu-blocklist --enable-unsafe-swiftshader --use-gl=angle --use-angle=swiftshader/' "$unit"
+systemctl daemon-reload
+systemctl restart chromium-cdp.service
+"#;
+    let _ = ssh::exec(cwd, inst, SCRIPT, 20).await;
 }
 
 pub async fn release_project_vms(cwd: &Path, force: bool) -> anyhow::Result<()> {
