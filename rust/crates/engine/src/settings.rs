@@ -3545,6 +3545,31 @@ mod tests {
     }
 
     #[test]
+    fn model_context_window_drives_default_compact_threshold() {
+        let config = resolve_layers(
+            &[layer(
+                "settings.json",
+                serde_json::json!({
+                    "models": [{
+                        "name": "glm",
+                        "baseUrl": "https://example.invalid",
+                        "apiKey": "key",
+                        "default": true,
+                        "contextWindow": 1_048_576,
+                        "maxTokens": 32_768
+                    }]
+                }),
+            )],
+            &ConfigEnvironment::default(),
+            Path::new("/project"),
+        );
+        let options = config.resolve_run(RunConfigOverrides::default()).options;
+        assert_eq!(options.context_window, Some(1_048_576));
+        assert_eq!(options.compact_threshold_tokens, 1_013_760);
+        assert_eq!(crate::loop_::prefire_limit(options.compact_threshold_tokens), 811_008);
+    }
+
+    #[test]
     fn config_reference_and_unknown_field_diagnostics_share_one_field_list() {
         // **Validates: Requirements 2.7, 12.2**
         let names = config_reference()
