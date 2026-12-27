@@ -14,6 +14,11 @@ from portable_credentials import sanitize
 def portable_settings(source):
     """Return a sanitized copy without expanding API keys."""
     result = sanitize(source, source.get("env") or {})
+    # Do not carry the historical 150K fallback into a new portable install.
+    # The engine derives the threshold from each selected model's context
+    # window.  Users who intentionally choose a lower limit can still add
+    # compactThreshold after installation.
+    result.pop("compactThreshold", None)
     # Build-host network settings, not a recipient's Windows network.
     result.pop("proxy", None)
     result.pop("proxyMode", None)
