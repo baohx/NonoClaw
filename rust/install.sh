@@ -304,8 +304,55 @@ with open(sys.argv[2], "xb") as out:
     fi
 }
 
+# electron-builder downloads its own 7zip toolset on the first packaging run.
+# That extra GitHub request is unnecessary on Linux hosts that already provide
+# 7za, and it can make an otherwise cached Electron build fail on a transient
+# TLS disconnect. Prefer the trusted system binary while retaining
+# electron-builder's download fallback when no system 7zip is installed.
+configure_electron_packaging_tools() {
+    if [[ -n "${ELECTRON_BUILDER_7ZIP_PATH:-}" ]]; then
+        return 0
+    fi
+    local seven_zip
+    seven_zip="$(command -v 7za 2>/dev/null || command -v 7z 2>/dev/null || true)"
+    if [[ -n "$seven_zip" && -x "$seven_zip" ]]; then
+        export ELECTRON_BUILDER_7ZIP_PATH="$seven_zip"
+        echo "  使用系统 7zip：$ELECTRON_BUILDER_7ZIP_PATH"
+    fi
+}
+
+# electron-builder may still need a network artifact on a fresh machine. Retry
+# only errors that look like a transient transport failure. Deterministic
+# packaging errors return immediately and keep their original diagnostics.
+run_electron_builder_with_retry() {
+    local attempts=3 attempt=1 status retry_log
+    retry_log="$(mktemp "${TMPDIR:-/tmp}/nonoclaw-electron-builder.XXXXXX")"
+    while (( attempt <= attempts )); do
+        if ./node_modules/.bin/electron-builder --dir --config electron-builder.yml >"$retry_log" 2>&1; then
+            cat "$retry_log"
+            rm -f "$retry_log"
+            return 0
+        fi
+        status=$?
+        cat "$retry_log"
+        if (( attempt == attempts )) || ! grep -Eqi \
+            'network socket|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|TLS|timed out|disconnected' \
+            "$retry_log"; then
+            rm -f "$retry_log"
+            return "$status"
+        fi
+        echo "  网络下载暂时失败，${attempt}秒后重试（$attempt/$((attempts-1))）" >&2
+        sleep "$attempt"
+        ((attempt++))
+    done
+    rm -f "$retry_log"
+    return 1
+}
+
 if [ "$BUILD_ELECTRON" = true ]; then
     cd "$FRONTEND_DIR"
+
+    configure_electron_packaging_tools
 
     # Stage the freshly built binary for electron-builder extraResources.
     # electron-builder.yml references desktop/bin; works for both profiles.
@@ -318,7 +365,7 @@ if [ "$BUILD_ELECTRON" = true ]; then
     if sandbox_ready "$ELECTRON_OUT/chrome-sandbox"; then
         mv "$ELECTRON_OUT/chrome-sandbox" "$SANDBOX_TMP/previous"
     fi
-    run_step "[5/5] 打包 Electron 桌面端" ./node_modules/.bin/electron-builder --dir --config electron-builder.yml
+    run_step "[5/5] 打包 Electron 桌面端" run_electron_builder_with_retry
     if [ -x "$ELECTRON_OUT/nonoclaw-frontend" ] && [ -x "$ELECTRON_OUT/resources/nonoclaw/bin/nonoclaw" ]; then
         # Freshness guard: electron-builder output must carry the exact
         # binary we just staged. A silent mismatch (partial build, stale
