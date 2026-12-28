@@ -107,10 +107,9 @@ fn parse_log_file_name(file: &str) -> Option<(u64, String, &'static str)> {
         (stem, "request")
     } else if let Some(stem) = file.strip_suffix(".summary.json") {
         (stem, "summary")
-    } else if let Some(stem) = file.strip_suffix(".resp.sse") {
-        (stem, "resp")
     } else {
-        return None;
+        let stem = file.strip_suffix(".resp.sse")?;
+        (stem, "resp")
     };
     let (timestamp, trace) = stem.split_once('-')?;
     if timestamp.is_empty()
@@ -349,7 +348,7 @@ async fn open_log_file(
         })
         .await
         .map_err(|error| io::Error::other(format!("raw-log open task failed: {error}")))??;
-        return Ok(tokio::fs::File::from_std(file));
+        Ok(tokio::fs::File::from_std(file))
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -662,6 +661,7 @@ mod tests {
         addr
     }
 
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn disabled_is_empty_then_enabled_lists_and_serves_known_logs() {
         let _lock = ENV_LOCK
@@ -738,6 +738,7 @@ mod tests {
         assert!(content["content"].as_str().unwrap().contains("hello"));
     }
 
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn rejects_path_traversal_symlinks_and_missing_files() {
         let _lock = ENV_LOCK

@@ -682,10 +682,11 @@ mod unix {
             instance: inst.clone(),
             project: setup.as_ref().map(|_| cwd.to_owned()),
             provider,
-            client: nonoclaw_api::network::RoutedClient::new(|b| b
-                .redirect(reqwest::redirect::Policy::none())
-                .user_agent("NonoClaw-VM")
-                .timeout(Duration::from_secs(130))),
+            client: nonoclaw_api::network::RoutedClient::new(|b| {
+                b.redirect(reqwest::redirect::Policy::none())
+                    .user_agent("NonoClaw-VM")
+                    .timeout(Duration::from_secs(130))
+            }),
             verified: false.into(),
             used: false.into(),
             ancestor: Default::default(),

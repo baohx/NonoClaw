@@ -250,7 +250,9 @@ impl ToolExecutor {
             ));
             // A stale native tool call must not trigger host command hooks.
             if !self.registry.is_native_workspace() {
-                self.hooks.post_tool_use(&call.name, &call.input, false).await;
+                self.hooks
+                    .post_tool_use(&call.name, &call.input, false)
+                    .await;
             }
             return ToolExecutionResult {
                 id: call.id.clone(),
@@ -327,9 +329,12 @@ impl ToolExecutor {
             _ = context.cancel.cancelled() => return cancelled_result(call, metadata, trace),
             result = tool.check_permissions(&call.input, &tool_context) => result,
         };
-        let mut decision = self
-            .gate
-            .decide(&call.name, metadata.read_only, &tool_decision);
+        let mut decision = self.gate.decide_with_destructive(
+            &call.name,
+            metadata.read_only,
+            metadata.destructive,
+            &tool_decision,
+        );
         if let PermissionDecision::Ask { message } = &decision {
             trace.push(trace_record(
                 ToolTraceStage::PermissionRequest,

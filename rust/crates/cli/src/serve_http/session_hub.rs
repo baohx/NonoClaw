@@ -762,7 +762,6 @@ pub(super) fn resume_session(
 /// the frontend expects, with OpenAI-style embedded cache tokens peeled out
 /// of `input_tokens` so `base = input + read + write` counts the true prompt
 /// exactly once (#43/#44). See that helper's docs for the rationale.
-
 #[cfg(test)]
 mod tests {
     use super::*;

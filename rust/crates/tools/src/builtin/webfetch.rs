@@ -149,9 +149,13 @@ impl Tool for WebFetchTool {
             message: format!("read failed: {e}"),
         })?;
         if bytes.len() > MAX_BYTES {
-            // MAX_BYTES may not align on a UTF-8 char boundary.
-            // floor_char_boundary returns the nearest boundary ≤ MAX_BYTES.
-            let boundary = bytes.floor_char_boundary(MAX_BYTES);
+            // MAX_BYTES may not align on a UTF-8 char boundary. Walk back to
+            // the nearest boundary instead of using newer std APIs so the
+            // crate remains compatible with the declared Rust 1.82 MSRV.
+            let mut boundary = MAX_BYTES;
+            while boundary > 0 && !bytes.is_char_boundary(boundary) {
+                boundary -= 1;
+            }
             bytes.truncate(boundary);
         }
 

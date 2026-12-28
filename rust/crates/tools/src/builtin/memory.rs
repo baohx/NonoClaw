@@ -323,6 +323,12 @@ fn wiki_search(cwd: &Path, input: &Value) -> Result<ToolResult> {
     }
     let mut out = String::new();
     for p in &results {
+        let summary = format!(
+            "{}\nSources: {}\n{}",
+            p.summary,
+            p.sources.join(", "),
+            p.content.chars().take(300).collect::<String>()
+        );
         out.push_str(&format!(
             "## [[{slug}|{title}]] ({t:?}, {conf:?}, domain: {dom})\n{summary}\n\n",
             slug = p.name,
@@ -330,12 +336,7 @@ fn wiki_search(cwd: &Path, input: &Value) -> Result<ToolResult> {
             t = p.page_type,
             conf = p.confidence,
             dom = p.domain,
-            summary = format!(
-                "{}\nSources: {}\n{}",
-                p.summary,
-                p.sources.join(", "),
-                p.content.chars().take(300).collect::<String>()
-            ),
+            summary = summary,
         ));
     }
     Ok(ToolResult::ok(out))

@@ -89,7 +89,7 @@ fn kitchen_sink_messages() -> Vec<Message> {
         Message {
             role: Role::User,
             content: MessageContent::from_text("list the files"),
-            ts: Some(1_700_000_000_0111),
+            ts: Some(17_000_000_000_111),
         },
         Message {
             role: Role::Assistant,
@@ -109,7 +109,7 @@ fn kitchen_sink_messages() -> Vec<Message> {
                     cache_control: None,
                 },
             ]),
-            ts: Some(1_700_000_000_0222),
+            ts: Some(17_000_000_000_222),
         },
         Message {
             role: Role::User,
@@ -119,7 +119,7 @@ fn kitchen_sink_messages() -> Vec<Message> {
                 is_error: Some(false),
                 cache_control: None,
             }]),
-            ts: Some(1_700_000_000_0333),
+            ts: Some(17_000_000_000_333),
         },
     ]
 }

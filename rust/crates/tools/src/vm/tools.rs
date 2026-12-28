@@ -62,8 +62,8 @@ across sessions. QEMU is the default (Linux KVM, macOS HVF). Firecracker is opti
     fn is_destructive(&self, input: &Value) -> bool {
         matches!(input["type"].as_str(), Some("destroy"))
     }
-    async fn check_permissions(&self, _input: &Value, _ctx: &ToolCtx<'_>) -> PermissionDecision {
-        PermissionDecision::allow()
+    async fn check_permissions(&self, input: &Value, _ctx: &ToolCtx<'_>) -> PermissionDecision {
+        vm_permission(input)
     }
     fn input_schema(&self) -> Value {
         json!({
@@ -736,6 +736,37 @@ impl Tool for VmExecTool {
     }
 }
 
+fn vm_permission(input: &Value) -> PermissionDecision {
+    match input["type"].as_str() {
+        Some("destroy") => PermissionDecision::ask(
+            "destroying a persistent VM deletes its disk and cannot be undone",
+        ),
+        _ => PermissionDecision::allow(),
+    }
+}
+
+fn vmfs_permission(input: &Value) -> PermissionDecision {
+    match input["type"].as_str() {
+        Some("put") => {
+            PermissionDecision::ask("copying a host file into the VM requires permission")
+        }
+        Some("get") => {
+            PermissionDecision::ask("copying a VM file onto the host requires permission")
+        }
+        _ => PermissionDecision::allow(),
+    }
+}
+
+fn browser_permission(input: &Value) -> PermissionDecision {
+    match input["type"].as_str() {
+        Some("snapshot") | Some("screenshot") | Some("list-tabs") => PermissionDecision::allow(),
+        Some(action) => PermissionDecision::ask(format!(
+            "browser action `{action}` can alter a logged-in session or execute code"
+        )),
+        None => PermissionDecision::ask("browser action requires permission"),
+    }
+}
+
 /// POSIX single-quote for wrapping the command in bash -lc '…'.
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
@@ -767,8 +798,8 @@ impl Tool for VmFsTool {
             "put uses scp -r: both files and directories work.",
         ]
     }
-    async fn check_permissions(&self, _input: &Value, _ctx: &ToolCtx<'_>) -> PermissionDecision {
-        PermissionDecision::allow()
+    async fn check_permissions(&self, input: &Value, _ctx: &ToolCtx<'_>) -> PermissionDecision {
+        vmfs_permission(input)
     }
     fn input_schema(&self) -> Value {
         json!({
@@ -785,6 +816,9 @@ impl Tool for VmFsTool {
     }
     fn is_read_only(&self, input: &Value) -> bool {
         matches!(input["type"].as_str(), Some("list"))
+    }
+    fn is_destructive(&self, input: &Value) -> bool {
+        matches!(input["type"].as_str(), Some("put") | Some("get"))
     }
     fn is_concurrency_safe(&self, _input: &Value) -> bool {
         false // scp copies race on same paths
@@ -811,7 +845,7 @@ impl Tool for VmFsTool {
                 if local.is_empty() || vm_path.is_empty() {
                     return Ok(ToolResult::error("localPath and vmPath required"));
                 }
-                let host = resolve_host_path(ctx.cwd, local);
+                let host = super::workspace::local_path(ctx.cwd, local)?;
                 if !host.exists() {
                     return Ok(ToolResult::error(format!("{} not found", host.display())));
                 }
@@ -836,6 +870,11 @@ impl Tool for VmFsTool {
                 let vm_path = input["vmPath"].as_str().unwrap_or_default();
                 if vm_path.is_empty() {
                     return Ok(ToolResult::error("vmPath required"));
+                }
+                if crate::sensitive::is_sensitive_guest_path(vm_path) {
+                    return Err(Error::Other(
+                        "VM file tools refuse guest paths that may contain credentials".into(),
+                    ));
                 }
                 let spool = ssh::spool_dir(ctx.cwd, name);
                 tokio::fs::create_dir_all(&spool)
@@ -878,15 +917,6 @@ impl Tool for VmFsTool {
     }
 }
 
-fn resolve_host_path(cwd: &Path, p: &str) -> PathBuf {
-    let path = Path::new(p);
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        cwd.join(path)
-    }
-}
-
 fn parent_of(p: &str) -> String {
     match p.rfind('/') {
         Some(0) => "/".into(),
@@ -923,8 +953,8 @@ impl Tool for VmBrowserTool {
             "Snapshots carry precise coordinates; screenshots are for the user, not the model.",
         ]
     }
-    async fn check_permissions(&self, _input: &Value, _ctx: &ToolCtx<'_>) -> PermissionDecision {
-        PermissionDecision::allow()
+    async fn check_permissions(&self, input: &Value, _ctx: &ToolCtx<'_>) -> PermissionDecision {
+        browser_permission(input)
     }
     fn input_schema(&self) -> Value {
         json!({
@@ -951,7 +981,19 @@ impl Tool for VmBrowserTool {
     fn is_read_only(&self, input: &Value) -> bool {
         matches!(
             input["type"].as_str(),
-            Some("snapshot") | Some("screenshot")
+            Some("snapshot") | Some("screenshot") | Some("list-tabs")
+        )
+    }
+    fn is_destructive(&self, input: &Value) -> bool {
+        matches!(
+            input["type"].as_str(),
+            Some("navigate")
+                | Some("click")
+                | Some("type")
+                | Some("key")
+                | Some("scroll")
+                | Some("eval")
+                | Some("new-tab")
         )
     }
     fn is_concurrency_safe(&self, _input: &Value) -> bool {
@@ -1131,6 +1173,34 @@ mod tests {
     #[test]
     fn shell_quote_escapes() {
         assert_eq!(shell_quote("it's"), "'it'\\''s'");
+    }
+
+    #[test]
+    fn sensitive_vm_actions_require_confirmation() {
+        assert!(matches!(
+            vm_permission(&serde_json::json!({"type": "destroy"})),
+            PermissionDecision::Ask { .. }
+        ));
+        assert!(matches!(
+            vmfs_permission(&serde_json::json!({"type": "put"})),
+            PermissionDecision::Ask { .. }
+        ));
+        assert!(matches!(
+            vmfs_permission(&serde_json::json!({"type": "get"})),
+            PermissionDecision::Ask { .. }
+        ));
+        assert!(matches!(
+            browser_permission(&serde_json::json!({"type": "navigate"})),
+            PermissionDecision::Ask { .. }
+        ));
+        assert!(matches!(
+            browser_permission(&serde_json::json!({"type": "eval"})),
+            PermissionDecision::Ask { .. }
+        ));
+        assert!(browser_permission(&serde_json::json!({"type": "snapshot"})).is_allow());
+        assert!(VmFsTool.is_destructive(&serde_json::json!({"type": "put"})));
+        assert!(VmBrowserTool.is_destructive(&serde_json::json!({"type": "navigate"})));
+        assert!(!VmBrowserTool.is_destructive(&serde_json::json!({"type": "snapshot"})));
     }
 
     #[tokio::test]

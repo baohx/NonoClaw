@@ -126,13 +126,7 @@ fn write_plan_artifact(
     md.push_str(&format!("# Plan: graph `{}`\n\n", def.name));
     md.push_str("## Objective\n\nDeclared nodes of this run.\n\n## Steps\n\n");
     for id in def.nodes.keys() {
-        let mark = if completed.contains(id) {
-            "[x]"
-        } else if aborted {
-            "[ ]"
-        } else {
-            "[ ]"
-        };
+        let mark = if completed.contains(id) { "[x]" } else { "[ ]" };
         md.push_str(&format!("- {mark} {id}\n"));
     }
     md.push_str("\n## Execution History\n\n");
@@ -278,7 +272,7 @@ pub async fn run_graph(
         }
         let results = futures::future::join_all(batch_results).await;
 
-        for (node_id, result) in frontier.iter().zip(results.into_iter()) {
+        for (node_id, result) in frontier.iter().zip(results) {
             let node = &def.nodes[node_id];
             let (output, next_nodes, node_aborted) = result?;
             steps += 1;
@@ -658,7 +652,7 @@ fn truncate(s: &str, max: usize) -> String {
         s.to_string()
     } else {
         let mut out: String = s.chars().take(max).collect();
-        out.push_str("…");
+        out.push('…');
         out
     }
 }

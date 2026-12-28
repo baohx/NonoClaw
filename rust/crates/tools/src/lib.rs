@@ -9,8 +9,8 @@ pub mod mcp;
 pub mod mcp_server;
 pub mod memory;
 pub mod permissions;
+pub mod project_identity;
 pub mod registry;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod sandbox;
 pub mod sensitive;
 pub mod session_index;
@@ -28,6 +28,7 @@ pub use mcp::{
     load_config as load_mcp_config, register as register_mcp, McpClient, McpServerConfig,
 };
 pub use permissions::{pattern_matches, wildcard_match, PermissionGate};
+pub use project_identity::{legacy_project_id, project_id, project_storage_dir};
 pub use registry::ToolRegistry;
 pub use task_store::{TaskItem, TaskPatch, TaskStore, TodoItem};
 pub use tool::{

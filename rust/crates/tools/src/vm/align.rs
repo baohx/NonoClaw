@@ -255,9 +255,13 @@ async fn invoke(
     let script = script.replace('\'', "'\\''");
     let mut child = Command::new("ssh")
         .args(["-F", "/dev/null", "-o", "ForwardAgent=no"])
-        .args(ssh::network_args(cwd, inst, &format!(
-            "cd '{root}' && test \"$(pwd -P)\" = '{root}' && exec python3 -I -c '{script}'"
-        )))
+        .args(ssh::network_args(
+            cwd,
+            inst,
+            &format!(
+                "cd '{root}' && test \"$(pwd -P)\" = '{root}' && exec python3 -I -c '{script}'"
+            ),
+        ))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -400,7 +404,7 @@ async fn perform(cwd: &Path, inst: &VmInstance, status: &mut Status, manual: boo
         None => "宿主机无 Git 仓库，保留 VM 历史".into(),
     };
     let deps = invoke(cwd, inst, include_str!("align_deps.py"), json!({}), None).await?;
-    status.message.push_str("；");
+    status.message.push('；');
     status
         .message
         .push_str(deps["message"].as_str().context("依赖检查响应异常")?);
@@ -432,7 +436,7 @@ pub(super) async fn run(cwd: &Path, inst: &VmInstance, manual: bool) -> Status {
     .and_then(|r| r);
     if let Err(error) = result {
         if !status.message.is_empty() {
-            status.message.push_str("；");
+            status.message.push('；');
         }
         status.message.push_str(&format!("{error:#}"));
         tracing::warn!(%error,"VM alignment incomplete");

@@ -37,7 +37,7 @@ pub(super) async fn upload_handler(
     Query(params): Query<HashMap<String, String>>,
     mut multipart: Multipart,
 ) -> Response {
-    if !state.authorized_with_headers(&headers, params.get("token").map(String::as_str)) {
+    if !state.control_authorized(&headers, params.get("token").map(String::as_str)) {
         return upload_error(
             StatusCode::UNAUTHORIZED,
             ErrorCode::Authentication,

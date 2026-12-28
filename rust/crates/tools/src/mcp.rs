@@ -826,7 +826,7 @@ fn host_endpoint(url: &str) -> bool {
     reqwest::Url::parse(url)
         .ok()
         .and_then(|u| u.host_str().map(str::to_owned))
-        .map_or(true, |host| {
+        .is_none_or(|host| {
             let host = host.trim_end_matches('.');
             host == "localhost"
                 || host.ends_with(".localhost")

@@ -163,6 +163,7 @@ fn is_plain_user_prompt(m: &Message) -> bool {
 /// `keep_recent` is the minimum number of messages / turns to keep verbatim
 /// (interpretation depends on `mode`). `max_input_chars` hard-bounds the
 /// summarizer request payload; `max_summary_tokens` caps its output.
+#[allow(clippy::too_many_arguments)]
 pub async fn compact_messages(
     client: &Client,
     model: &str,

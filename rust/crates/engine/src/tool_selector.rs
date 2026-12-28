@@ -106,6 +106,7 @@ fn score_entry(tokens: &[String], entry: &ToolSearchEntry) -> i32 {
 /// - when no MCP tool has any relevance signal, the configured fallback is
 ///   applied (`none`, explicit safe allowlist, or legacy `all`);
 /// - disabling MCP auto-selection preserves the legacy all-MCP behavior.
+#[allow(clippy::too_many_arguments)]
 pub fn select_visible_tools(
     user_text: &str,
     all_entries: &[ToolSearchEntry],

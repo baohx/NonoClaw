@@ -20,15 +20,7 @@ pub fn ensure_key(_cwd: &Path, _name: &str) -> Result<(), String> {
         return Ok(());
     }
     let out = std::process::Command::new("ssh-keygen")
-        .args([
-            "-t",
-            "ed25519",
-            "-N",
-            "",
-            "-C",
-            &format!("nonoclaw-vm-global"),
-            "-f",
-        ])
+        .args(["-t", "ed25519", "-N", "", "-C", "nonoclaw-vm-global", "-f"])
         .arg(&key)
         .output()
         .map_err(|e| format!("ssh-keygen missing: {e}"))?;

@@ -13,8 +13,8 @@
 //! The profile grants read+execute everywhere and denies writes outside the
 //! workspace (workspace-write) or everywhere (read-only).
 //!
-//! This module is Linux/macOS-only. On unsupported platforms [`probe`]
-//! returns `false` and the caller falls back to approval-only gating.
+//! On unsupported platforms [`probe`] returns `false`; permission handling
+//! must fail closed rather than running an unrestricted host shell.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -61,13 +61,23 @@ mod imp {
     /// Whether the running kernel supports Landlock. Cached after the first
     /// call. Safe to call from the parent process: it only creates a ruleset
     /// descriptor, it never restricts the current thread.
-    pub fn probe() -> bool {
-        *SUPPORTED.get_or_init(|| {
+    pub fn probe(mode: SandboxMode) -> bool {
+        let filesystem = *SUPPORTED.get_or_init(|| {
             Ruleset::default()
-                .handle_access(AccessFs::from_read(TARGET_ABI))
+                .handle_access(AccessFs::from_all(TARGET_ABI))
                 .and_then(|ruleset| ruleset.create())
                 .is_ok()
-        })
+        });
+        if !filesystem {
+            return false;
+        }
+        if matches!(mode, SandboxMode::ReadOnly | SandboxMode::Strict) {
+            return Ruleset::default()
+                .handle_access(AccessNet::BindTcp | AccessNet::ConnectTcp)
+                .and_then(|ruleset| ruleset.create())
+                .is_ok();
+        }
+        true
     }
 
     /// Install a Landlock ruleset in the *current* thread, then return. Must
@@ -157,7 +167,7 @@ mod imp {
     static SUPPORTED: OnceLock<bool> = OnceLock::new();
 
     /// Whether `sandbox-exec` is available on this system. Cached.
-    pub fn probe() -> bool {
+    pub fn probe(_mode: SandboxMode) -> bool {
         *SUPPORTED.get_or_init(|| {
             std::process::Command::new("sandbox-exec")
                 .arg("--help")
@@ -299,7 +309,7 @@ pub use imp::{cleanup, probe, wrap_argv};
 mod imp {
     use super::*;
 
-    pub fn probe() -> bool {
+    pub fn probe(_mode: SandboxMode) -> bool {
         false
     }
 }
@@ -310,9 +320,9 @@ mod tests {
 
     #[test]
     fn probe_returns_a_bool_without_restricting() {
-        // probe() must not panic on any platform and must not restrict the
+        // A probe must not panic on any platform and must not restrict the
         // current thread (it only creates a ruleset fd / probes a binary).
-        let _ = probe();
+        let _ = probe(SandboxMode::WorkspaceWrite);
     }
 
     #[test]
@@ -329,7 +339,7 @@ mod tests {
         use std::os::unix::process::CommandExt;
         use std::process::Command;
 
-        if !probe() {
+        if !probe(SandboxMode::ReadOnly) {
             eprintln!("skipping: Landlock not supported on this kernel");
             return;
         }
@@ -364,7 +374,7 @@ mod tests {
         use std::os::unix::process::CommandExt;
         use std::process::Command;
 
-        if !probe() {
+        if !probe(SandboxMode::Strict) {
             eprintln!("skipping: Landlock not supported on this kernel");
             return;
         }
@@ -408,7 +418,7 @@ mod tests {
         use std::os::unix::process::CommandExt;
         use std::process::Command;
 
-        if !probe() {
+        if !probe(SandboxMode::ReadOnly) {
             eprintln!("skipping: Landlock not supported on this kernel");
             return;
         }
@@ -493,7 +503,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn read_only_seatbelt_denies_writes_outside_workspace() {
-        if !probe() {
+        if !probe(SandboxMode::ReadOnly) {
             eprintln!("skipping: sandbox-exec not available");
             return;
         }
@@ -529,7 +539,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn workspace_write_seatbelt_allows_writes_inside_workspace() {
-        if !probe() {
+        if !probe(SandboxMode::WorkspaceWrite) {
             eprintln!("skipping: sandbox-exec not available");
             return;
         }

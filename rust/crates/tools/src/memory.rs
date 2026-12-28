@@ -163,9 +163,9 @@ impl Fact {
 
     /// Parse a fact from markdown content supplied by a VM workspace.
     pub fn from_markdown(raw: &str) -> Option<Self> {
-        let body = strip_frontmatter(&raw);
+        let body = strip_frontmatter(raw);
         // Parse frontmatter as Fact (serde_yaml)
-        let fm_text = extract_frontmatter_raw(&raw)?;
+        let fm_text = extract_frontmatter_raw(raw)?;
         let mut fact: Fact = serde_yaml::from_str(&fm_text).ok()?;
         fact.content = body;
         Some(fact)
@@ -234,9 +234,27 @@ pub enum BeadStatus {
 impl Bead {
     /// Write this bead to `memory/beads/{id}.md`.
     pub fn save(&self, cwd: &Path) -> std::io::Result<()> {
+        validate_bead_id(&self.id)?;
+        let root = cwd.canonicalize()?;
         let dir = cwd.join(".nonoclaw/memory/beads");
         std::fs::create_dir_all(&dir)?;
+        let dir = dir.canonicalize()?;
+        if !dir.starts_with(&root) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "bead directory escapes the current project",
+            ));
+        }
         let path = dir.join(format!("{}.md", self.id));
+        if std::fs::symlink_metadata(&path)
+            .map(|metadata| metadata.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing to overwrite a bead symlink",
+            ));
+        }
         let mut out = String::new();
         let fm = serde_yaml::to_string(&serde_json::to_value(self).unwrap_or_default())
             .unwrap_or_default();
@@ -258,12 +276,27 @@ impl Bead {
 
     /// Parse a bead from markdown content supplied by a VM workspace.
     pub fn from_markdown(raw: &str) -> Option<Self> {
-        let body = strip_frontmatter(&raw);
-        let fm_text = extract_frontmatter_raw(&raw)?;
+        let body = strip_frontmatter(raw);
+        let fm_text = extract_frontmatter_raw(raw)?;
         let mut bead: Bead = serde_yaml::from_str(&fm_text).ok()?;
         bead.content = body;
         Some(bead)
     }
+}
+
+fn validate_bead_id(id: &str) -> std::io::Result<()> {
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "bead id must contain only ASCII letters, digits, '_' or '-'",
+        ));
+    }
+    Ok(())
 }
 
 // ── File I/O ────────────────────────────────────────────────────────────────
@@ -1165,6 +1198,47 @@ mod tests {
         let loaded = load_beads(&tmp);
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].title, "Fix timeout");
+    }
+
+    #[test]
+    fn bead_save_rejects_path_traversal_ids() {
+        let tmp = test_dir();
+        let bead = Bead {
+            id: "../../outside".into(),
+            title: "Rejected".into(),
+            status: BeadStatus::InProgress,
+            priority: 1,
+            created: String::new(),
+            updated: String::new(),
+            session: String::new(),
+            content: "must not escape the bead directory".into(),
+        };
+        assert!(bead.save(&tmp).is_err());
+        assert!(!tmp.join("outside.md").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bead_save_rejects_symlink_targets() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = test_dir();
+        let outside = test_dir();
+        let beads = tmp.join(".nonoclaw/memory/beads");
+        std::fs::create_dir_all(&beads).unwrap();
+        symlink(outside.join("target.md"), beads.join("safe-id.md")).unwrap();
+        let bead = Bead {
+            id: "safe-id".into(),
+            title: "Rejected".into(),
+            status: BeadStatus::InProgress,
+            priority: 1,
+            created: String::new(),
+            updated: String::new(),
+            session: String::new(),
+            content: "must not follow a symlink".into(),
+        };
+        assert!(bead.save(&tmp).is_err());
+        assert!(!outside.join("target.md").exists());
     }
 
     #[test]

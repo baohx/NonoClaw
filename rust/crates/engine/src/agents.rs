@@ -252,18 +252,16 @@ pub(crate) enum SubagentModelRouting {
     Fallback { model: String, reason: &'static str },
 }
 
+type SubagentClientFactory = std::sync::Arc<
+    dyn Fn(&str) -> nonoclaw_core::Result<std::sync::Arc<nonoclaw_api::Client>> + Send + Sync,
+>;
+
 /// Resolve a profile's `model`/`reasoning_effort` overrides against the
 /// parent's engine options and the subagent client factory.
 pub(crate) fn resolve_subagent_model(
     profile: Option<&AgentProfile>,
     parent_model: &str,
-    factory: Option<
-        &std::sync::Arc<
-            dyn Fn(&str) -> nonoclaw_core::Result<std::sync::Arc<nonoclaw_api::Client>>
-                + Send
-                + Sync,
-        >,
-    >,
+    factory: Option<&SubagentClientFactory>,
 ) -> SubagentModelRouting {
     let Some(model) = profile
         .and_then(|p| p.model.as_deref())
