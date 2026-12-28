@@ -264,7 +264,9 @@ fn create_instance(cwd: &Path, name: &str, image: Option<String>) -> Result<(Pat
     super::project::allow_create(cwd).map_err(|e| Error::Other(e.to_string()))?;
     let settings = settings_for(cwd);
     let backend = pick_backend(&settings);
-    let slot = next_slot(cwd);
+    let slot = next_slot(cwd).ok_or_else(|| {
+        Error::Other("VM 地址池已满（最多 250 个实例），请先停止并清理不用的 VM".into())
+    })?;
     let dir = instance_dir(cwd, name);
     if dir.join("rootfs.img").exists() || dir.join("state.json").exists() {
         return Err(Error::Other(format!(

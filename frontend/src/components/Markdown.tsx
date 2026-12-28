@@ -7,6 +7,8 @@ import rehypeKatex from "rehype-katex";
 import React, { useEffect, useRef } from "react";
 import type { ComponentPropsWithoutRef, ReactNode } from "react";
 import { fixCjkFlanking, stripZwsp } from "../markdown-flanking";
+import mermaid from "mermaid";
+import * as echarts from "echarts";
 
 interface Props {
   content: string;
@@ -45,12 +47,6 @@ function MermaidBlock({ source }: { source: string }) {
     setFailed(false);
     el.replaceChildren();
 
-    const win = window as any;
-    if (!win.mermaid) {
-      setFailed(true);
-      return;
-    }
-
     const node = document.createElement("div");
     node.className = "mermaid";
     node.id = `mermaid-${Math.random().toString(36).slice(2, 9)}`;
@@ -60,13 +56,13 @@ function MermaidBlock({ source }: { source: string }) {
 
     const render = async () => {
       try {
-        win.mermaid.initialize({
+        mermaid.initialize({
           startOnLoad: false,
           theme: theme === "dark" ? "dark" : "neutral",
           securityLevel: "strict",
           htmlLabels: false,
         });
-        await win.mermaid.run({ nodes: [node], suppressErrors: true });
+        await mermaid.run({ nodes: [node], suppressErrors: true });
         if (!disposed) hardenRenderedDiagram(el);
       } catch {
         if (!disposed) {
@@ -125,8 +121,6 @@ function EChartsBlock({ source }: { source: string }) {
     let observer: ResizeObserver | null = null;
     let frame = 0;
     let disposed = false;
-    let retried = false;
-    let retryTimer = 0;
 
     const dispose = () => {
       if (frame) cancelAnimationFrame(frame);
@@ -146,18 +140,10 @@ function EChartsBlock({ source }: { source: string }) {
     };
     const initialize = (isRetry: boolean) => {
       if (disposed || chart) return;
-      const win = window as any;
-      if (!win.echarts) {
-        if (isRetry) {
-          setStatus("chart unavailable");
-          setError("ECharts library is unavailable");
-        }
-        return;
-      }
       try {
         const option = JSON.parse(source);
         if (!option || typeof option !== "object") throw new Error("Chart Source must be a JSON object or array");
-        chart = win.echarts.init(el);
+        chart = echarts.init(el);
         chart.setOption(option);
         if (typeof ResizeObserver !== "undefined") {
           observer = new ResizeObserver(scheduleResize);
@@ -172,23 +158,11 @@ function EChartsBlock({ source }: { source: string }) {
         setError(reason instanceof Error ? reason.message : "ECharts rejected the option");
       }
     };
-    const retryOnce = () => {
-      if (retried || disposed || chart) return;
-      retried = true;
-      initialize(true);
-    };
-
     setStatus("pending");
     setError("");
     initialize(false);
-    if (!chart) {
-      window.addEventListener("echarts-ready", retryOnce, { once: true });
-      retryTimer = window.setTimeout(retryOnce, 250);
-    }
     return () => {
       disposed = true;
-      window.removeEventListener("echarts-ready", retryOnce);
-      if (retryTimer) window.clearTimeout(retryTimer);
       dispose();
     };
   }, [source]);

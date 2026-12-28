@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::{Form, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::Response;
 use nonoclaw_core::{AppError, ErrorCode};
 use serde::Deserialize;
@@ -27,10 +27,11 @@ pub(super) struct DownloadRequest {
 
 pub(super) async fn download_handler(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Form(request): Form<DownloadRequest>,
 ) -> Response {
     // This check intentionally precedes every operation involving request.path.
-    if !state.download_authorized(request.token.as_deref()) {
+    if !state.authorized_with_headers(&headers, request.token.as_deref()) {
         return download_error(
             StatusCode::UNAUTHORIZED,
             ErrorCode::Authentication,
@@ -276,11 +277,12 @@ mod tests {
             None,
             None,
         ));
-        let state = super::super::connection::upload_exploration_state(
+        let mut state = super::super::connection::upload_exploration_state(
             root.path().to_path_buf(),
             config,
             root.path().join("uploads"),
         );
+        Arc::get_mut(&mut state).unwrap().require_auth_for_test();
         let app = Router::new()
             .route("/api/download", post(download_handler))
             .with_state(state);
@@ -302,7 +304,11 @@ mod tests {
 
         let response = client
             .post(format!("http://{address}/api/download"))
-            .form(&[("token", "exploration-token"), ("path", "artifact.bin")])
+            .header(
+                header::COOKIE,
+                "nonoclaw_local_ticket=exploration-local-ticket",
+            )
+            .form(&[("path", "artifact.bin")])
             .send()
             .await
             .unwrap();

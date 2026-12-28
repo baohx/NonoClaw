@@ -135,6 +135,11 @@ pub(super) struct AppState {
 }
 
 impl AppState {
+    #[cfg(test)]
+    pub(super) fn require_auth_for_test(&mut self) {
+        self.require_auth = true;
+    }
+
     pub(super) fn project(&self) -> Arc<super::project_context::ProjectContext> {
         self.projects.snapshot()
     }
@@ -162,10 +167,6 @@ impl AppState {
                 .is_some_and(|token| constant_time_token_eq(&self.auth_token, token))
             || cookie_token(headers, LOCAL_AUTH_COOKIE)
                 .is_some_and(|token| constant_time_token_eq(&self.local_ws_ticket, token))
-    }
-
-    pub(super) fn download_authorized(&self, supplied_token: Option<&str>) -> bool {
-        supplied_token.is_some_and(|token| constant_time_token_eq(&self.auth_token, token))
     }
 
     /// Authenticate a state-changing REST control endpoint. Unlike legacy

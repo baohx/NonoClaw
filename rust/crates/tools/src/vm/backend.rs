@@ -528,15 +528,12 @@ fn copy_instance_files(source: &Path, target: &Path) -> std::io::Result<()> {
 }
 
 /// Reserve the next free slot (1..=250) not used by any existing instance.
-pub fn next_slot(cwd: &Path) -> u16 {
+/// Returning an error is intentionally required once the address plan is full.
+/// Reusing slot 1 would alias guest IPs, TAP devices and MAC addresses.
+pub fn next_slot(cwd: &Path) -> Option<u16> {
     let used: std::collections::HashSet<u16> =
         scan_instances(cwd).into_iter().map(|i| i.slot).collect();
-    for s in 1..=250 {
-        if !used.contains(&s) {
-            return s;
-        }
-    }
-    1
+    (1..=250).find(|&s| !used.contains(&s))
 }
 
 /// Pick a free host TCP port (bind 0, read port, drop).

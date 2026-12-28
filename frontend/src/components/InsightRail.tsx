@@ -623,7 +623,7 @@ function ModelsSection({ open, onToggle, send }: { open: boolean; onToggle: () =
       headerExtra={
         <button
           className="models-probe-btn"
-          title="对所有模型发最小探测请求（~8 tokens/个），测连通性与延迟"
+          title="对所有模型发送一次最多 256 输出 token 的探测请求，测连通性与延迟"
           disabled={checking}
           onClick={(e) => {
             e.stopPropagation();

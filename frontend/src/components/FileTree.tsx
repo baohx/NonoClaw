@@ -86,21 +86,17 @@ export default function FileTree({ root, native, entries, onOpen, onRefresh, col
 
   const download = useCallback((entry: FileEntry) => {
     if (entry.is_dir) return;
-    // Remote launches already hold the explicit QR token in their URL and no
-    // longer receive it back in Info frames. Local launches use the separate
-    // token kept only in memory after HttpOnly-ticket authentication.
+    // Remote launches carry the QR token in the URL. Local launches use the
+    // HttpOnly bootstrap cookie, so the form may omit a token entirely.
     const token = getBrowserAccessToken(window.location.search) || getMobileAccessToken();
-    if (!token) {
-      window.alert("Download requires an active access token.");
-      closeMenu();
-      return;
-    }
     const form = document.createElement("form");
     form.method = "POST";
     form.action = "/api/download";
     form.target = "nonoclaw-download-target";
     form.hidden = true;
-    for (const [name, value] of [["token", token], ["path", entry.path]]) {
+    const fields: Array<[string, string]> = [["path", entry.path]];
+    if (token) fields.unshift(["token", token]);
+    for (const [name, value] of fields) {
       const input = document.createElement("input");
       input.type = "hidden";
       input.name = name;

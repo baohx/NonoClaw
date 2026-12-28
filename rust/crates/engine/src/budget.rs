@@ -210,6 +210,79 @@ impl ContextBudget {
     pub fn chars(tokens: usize, chars_per_token: usize) -> usize {
         tokens.saturating_mul(chars_per_token.max(1))
     }
+
+    /// Keep the sum of all independent context partitions below the model's
+    /// usable window. The old resolver capped compaction, but allowed the
+    /// partition caps themselves to sum past the window. Scale all partitions
+    /// proportionally so the limits remain internally consistent.
+    pub fn fit_within_context_window(
+        self,
+        context_window: Option<usize>,
+        output_tokens: u32,
+    ) -> Self {
+        let mut fit = self.fit_memory_partitions();
+        let Some(window) = context_window else {
+            return fit;
+        };
+        let available = window
+            .saturating_sub(output_tokens as usize)
+            .saturating_sub(crate::settings::COMPACT_SAFETY_MARGIN);
+        let total = fit.total_tokens();
+        if total <= available || total == 0 {
+            return fit;
+        }
+        let scale = available as u128;
+        let total = total as u128;
+        macro_rules! scale {
+            ($field:ident) => {
+                fit.$field = ((fit.$field as u128 * scale) / total) as usize;
+            };
+        }
+        scale!(system_prompt_tokens);
+        scale!(tool_schema_tokens);
+        scale!(skill_index_tokens);
+        scale!(project_rules_tokens);
+        scale!(memory_tokens);
+        scale!(memory_beads_tokens);
+        scale!(memory_facts_tokens);
+        scale!(memory_wiki_tokens);
+        scale!(memory_index_tokens);
+        scale!(git_tokens);
+        scale!(single_tool_result_tokens);
+        scale!(history_tokens);
+        scale!(attachment_tokens);
+        fit
+    }
+
+    fn fit_memory_partitions(mut self) -> Self {
+        let total = self
+            .memory_beads_tokens
+            .saturating_add(self.memory_facts_tokens)
+            .saturating_add(self.memory_wiki_tokens)
+            .saturating_add(self.memory_index_tokens);
+        if total <= self.memory_tokens || total == 0 {
+            return self;
+        }
+        let cap = self.memory_tokens as u128;
+        let total = total as u128;
+        self.memory_beads_tokens = (self.memory_beads_tokens as u128 * cap / total) as usize;
+        self.memory_facts_tokens = (self.memory_facts_tokens as u128 * cap / total) as usize;
+        self.memory_wiki_tokens = (self.memory_wiki_tokens as u128 * cap / total) as usize;
+        self.memory_index_tokens = (self.memory_index_tokens as u128 * cap / total) as usize;
+        self
+    }
+
+    pub fn total_tokens(self) -> usize {
+        self.system_prompt_tokens
+            .saturating_add(self.tool_schema_tokens)
+            .saturating_add(self.skill_index_tokens)
+            .saturating_add(self.project_rules_tokens)
+            .saturating_add(self.memory_tokens)
+            .saturating_add(self.git_tokens)
+            .saturating_add(self.single_tool_result_tokens)
+            .saturating_add(self.history_tokens)
+            .saturating_add(self.attachment_tokens)
+    }
 }
 
 impl Default for ContextBudget {
@@ -258,5 +331,33 @@ mod tests {
             ContextBudget::ultra().memory_beads_tokens
         );
         assert_eq!(resolved.memory_tokens, ContextBudget::ultra().memory_tokens);
+    }
+
+    #[test]
+    fn context_budget_fits_inside_model_window() {
+        let fitted = ContextBudget::standard().fit_within_context_window(Some(1_000_000), 8_192);
+        assert!(fitted.total_tokens() <= 1_000_000 - 8_192 - 2_048);
+        assert!(fitted.history_tokens < ContextBudget::standard().history_tokens);
+    }
+
+    #[test]
+    fn memory_subpartitions_never_exceed_memory_cap() {
+        let overlay = ContextBudgetSettings {
+            memory_tokens: Some(100),
+            memory_beads_tokens: Some(100),
+            memory_facts_tokens: Some(100),
+            memory_wiki_tokens: Some(100),
+            memory_index_tokens: Some(100),
+            ..Default::default()
+        };
+        let fitted = ContextBudget::resolve(TokenMode::Standard, Some(&overlay), None)
+            .fit_within_context_window(None, 8_192);
+        assert!(
+            fitted.memory_beads_tokens
+                + fitted.memory_facts_tokens
+                + fitted.memory_wiki_tokens
+                + fitted.memory_index_tokens
+                <= fitted.memory_tokens
+        );
     }
 }

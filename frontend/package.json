@@ -29,8 +29,10 @@
   },
   "dependencies": {
     "@novnc/novnc": "^1.7.0",
+    "echarts": "^6.1.0",
     "html2canvas": "1.4.1",
     "katex": "^0.19.1",
+    "mermaid": "^11.17.2",
     "qrcode": "^1.5.4",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
@@ -42,15 +44,15 @@
     "zustand": "^4.5.5"
   },
   "devDependencies": {
+    "@types/qrcode": "^1.5.6",
     "@types/react": "^18.3.12",
     "@types/react-dom": "^18.3.1",
     "@vitejs/plugin-react": "^4.3.4",
     "electron": "45.8.0",
     "electron-builder": "^26.18.0",
+    "rimraf": "file:desktop/temp-cleanup",
     "typescript": "~5.6.2",
-    "vite": "^6.0.0",
-    "@types/qrcode": "^1.5.6",
-    "rimraf": "file:desktop/temp-cleanup"
+    "vite": "^6.0.0"
   },
   "allowScripts": {
     "esbuild": true,
