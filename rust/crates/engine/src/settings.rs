@@ -1627,7 +1627,8 @@ impl ResolvedConfig {
             token_mode,
             self.settings.context_budget.as_ref(),
             self.settings.skill_index_max_tokens,
-        );
+        )
+        .fit_within_context_window(context_window, max_tokens);
         let (prompt_profile, core_tools, selection_limit, skill_disclosure) =
             profile_options(&self.settings, token_mode, prompt_profile);
         let mut options = EngineOptions {

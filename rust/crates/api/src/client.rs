@@ -2479,10 +2479,10 @@ impl RawApiLogger {
         if std::fs::create_dir_all(&dir).is_err() {
             return None;
         }
-        // Gate ④ (retention): raw payloads are secrets; prune once per
-        // process so old files do not accumulate forever.
-        static PRUNE: std::sync::Once = std::sync::Once::new();
-        PRUNE.call_once(|| prune_raw_api_logs(&dir));
+        // Gate ④ (retention): raw payloads are secrets. Prune on every new
+        // request so a long-running desktop process cannot outlive the
+        // retention window without cleanup.
+        prune_raw_api_logs(&dir);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

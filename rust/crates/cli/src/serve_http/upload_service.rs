@@ -525,6 +525,10 @@ mod tests {
                 .unwrap();
             let response = client
                 .post(&upload_url)
+                .header(
+                    reqwest::header::COOKIE,
+                    "nonoclaw_local_ticket=exploration-local-ticket",
+                )
                 .multipart(Form::new().part("file", part))
                 .send()
                 .await
