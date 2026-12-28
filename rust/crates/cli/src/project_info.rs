@@ -341,8 +341,38 @@ pub async fn gather(
     } else {
         None
     };
+    // Facts and beads are independent read-only VM queries. Run them in
+    // parallel so the initial Insight payload pays one SSH round-trip window
+    // instead of two. Host-backed projects keep the existing synchronous path.
+    let (facts_result, beads_result) = if native_memory {
+        tokio::join!(
+            nonoclaw_tools::vm::project::native_memory_files(cwd, "facts"),
+            nonoclaw_tools::vm::project::native_memory_files(cwd, "beads"),
+        )
+    } else {
+        (
+            Ok(nonoclaw_tools::memory::load_facts(cwd)
+                .into_iter()
+                .map(|fact| {
+                    let path = cwd
+                        .join(".nonoclaw/memory/facts")
+                        .join(format!("{}.md", fact.name));
+                    (path.to_string_lossy().into_owned(), String::new())
+                })
+                .collect::<Vec<_>>()),
+            Ok(nonoclaw_tools::memory::load_beads(cwd)
+                .into_iter()
+                .map(|bead| {
+                    let path = cwd
+                        .join(".nonoclaw/memory/beads")
+                        .join(format!("{}.md", bead.id));
+                    (path.to_string_lossy().into_owned(), String::new())
+                })
+                .collect::<Vec<_>>()),
+        )
+    };
     let mut facts = if native_memory {
-        match nonoclaw_tools::vm::project::native_memory_files(cwd, "facts").await {
+        match facts_result {
             Ok(files) => files
                 .into_iter()
                 .filter_map(|(_, content)| nonoclaw_tools::memory::Fact::from_markdown(&content))
@@ -380,7 +410,7 @@ pub async fn gather(
         })
         .collect();
     let bead_files = if native_memory {
-        match nonoclaw_tools::vm::project::native_memory_files(cwd, "beads").await {
+        match beads_result {
             Ok(files) => files
                 .into_iter()
                 .filter_map(|(_, content)| nonoclaw_tools::memory::Bead::from_markdown(&content))

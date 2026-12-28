@@ -301,7 +301,9 @@ pub async fn native_files(
     limit: usize,
 ) -> Result<String> {
     ensure!(is_native(cwd), "requires a native workspace");
-    let (inst, _guard) = super::workspace::prepare(cwd, "default", true).await?;
+    // Native workspaces have no host↔guest sync baseline. Read-only VM
+    // queries must not wait behind an isolated-workspace transfer lock.
+    let (inst, _guard) = super::workspace::prepare(cwd, "default", false).await?;
     let args = serde_json::to_string(&(
         super::workspace::workspace_root(cwd),
         target,
@@ -349,7 +351,7 @@ pub async fn native_open_file(cwd: &Path, target: &str) -> Result<()> {
         safe && !relative.is_empty(),
         "invalid native workspace path"
     );
-    let (inst, _guard) = super::workspace::prepare(cwd, "default", true).await?;
+    let (inst, _guard) = super::workspace::prepare(cwd, "default", false).await?;
     let root = guest_root;
     let quote = |value: &str| value.replace('\'', "'\\''");
     // Native VM contents are authoritative. A missing file is reported to the
@@ -376,7 +378,7 @@ pub async fn native_memory_files(cwd: &Path, kind: &str) -> Result<Vec<(String, 
         matches!(kind, "facts" | "beads"),
         "invalid native memory kind"
     );
-    let (inst, _guard) = super::workspace::prepare(cwd, "default", true).await?;
+    let (inst, _guard) = super::workspace::prepare(cwd, "default", false).await?;
     let root = format!(
         "{}/.nonoclaw/memory/{kind}",
         super::workspace::workspace_root(cwd)

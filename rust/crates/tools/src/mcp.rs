@@ -158,12 +158,18 @@ impl McpClient {
             }
         } else {
             let mut command = Command::new(expand_placeholders(&cfg.command));
-            let expanded_args: Vec<String> =
+            let mut expanded_args: Vec<String> =
                 cfg.args.iter().map(|a| expand_placeholders(a)).collect();
+            let expanded_env: std::collections::HashMap<String, String> = cfg
+                .env
+                .iter()
+                .map(|(k, v)| (k.clone(), expand_placeholders(v)))
+                .collect();
+            rewrite_conflicting_docker_port(server_name, &mut expanded_args);
             command.args(&expanded_args);
             nonoclaw_api::network::configure_command(&mut command);
-            for (k, v) in &cfg.env {
-                command.env(k, expand_placeholders(v));
+            for (k, v) in &expanded_env {
+                command.env(k, v);
             }
             command
                 .stdin(Stdio::piped())
@@ -617,6 +623,57 @@ impl McpClient {
             });
         };
         Ok(message)
+    }
+}
+
+/// Avoid making the whole MCP registry fail when the GitHub OAuth callback's
+/// preferred host port is already occupied. The callback server still listens
+/// on the container's internal port, while Docker maps an available loopback
+/// port on the host. This is intentionally limited to the explicit `-p
+/// 127.0.0.1:<host>:<container>` form so unrelated MCP commands are untouched.
+fn rewrite_conflicting_docker_port(server_name: &str, args: &mut [String]) {
+    if server_name != "github" || args.len() < 2 {
+        return;
+    }
+    for index in 0..args.len().saturating_sub(1) {
+        if args[index] != "-p" && args[index] != "--publish" {
+            continue;
+        }
+        let mapping = &mut args[index + 1];
+        let Some(rest) = mapping.strip_prefix("127.0.0.1:") else {
+            continue;
+        };
+        let Some((host, container)) = rest.split_once(':') else {
+            continue;
+        };
+        if host != "8085" || container != "8085" {
+            continue;
+        }
+        let preferred = host.parse::<u16>().ok();
+        let occupied =
+            preferred.is_some_and(|port| std::net::TcpListener::bind(("127.0.0.1", port)).is_err());
+        if !occupied {
+            return;
+        }
+        let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", 0)) else {
+            tracing::warn!(
+                "GitHub MCP callback port 8085 is occupied and no fallback port is available"
+            );
+            return;
+        };
+        let Ok(port) = listener.local_addr().map(|address| address.port()) else {
+            return;
+        };
+        drop(listener);
+        // The callback server listens on 8085 inside the container. Only the
+        // host side needs to move, so the container's callback environment
+        // remains stable.
+        *mapping = format!("127.0.0.1:{port}:8085");
+        tracing::warn!(
+            port,
+            "GitHub MCP callback port 8085 is occupied; using an available host port"
+        );
+        return;
     }
 }
 
