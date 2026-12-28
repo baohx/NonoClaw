@@ -79,23 +79,25 @@ impl ProjectService {
     ) -> ProjectInfo {
         let started = std::time::Instant::now();
         let _refresh = self.refresh_gate.lock().await;
-        // A provider outage must not hold the first screen hostage. The
-        // regular refresh path keeps its longer budget, while the initial
-        // snapshot uses a short best-effort window and can be refreshed later.
-        let balances = self
-            .fetch_balances_with_timeout(project.config(), Some(std::time::Duration::from_secs(3)))
-            .await;
-        let info = self
-            .gather_with(
+        // A provider outage must not hold the first screen hostage. Run the
+        // short best-effort balance lookup beside the local/VM project scan.
+        // The scan never depends on billing data, so serializing these two
+        // operations only adds their latencies to the first screen.
+        let config = project.config();
+        let mut on_update = |_report: nonoclaw_engine::RuntimeProbeReport| {};
+        let (balances, mut info) = tokio::join!(
+            self.fetch_balances_with_timeout(config, Some(std::time::Duration::from_secs(3)),),
+            self.gather_with(
                 &project,
                 model,
-                project.config(),
+                config,
                 false,
                 None,
-                &mut |_| {},
-                balances,
-            )
-            .await;
+                &mut on_update,
+                Vec::new(),
+            ),
+        );
+        info.provider_balances = balances;
         tracing::info!(
             elapsed_ms = started.elapsed().as_millis() as u64,
             project = %project.cwd().display(),

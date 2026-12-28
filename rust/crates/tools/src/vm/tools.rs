@@ -188,7 +188,19 @@ across sessions. QEMU is the default (Linux KVM, macOS HVF). Firecracker is opti
                 let inst = load_instance(cwd, &name)
                     .ok_or_else(|| Error::Other(format!("no VM instance named '{name}'")))?;
                 if guest_running_for_project(cwd, &inst) {
-                    setup_workspace(cwd, &inst).await?;
+                    let setup_needed = workspace_setup_needed(cwd);
+                    if setup_needed {
+                        setup_workspace(cwd, &inst).await?;
+                    } else if browser_webgl_setup_needed(cwd, &inst) {
+                        ensure_browser_webgl(cwd, &inst).await;
+                    }
+                    // Explicit starts are also the recovery point for the
+                    // optional GitHub credential bridge. Keep that bridge
+                    // refresh on this operator action while ordinary reads
+                    // stay free of repeated setup SSH calls.
+                    if !setup_needed {
+                        super::github::ensure(cwd, &inst).await;
+                    }
                     return Ok(ToolResult::ok(format!("'{name}' already running")));
                 }
                 retire_guest(cwd, &inst).await?;
@@ -426,7 +438,12 @@ sed -i 's/--disable-gpu/--ignore-gpu-blocklist --enable-unsafe-swiftshader --use
 systemctl daemon-reload
 systemctl restart chromium-cdp.service
 "#;
-    let _ = ssh::exec(cwd, inst, SCRIPT, 20).await;
+    if matches!(ssh::exec(cwd, inst, SCRIPT, 20).await, Ok((0, _))) {
+        let marker = instance_dir(cwd, &inst.name).join("browser-webgl.ready");
+        if let Err(error) = std::fs::write(marker, format!("{}\n", inst.image)) {
+            tracing::warn!(%error, "could not persist VM WebGL setup marker");
+        }
+    }
 }
 
 pub async fn release_project_vms(cwd: &Path, force: bool) -> anyhow::Result<()> {
@@ -574,7 +591,18 @@ async fn ensure_locked(cwd: &Path, name: &str, image: Option<String>) -> Result<
         }
     };
     if guest_running_for_project(cwd, &inst) {
-        setup_workspace(cwd, &inst).await?;
+        // A running VM has already completed setup during start/prewarm. File
+        // reads and project snapshots call `ensure` frequently, so repeating
+        // browser, metadata, and GitHub bridge setup here turned every read
+        // into several SSH round trips. Only resume setup for an interrupted
+        // native migration or an unfinished initial workspace.
+        if workspace_setup_needed(cwd) {
+            setup_workspace(cwd, &inst).await?;
+        } else if browser_webgl_setup_needed(cwd, &inst) {
+            // Keep the one-time compatibility upgrade for disks created by
+            // older images without making every read repeat the SSH probe.
+            ensure_browser_webgl(cwd, &inst).await;
+        }
         return Ok(inst);
     }
     retire_guest(cwd, &inst).await?;
@@ -582,6 +610,19 @@ async fn ensure_locked(cwd: &Path, name: &str, image: Option<String>) -> Result<
     load_instance(cwd, name)
         .filter(|i| guest_ready_for_project(cwd, i))
         .ok_or_else(|| Error::Other(format!("VM {name:?} lost project binding during startup")))
+}
+
+fn workspace_setup_needed(cwd: &Path) -> bool {
+    !super::project::ready(cwd)
+        || (super::backend::is_native(cwd)
+            && super::workspace_migration::needs_metadata_import(cwd))
+}
+
+fn browser_webgl_setup_needed(cwd: &Path, inst: &VmInstance) -> bool {
+    let marker = instance_dir(cwd, &inst.name).join("browser-webgl.ready");
+    std::fs::read_to_string(marker)
+        .map(|value| value.trim() != inst.image)
+        .unwrap_or(true)
 }
 
 /// Join an in-flight prewarm. Only VM-mode default guests auto-start.
