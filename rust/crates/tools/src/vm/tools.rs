@@ -345,6 +345,9 @@ fn create_instance(cwd: &Path, name: &str, image: Option<String>) -> Result<(Pat
 /// to Stopped on failure). Shared by the `start` and `ensure` actions.
 async fn start_instance(cwd: &Path, mut inst: VmInstance) -> Result<ToolResult> {
     let name = inst.name.clone();
+    super::backend::reclaim_orphan_owner(cwd, &name)
+        .await
+        .map_err(Error::Other)?;
     if foreign_guest_live(cwd, &inst) || super::backend::other_owner_live(cwd, &name) {
         return Err(Error::Other(format!(
             "VM {name:?} is running outside this project; stop it there first"
@@ -512,6 +515,9 @@ pub async fn migrate_workspace(
         },
         "工作区模式已变化或不支持此操作，请刷新项目列表"
     );
+    super::backend::reclaim_orphan_owner(cwd, "default")
+        .await
+        .map_err(|error| anyhow::anyhow!(error))?;
     ensure!(
         !super::backend::other_owner_live(cwd, "default")
             && !instances_on_disk(cwd).iter().any(|i| i.name != "default"

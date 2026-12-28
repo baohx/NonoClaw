@@ -159,6 +159,47 @@ pub(super) fn other_owner_live(cwd: &Path, name: &str) -> bool {
     live
 }
 
+/// Reclaim a VM whose owner directory was removed while its supervisor kept
+/// running. This can happen after a temporary project or an interrupted
+/// session is deleted. A live VM for an existing project remains protected and
+/// is deliberately left untouched.
+pub(super) async fn reclaim_orphan_owner(cwd: &Path, name: &str) -> Result<(), String> {
+    let Some(owner_file) = supervisor_owner_file(cwd, name) else {
+        return Ok(());
+    };
+    let Ok(raw) = fs::read_to_string(&owner_file) else {
+        return Ok(());
+    };
+    let other = PathBuf::from(raw.trim());
+    if !other.is_absolute() || same_dir(cwd, &other) || other.is_dir() {
+        return Ok(());
+    }
+
+    let Some(inst) = load_instance(&other, name) else {
+        let _ = fs::remove_file(owner_file);
+        return Ok(());
+    };
+    if supervisor_process_up(&other, &inst) {
+        tracing::warn!(
+            owner = %other.display(),
+            instance = name,
+            "reclaiming VM left running after its project directory was removed"
+        );
+        backend_for(&inst).stop(&other, &inst).await?;
+    }
+    if !supervisor_process_up(&other, &inst) {
+        let mut stopped = inst;
+        stopped.state = VmState::Stopped;
+        stopped.started_project = None;
+        stopped.updated_at = chrono::Utc::now().timestamp();
+        if let Err(error) = save_instance(&other, &stopped) {
+            tracing::warn!(%error, owner = %other.display(), "could not persist reclaimed VM state");
+        }
+        let _ = fs::remove_file(owner_file);
+    }
+    Ok(())
+}
+
 pub fn same_dir(a: &Path, b: &Path) -> bool {
     let aa = a.canonicalize().unwrap_or_else(|_| a.to_path_buf());
     let bb = b.canonicalize().unwrap_or_else(|_| b.to_path_buf());
