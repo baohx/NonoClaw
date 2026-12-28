@@ -77,7 +77,8 @@ pub struct ProjectInfo {
     pub wiki_pages: usize,
     /// Public URL for QR-code mobile access, if set via --public-url.
     pub public_url: Option<String>,
-    /// API balances for configured billing providers (query per-insight refresh).
+    /// API balances for configured billing providers (filled by an explicit
+    /// on-demand query, never during the initial project snapshot).
     pub provider_balances: Vec<nonoclaw_engine::ProviderBalance>,
     /// Model name → billing provider key (only models with configured billing).
     pub model_providers: Vec<crate::billing::ModelProviderMapping>,

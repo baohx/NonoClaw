@@ -86,6 +86,13 @@ pub(super) enum ClientMsg {
     /// (tiny max_tokens, one-word prompt). Results arrive as one
     /// `models_health` server message.
     ModelsHealthCheck,
+    /// Query configured provider balances on demand. The result is cached
+    /// briefly by the project service so repeated clicks do not fan out to
+    /// every provider again.
+    ProviderBalanceCheck {
+        #[serde(default)]
+        force: bool,
+    },
     GitShow {
         sha: String,
     },
@@ -373,6 +380,13 @@ pub(super) enum ServerMsg {
     /// entry per conversation model, in request order.
     ModelsHealth {
         results: Vec<ModelHealthEntry>,
+    },
+    /// Result of an explicit provider balance lookup. Balances are omitted
+    /// from the initial project snapshot so a slow provider cannot delay the
+    /// first screen.
+    ProviderBalances {
+        balances: Vec<nonoclaw_engine::ProviderBalance>,
+        fetched_at_ms: u64,
     },
     ProjectSync {
         path: String,
@@ -1157,6 +1171,7 @@ mod tests {
             ClientMsg::GitAction { .. } => "git_action",
             ClientMsg::GitRefresh => "git_refresh",
             ClientMsg::ProjectInfoRefresh => "project_info_refresh",
+            ClientMsg::ProviderBalanceCheck { .. } => "provider_balance_check",
             ClientMsg::ModelsHealthCheck => "models_health_check",
             ClientMsg::GitShow { .. } => "git_show",
             ClientMsg::SessionPrompts { .. } => "session_prompts",
@@ -1265,6 +1280,10 @@ mod tests {
             ),
             (r#"{"type":"git_refresh"}"#, "git_refresh"),
             (r#"{"type":"project_info_refresh"}"#, "project_info_refresh"),
+            (
+                r#"{"type":"provider_balance_check"}"#,
+                "provider_balance_check",
+            ),
             (r#"{"type":"models_health_check"}"#, "models_health_check"),
             (r#"{"type":"git_show","sha":"abc123"}"#, "git_show"),
             (
@@ -1301,6 +1320,12 @@ mod tests {
             }
         ));
         let create: ClientMsg = serde_json::from_value(fixtures["create_project"].clone()).unwrap();
+        let balance: ClientMsg =
+            serde_json::from_value(fixtures["provider_balance_check"].clone()).unwrap();
+        assert!(matches!(
+            balance,
+            ClientMsg::ProviderBalanceCheck { force: false }
+        ));
         let migrate: ClientMsg =
             serde_json::from_value(fixtures["migrate_workspace"].clone()).unwrap();
         assert!(matches!(

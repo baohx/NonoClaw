@@ -699,6 +699,12 @@ export interface ModelsHealthMsg {
   results: ModelHealthEntry[];
 }
 
+export interface ProviderBalancesMsg {
+  type: "provider_balances";
+  balances: ProviderBalance[];
+  fetched_at_ms: number;
+}
+
 export type ProjectMode = "native" | "hybrid" | "local";
 
 export interface RegisteredProject {
@@ -749,6 +755,7 @@ export type ServerMsg =
   | { type: "git_status"; cwd: string; git: GitInfo }
   | GitShowMsg
   | ModelsHealthMsg
+  | ProviderBalancesMsg
   | ProjectsListMsg
   | WorkspaceMigrationMsg
   | ProjectSwitchNotice;
@@ -873,6 +880,11 @@ export interface ModelsHealthCheckRequest {
   type: "models_health_check";
 }
 
+export interface ProviderBalanceCheckRequest {
+  type: "provider_balance_check";
+  force?: boolean;
+}
+
 export interface ModelHealthEntry {
   name: string;
   ok: boolean;
@@ -905,6 +917,7 @@ export type ClientMsg =
   | RemoveProjectRequest
   | ProjectInfoRefreshRequest
   | ModelsHealthCheckRequest
+  | ProviderBalanceCheckRequest
   | { type: "git_refresh" }
   | GitShowRequest
   | SessionPromptsRequest

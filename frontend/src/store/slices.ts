@@ -184,6 +184,9 @@ export interface ProjectSlice {
   modelsHealth: Record<string, ModelHealthEntry>;
   /** Probe sweep in flight — drives the button spin/disabled state. */
   modelsHealthChecking: boolean;
+  /** Explicit provider balance lookup in flight. */
+  providerBalancesChecking: boolean;
+  providerBalancesFetchedAt: number | null;
   /** Server-side project registry, refreshed by `projects_list` frames. */
   projects: RegisteredProject[];
   setFileTree: (root: string, entries: FileEntry[]) => void;
@@ -191,6 +194,8 @@ export interface ProjectSlice {
   beginInsightRefresh: () => void;
   beginModelsHealthCheck: () => void;
   setModelsHealth: (results: ModelHealthEntry[]) => void;
+  beginProviderBalanceCheck: () => void;
+  setProviderBalances: (balances: ProjectInfo["provider_balances"], fetchedAt: number) => void;
   setSessionPrompts: (sessionId: string, prompts: SessionRunPrompt[]) => void;
   setProjects: (projects: RegisteredProject[]) => void;
 }
@@ -749,17 +754,33 @@ export const createProjectSlice: Slice<ProjectSlice> = (set) => ({
   sessionPrompts: {},
   modelsHealth: {},
   modelsHealthChecking: false,
+  providerBalancesChecking: false,
+  providerBalancesFetchedAt: null,
   projects: [],
   setFileTree: (fileTreeRoot, fileTree) => set((state) => ({
     fileTreeRoot, fileTree,
-    ...(fileTreeRoot !== state.fileTreeRoot ? { projectInfo: null, pendingCommit: null } : {}),
+    ...(fileTreeRoot !== state.fileTreeRoot
+      ? {
+        projectInfo: null,
+        pendingCommit: null,
+        providerBalancesChecking: false,
+        providerBalancesFetchedAt: null,
+      }
+      : {}),
   })),
   beginInsightRefresh: () => set({ insightRefreshing: true }),
   setProjectInfo: (projectInfo) => set((state) => {
     if (state.fileTreeRoot && state.fileTreeRoot !== projectInfo.cwd) return state;
+    const sanitized = sanitizeProjectInfo(projectInfo);
+    const balances = Array.isArray((sanitized as ProjectInfo).provider_balances)
+      ? (sanitized as ProjectInfo).provider_balances
+      : [];
     return {
-      projectInfo: sanitizeProjectInfo(projectInfo),
+      projectInfo: sanitized,
       insightRefreshing: false,
+      ...(balances.length === 0
+        ? { providerBalancesChecking: false, providerBalancesFetchedAt: null }
+        : {}),
       ...(projectInfo.git?.state !== "ready" || projectInfo.git.source !== state.projectInfo?.git?.source
         ? { pendingCommit: null } : {}),
     };
@@ -770,6 +791,14 @@ export const createProjectSlice: Slice<ProjectSlice> = (set) => ({
     for (const r of results) modelsHealth[r.name] = r;
     return { modelsHealth, modelsHealthChecking: false };
   }),
+  beginProviderBalanceCheck: () => set({ providerBalancesChecking: true }),
+  setProviderBalances: (balances, fetchedAt) => set((state) => state.projectInfo
+    ? {
+      projectInfo: { ...state.projectInfo, provider_balances: balances },
+      providerBalancesChecking: false,
+      providerBalancesFetchedAt: fetchedAt,
+    }
+    : { providerBalancesChecking: false, providerBalancesFetchedAt: fetchedAt }),
   setSessionPrompts: (sessionId, prompts) => set((state) => ({
     sessionPrompts: { ...state.sessionPrompts, [sessionId]: prompts },
   })),

@@ -660,6 +660,9 @@ export function dispatchServerMessage(message: ServerMsg): void {
     case "models_health":
       state.setModelsHealth(message.results);
       break;
+    case "provider_balances":
+      state.setProviderBalances(message.balances, message.fetched_at_ms);
+      break;
     case "projects_list":
       state.setProjects(message.projects);
       break;

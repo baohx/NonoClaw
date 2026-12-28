@@ -84,6 +84,26 @@ function resetStore(): void {
 
 {
   resetStore();
+  const store = useStore.getState;
+  store().setFileTree("/balance", []);
+  store().setProjectInfo({ cwd: "/balance", provider_balances: [] } as unknown as ProjectInfo);
+  store().beginProviderBalanceCheck();
+  dispatchServerMessage({
+    type: "provider_balances",
+    fetched_at_ms: 1700000000004,
+    balances: [{ provider: "demo", summary: "$12", ok: true }],
+  });
+  assert(store().projectInfo?.provider_balances[0]?.summary === "$12", "balance response updates Insight data");
+  assert(!store().providerBalancesChecking && store().providerBalancesFetchedAt === 1700000000004,
+    "balance lookup clears its loading state");
+  dispatchServerMessage({ type: "project_info", info: { cwd: "/balance", provider_balances: [] } as unknown as ProjectInfo });
+  assert(store().projectInfo?.provider_balances.length === 0 && store().providerBalancesFetchedAt === null,
+    "project refresh invalidates stale balance data");
+  resetStore();
+}
+
+{
+  resetStore();
   const storage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
   const saved = new Map<string, string>();
   Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {

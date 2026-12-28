@@ -26,6 +26,15 @@
     "mode": "native",
     "archive": "/data/projects/course/vm/default/rootfs.img"
   },
+  "provider_balance_check": {
+    "type": "provider_balance_check",
+    "force": false
+  },
+  "provider_balances": {
+    "type": "provider_balances",
+    "balances": [],
+    "fetched_at_ms": 1700000000004
+  },
   "event": {
     "type": "event",
     "protocol_version": 1,

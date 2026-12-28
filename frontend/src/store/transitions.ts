@@ -105,6 +105,7 @@ function outboundKey(message: ClientMsg): string {
     case "git_refresh":
     case "project_info_refresh":
     case "models_health_check":
+    case "provider_balance_check":
     case "cancel":
     case "clear":
     case "compact":

@@ -1711,6 +1711,26 @@ async fn handle_ws(
                 let _ = forward_updates.await;
                 socket.send_current(ServerMsg::ProjectInfo { info }).await;
             }
+            ClientMsg::ProviderBalanceCheck { force } => {
+                let Some((project_transition, project)) = socket.lock_project().await else {
+                    continue;
+                };
+                // Balance calls are independent of the project snapshot and
+                // may wait on external providers. Release the transition
+                // guard before doing network work so project switching stays
+                // responsive.
+                drop(project_transition);
+                let balances = state
+                    .project_service
+                    .balances_for(Arc::clone(&project), force)
+                    .await;
+                socket
+                    .send_current(ServerMsg::ProviderBalances {
+                        balances,
+                        fetched_at_ms: super::protocol::timestamp_ms(),
+                    })
+                    .await;
+            }
             ClientMsg::ModelsHealthCheck => {
                 let Some((project_transition, project)) = socket.lock_project().await else {
                     continue;
@@ -3934,6 +3954,7 @@ mod characterization_tests {
             ClientMsg::GitAction { .. } => "git_action",
             ClientMsg::GitRefresh => "git_refresh",
             ClientMsg::ProjectInfoRefresh => "project_info_refresh",
+            ClientMsg::ProviderBalanceCheck { .. } => "provider_balance_check",
             ClientMsg::ModelsHealthCheck => "models_health_check",
             ClientMsg::GitShow { .. } => "git_show",
             ClientMsg::SessionPrompts { .. } => "session_prompts",
@@ -3985,6 +4006,10 @@ mod characterization_tests {
             ),
             (r#"{"type":"git_refresh"}"#, "git_refresh"),
             (r#"{"type":"project_info_refresh"}"#, "project_info_refresh"),
+            (
+                r#"{"type":"provider_balance_check"}"#,
+                "provider_balance_check",
+            ),
             (r#"{"type":"models_health_check"}"#, "models_health_check"),
             (r#"{"type":"git_show","sha":"abc123"}"#, "git_show"),
             (
@@ -4171,6 +4196,10 @@ mod characterization_tests {
                 system: system_probe,
             },
             ServerMsg::ProjectInfo { info: project_info },
+            ServerMsg::ProviderBalances {
+                balances: vec![],
+                fetched_at_ms: 1,
+            },
             ServerMsg::GitShow {
                 sha: "abc".into(),
                 output: "patch".into(),
@@ -4209,6 +4238,7 @@ mod characterization_tests {
                 "file_tree",
                 "system_probe",
                 "project_info",
+                "provider_balances",
                 "git_show",
                 "project_sync",
                 "project_switch_blocked"

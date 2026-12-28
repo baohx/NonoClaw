@@ -29,6 +29,14 @@ const FILE_TREE_SKIP_DIRS: &[&str] = &[
 ];
 const FILE_TREE_MAX_DEPTH: u32 = 10;
 const FILE_TREE_MAX_ENTRIES: usize = 10_000;
+const BALANCE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+struct BalanceCache {
+    cwd: PathBuf,
+    fingerprint: u64,
+    fetched_at: std::time::Instant,
+    balances: Vec<nonoclaw_engine::ProviderBalance>,
+}
 
 /// Single owner for project snapshots. The refresh gate explicitly deduplicates
 /// concurrent git/config/skills scans without holding registry or WebSocket
@@ -37,6 +45,8 @@ pub(super) struct ProjectService {
     registry: Arc<ToolRegistry>,
     public_url: Option<String>,
     refresh_gate: Mutex<()>,
+    balance_gate: Mutex<()>,
+    balance_cache: Mutex<Option<BalanceCache>>,
     system_cache: Mutex<Option<nonoclaw_engine::RuntimeProbeReport>>,
     system_generation: std::sync::atomic::AtomicU64,
 }
@@ -47,6 +57,8 @@ impl ProjectService {
             registry,
             public_url,
             refresh_gate: Mutex::new(()),
+            balance_gate: Mutex::new(()),
+            balance_cache: Mutex::new(None),
             system_cache: Mutex::new(None),
             system_generation: std::sync::atomic::AtomicU64::new(0),
         }
@@ -79,15 +91,10 @@ impl ProjectService {
     ) -> ProjectInfo {
         let started = std::time::Instant::now();
         let _refresh = self.refresh_gate.lock().await;
-        // A provider outage must not hold the first screen hostage. Run the
-        // short best-effort balance lookup beside the local/VM project scan.
-        // The scan never depends on billing data, so serializing these two
-        // operations only adds their latencies to the first screen.
         let config = project.config();
         let mut on_update = |_report: nonoclaw_engine::RuntimeProbeReport| {};
-        let (balances, mut info) = tokio::join!(
-            self.fetch_balances_with_timeout(config, Some(std::time::Duration::from_secs(3)),),
-            self.gather_with(
+        let info = self
+            .gather_with(
                 &project,
                 model,
                 config,
@@ -95,9 +102,8 @@ impl ProjectService {
                 None,
                 &mut on_update,
                 Vec::new(),
-            ),
-        );
-        info.provider_balances = balances;
+            )
+            .await;
         tracing::info!(
             elapsed_ms = started.elapsed().as_millis() as u64,
             project = %project.cwd().display(),
@@ -126,7 +132,6 @@ impl ProjectService {
             .rescan(project.cwd());
         let config = project.config().reload();
         config.log_diagnostics();
-        let balances = self.fetch_balances_with_timeout(&config, None).await;
         self.gather_with(
             &project,
             model,
@@ -134,9 +139,79 @@ impl ProjectService {
             true,
             Some(observed_generation),
             &mut on_update,
-            balances,
+            Vec::new(),
         )
         .await
+    }
+
+    /// Query provider balances only after an explicit client request. A
+    /// The latest result is keyed by project and resolved billing config, so
+    /// a project switch or credential change never reuses the wrong balance.
+    /// The balance gate deduplicates concurrent requests from multiple clients.
+    pub(super) async fn balances_for(
+        &self,
+        project: Arc<ProjectContext>,
+        force: bool,
+    ) -> Vec<nonoclaw_engine::ProviderBalance> {
+        // Reload only for the explicit balance action so settings edits take
+        // effect immediately without putting reload work on startup.
+        let config = project.config().reload();
+        let entries = config.provider_billing_entries();
+        if entries.is_empty() {
+            return Vec::new();
+        }
+        let fingerprint = balance_fingerprint(&entries);
+        let requested_at = std::time::Instant::now();
+        if !force {
+            let cache = self.balance_cache.lock().await;
+            if let Some(cache) = cache.as_ref().filter(|cache| {
+                cache.cwd == project.cwd()
+                    && cache.fingerprint == fingerprint
+                    && cache.fetched_at.elapsed() < BALANCE_CACHE_TTL
+            }) {
+                return cache.balances.clone();
+            }
+        }
+
+        let _query = self.balance_gate.lock().await;
+        let cache = self.balance_cache.lock().await;
+        if let Some(cache) = cache.as_ref().filter(|cache| {
+            cache.cwd == project.cwd()
+                && cache.fingerprint == fingerprint
+                && cache.fetched_at.elapsed() < BALANCE_CACHE_TTL
+                // A forced request that was already waiting when another
+                // query completed should reuse that newer result.
+                && (!force || cache.fetched_at >= requested_at)
+        }) {
+            return cache.balances.clone();
+        }
+        drop(cache);
+
+        let started = std::time::Instant::now();
+        let balances = self
+            .fetch_balances_with_timeout(&config, Some(std::time::Duration::from_secs(35)))
+            .await;
+        tracing::info!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            project = %project.cwd().display(),
+            providers = entries.len(),
+            results = balances.len(),
+            "provider balance lookup finished"
+        );
+        // Do not cache a total outage. This makes the next explicit click a
+        // useful retry while successful or partial results stay stable for a
+        // short period.
+        *self.balance_cache.lock().await =
+            balances
+                .iter()
+                .any(|balance| balance.ok)
+                .then(|| BalanceCache {
+                    cwd: project.cwd().to_path_buf(),
+                    fingerprint,
+                    fetched_at: std::time::Instant::now(),
+                    balances: balances.clone(),
+                });
+        balances
     }
 
     async fn fetch_balances_with_timeout(
@@ -156,7 +231,7 @@ impl ProjectService {
                     tracing::warn!(
                         timeout_ms = limit.as_millis() as u64,
                         providers = entries.len(),
-                        "initial provider balance lookup timed out"
+                        "provider balance lookup timed out"
                     );
                     vec![]
                 }
@@ -266,6 +341,19 @@ impl ProjectService {
             open_with_default(&full)
         }
     }
+}
+
+fn balance_fingerprint(entries: &[(String, nonoclaw_engine::ProviderBillingEntry)]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for (provider, entry) in entries {
+        provider.hash(&mut hasher);
+        entry.balance_url.hash(&mut hasher);
+        // Include the credential without retaining it in the cache. A key
+        // rotation must invalidate the previous result.
+        entry.api_key.hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 fn build_file_tree(root: &Path) -> Vec<FileEntry> {

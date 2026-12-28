@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useStore } from "../store";
-import type { ClientMsg, ProjectInfo, ToolInfo } from "../types";
+import type { ClientMsg, ProjectInfo, ProviderBalance, ToolInfo } from "../types";
 import { gitSource, gitStatus } from "./GitPane";
 import TechnicalTrace from "./TechnicalTrace";
 import ContextXray from "./ContextXray";
@@ -605,6 +605,8 @@ function ModelsSection({ open, onToggle, send }: { open: boolean; onToggle: () =
   const active = useStore((s) => s.model);
   const health = useStore((s) => s.modelsHealth);
   const checking = useStore((s) => s.modelsHealthChecking);
+  const balancesChecking = useStore((s) => s.providerBalancesChecking);
+  const balancesFetchedAt = useStore((s) => s.providerBalancesFetchedAt);
   const projectInfo = useStore((s) => s.projectInfo);
   const balances = projectInfo?.provider_balances ?? [];
   const modelProviders = projectInfo?.model_providers ?? [];
@@ -613,24 +615,34 @@ function ModelsSection({ open, onToggle, send }: { open: boolean; onToggle: () =
   const providerForModel = new Map<string, string>();
   for (const mp of modelProviders) providerForModel.set(mp.model, mp.provider);
   /** Map provider → balance summary. */
-  const balanceMap = new Map<string, string>();
-  for (const b of balances) {
-    if (b.ok && b.summary) balanceMap.set(b.provider, b.summary);
-  }
+  const balanceMap = new Map<string, ProviderBalance>();
+  for (const b of balances) balanceMap.set(b.provider, b);
 
   return (
     <Section id="models" label="Models" count={models.length} open={open} onToggle={onToggle}
       headerExtra={
-        <button
-          className="models-probe-btn"
-          title="对所有模型发送一次最多 256 输出 token 的探测请求，测连通性与延迟"
-          disabled={checking}
-          onClick={(e) => {
-            e.stopPropagation();
-            useStore.getState().beginModelsHealthCheck();
-            send({ type: "models_health_check" });
-          }}
-        >{checking ? "测速中…" : "▶ 全部测速"}</button>
+        <span style={{ display: "inline-flex", gap: 5 }}>
+          <button
+            className="models-probe-btn"
+            title="查询已配置供应商的余额或用量状态。首次查询使用短时缓存，之后点击可强制刷新。"
+            disabled={balancesChecking}
+            onClick={(e) => {
+              e.stopPropagation();
+              useStore.getState().beginProviderBalanceCheck();
+              send({ type: "provider_balance_check", force: balancesFetchedAt !== null });
+            }}
+          >{balancesChecking ? "查余额中…" : balancesFetchedAt !== null ? "刷新余额" : "余额"}</button>
+          <button
+            className="models-probe-btn"
+            title="对所有模型发送一次最多 256 输出 token 的探测请求，测连通性与延迟"
+            disabled={checking}
+            onClick={(e) => {
+              e.stopPropagation();
+              useStore.getState().beginModelsHealthCheck();
+              send({ type: "models_health_check" });
+            }}
+          >{checking ? "测速中…" : "▶ 全部测速"}</button>
+        </span>
       }
     >
       <div className="acc-body">
@@ -662,10 +674,26 @@ function ModelsSection({ open, onToggle, send }: { open: boolean; onToggle: () =
             {h && !h.ok && h.error && (
               <div className="insight-row__meta" style={{ color: "var(--rose)" }} title={h.error}>{h.error}</div>
             )}
-            {bal && <div className="insight-row__meta" style={{ color: "var(--clr-accent)", fontWeight: 500 }}>余额 {bal}</div>}
+            {bal?.ok && bal.summary && (
+              <div className="insight-row__meta" style={{ color: "var(--clr-accent)", fontWeight: 500 }}>
+                余额 {bal.summary}
+              </div>
+            )}
+            {bal && !bal.ok && (
+              <div className="insight-row__meta" style={{ color: "var(--rose)" }} title={bal.error || "余额查询失败"}>
+                余额查询失败 · {bal.error || "unknown"}
+              </div>
+            )}
           </div>
           );
         })}
+        {balances.length === 0 && models.length > 0 && (
+          <div className="acc-empty">
+            {balancesFetchedAt
+              ? "余额暂不可用 · 可再次点击“余额”重试"
+              : "余额未查询 · 点击“余额”按需获取"}
+          </div>
+        )}
       </div>
     </Section>
   );
