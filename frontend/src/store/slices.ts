@@ -190,7 +190,9 @@ export interface ProjectSlice {
   /** Server-side project registry, refreshed by `projects_list` frames. */
   projects: RegisteredProject[];
   setFileTree: (root: string, entries: FileEntry[]) => void;
+  mergeFileTree: (root: string, entries: FileEntry[]) => void;
   setProjectInfo: (info: ProjectInfo) => void;
+  setToolSchema: (name: string, schema: Record<string, unknown>) => void;
   beginInsightRefresh: () => void;
   beginModelsHealthCheck: () => void;
   setModelsHealth: (results: ModelHealthEntry[]) => void;
@@ -768,6 +770,12 @@ export const createProjectSlice: Slice<ProjectSlice> = (set) => ({
       }
       : {}),
   })),
+  mergeFileTree: (root, entries) => set((state) => {
+    if (state.fileTreeRoot !== root) return state;
+    const byPath = new Map(state.fileTree.map((entry) => [entry.path, entry]));
+    for (const entry of entries) byPath.set(entry.path, entry);
+    return { fileTree: [...byPath.values()] };
+  }),
   beginInsightRefresh: () => set({ insightRefreshing: true }),
   setProjectInfo: (projectInfo) => set((state) => {
     if (state.fileTreeRoot && state.fileTreeRoot !== projectInfo.cwd) return state;
@@ -785,6 +793,14 @@ export const createProjectSlice: Slice<ProjectSlice> = (set) => ({
         ? { pendingCommit: null } : {}),
     };
   }),
+  setToolSchema: (name, schema) => set((state) => state.projectInfo
+    ? { projectInfo: {
+      ...state.projectInfo,
+      tools: state.projectInfo.tools.map((tool) => tool.name === name
+        ? { ...tool, input_schema: schema, schema_loaded: true }
+        : tool),
+    } }
+    : {}),
   beginModelsHealthCheck: () => set({ modelsHealthChecking: true, modelsHealth: {} }),
   setModelsHealth: (results) => set(() => {
     const modelsHealth: Record<string, ModelHealthEntry> = {};

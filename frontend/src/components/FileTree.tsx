@@ -1,6 +1,7 @@
 import { useMemo, useState, useCallback, useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 import type { FileEntry } from "../types";
+import type { ClientMsg } from "../types";
 import { getBrowserAccessToken, getMobileAccessToken } from "../security";
 
 interface Props {
@@ -9,6 +10,7 @@ interface Props {
   entries: FileEntry[];
   onOpen: (path: string, forceCode: boolean) => void;
   onRefresh: () => void;
+  onExpand: (path: string) => void;
   collapsed?: boolean;
   onToggleCollapsed?: () => void;
   onSwitchProject: (path: string) => void;
@@ -50,9 +52,10 @@ function fileGlyph(name: string): string {
   }
 }
 
-export default function FileTree({ root, native, entries, onOpen, onRefresh, collapsed, onToggleCollapsed, onSwitchProject }: Props) {
+export default function FileTree({ root, native, entries, onOpen, onRefresh, onExpand, collapsed, onToggleCollapsed, onSwitchProject }: Props) {
   // ALL directories collapsed by default — user expands what they need.
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set<string>());
+  const [loadedDirs, setLoadedDirs] = useState<Set<string>>(() => new Set<string>([""]));
   const [switcher, setSwitcher] = useState(false);
   const [switchPath, setSwitchPath] = useState("");
   const [menu, setMenu] = useState<{ entry: FileEntry; x: number; y: number } | null>(null);
@@ -129,6 +132,7 @@ export default function FileTree({ root, native, entries, onOpen, onRefresh, col
       for (const p of [...next]) if (!known.has(p)) next.delete(p);
       return next;
     });
+    setLoadedDirs(new Set([""]));
   }
 
   const dirPaths = useMemo(
@@ -150,13 +154,17 @@ export default function FileTree({ root, native, entries, onOpen, onRefresh, col
   );
 
   const toggle = useCallback((path: string) => {
+    if (!loadedDirs.has(path)) {
+      onExpand(path);
+      setLoadedDirs((prev) => new Set(prev).add(path));
+    }
     setExpanded((prev) => {
       const next = new Set(prev);
       if (next.has(path)) next.delete(path);
       else next.add(path);
       return next;
     });
-  }, []);
+  }, [loadedDirs, onExpand]);
 
   const collapseAll = useCallback(() => setExpanded(new Set()), []);
 

@@ -101,7 +101,7 @@ export default function InsightRail({ info, onOpen, onRefresh, onTrajectoryOpen,
             <>
               <div className="acc-empty">built-in · {builtin.length}</div>
               {builtin.map((t) => (
-                <ToolRow key={t.name} t={t} />
+                <ToolRow key={t.name} t={t} send={send} />
               ))}
             </>
           )}
@@ -111,7 +111,7 @@ export default function InsightRail({ info, onOpen, onRefresh, onTrajectoryOpen,
                 mcp · {mcpTools.length}
               </div>
               {mcpTools.map((t) => (
-                <ToolRow key={t.name} t={t} />
+                <ToolRow key={t.name} t={t} send={send} />
               ))}
             </>
           )}
@@ -411,15 +411,26 @@ function Section({
 
 // ── Rows ────────────────────────────────────────────────────────────────────
 
-function ToolRow({ t }: { t: ToolInfo }) {
+function ToolRow({ t, send }: { t: ToolInfo; send: (msg: ClientMsg) => void }) {
   const [open, setOpen] = useState(false);
+  const [requested, setRequested] = useState(false);
   const props = schemaProps(t.input_schema);
   const required = schemaRequired(t.input_schema);
+  const toggleOpen = () => {
+    setOpen((current) => {
+      const next = !current;
+      if (next && !t.schema_loaded && !requested) {
+        setRequested(true);
+        send({ type: "tool_schema", name: t.name });
+      }
+      return next;
+    });
+  };
   return (
     <div
       className="insight-row insight-row--tool"
       title={open ? t.prompt_preview : `${t.prompt_preview}\n— click to view parameters`}
-      onClick={() => setOpen((o) => !o)}
+      onClick={toggleOpen}
     >
       <div className="insight-row__top">
         <span className={`tag ${t.kind}`}>{t.kind}</span>
@@ -437,7 +448,9 @@ function ToolRow({ t }: { t: ToolInfo }) {
             </>
           )}
           <div className="schema__label">parameters</div>
-          {props.length === 0 ? (
+          {!t.schema_loaded ? (
+            <div className="schema__none">loading schema…</div>
+          ) : props.length === 0 ? (
             <div className="schema__none">no parameters</div>
           ) : (
             props.map(([name, def]) => (

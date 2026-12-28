@@ -1384,6 +1384,19 @@ async fn handle_ws(
                 created_path: None,
             })
             .await;
+        // Publish project identity before any VM boot, Git, memory, or runtime
+        // probes. This lets the frontend render the project shell immediately
+        // while the existing parallel tree/snapshot work continues below.
+        if !socket
+            .send_current(ServerMsg::WorkspaceReady {
+                root: nonoclaw_core::display_path(initial_project.cwd()),
+                model: initial_model.clone(),
+            })
+            .await
+        {
+            state.session_hub.disconnect(&sid, &tx).await;
+            return;
+        }
         // The file tree may be the first operation that boots a native VM.
         // Start the project snapshot at the same time so host-side probing
         // and VM boot overlap instead of appearing as two serial waits.
@@ -1392,13 +1405,30 @@ async fn handle_ws(
             return;
         }
         let snapshot_started = std::time::Instant::now();
-        let (file_tree_ok, info) = tokio::join!(
-            socket.send_file_tree(),
-            state
+        let snapshot_state = Arc::clone(&state);
+        let snapshot_tx = Arc::clone(&tx);
+        let snapshot_project = Arc::clone(&initial_project);
+        let snapshot_model = initial_model.clone();
+        let snapshot_task = tokio::spawn(async move {
+            let info = snapshot_state
                 .project_service
-                .snapshot_for(Arc::clone(&initial_project), &initial_model),
-        );
-        if !file_tree_ok {
+                .snapshot_for(Arc::clone(&snapshot_project), &snapshot_model)
+                .await;
+            let socket = ProjectSocket {
+                state: &snapshot_state,
+                tx: &snapshot_tx,
+                generation: snapshot_project.generation(),
+            };
+            if socket.send_current(ServerMsg::ProjectInfo { info }).await {
+                tracing::info!(
+                    elapsed_ms = snapshot_started.elapsed().as_millis() as u64,
+                    project = %snapshot_project.cwd().display(),
+                    "initial project snapshot ready for websocket"
+                );
+            }
+        });
+        if !socket.send_file_tree().await {
+            snapshot_task.abort();
             state.session_hub.disconnect(&sid, &tx).await;
             return;
         }
@@ -1408,20 +1438,8 @@ async fn handle_ws(
             "initial project file tree ready"
         );
 
-        // Send the full project context for the Insight rail + Git pane.
-        if !socket.ensure_current().await {
-            state.session_hub.disconnect(&sid, &tx).await;
-            return;
-        }
-        tracing::info!(
-            elapsed_ms = snapshot_started.elapsed().as_millis() as u64,
-            project = %initial_project.cwd().display(),
-            "initial project snapshot ready for websocket"
-        );
-        if !socket.send_current(ServerMsg::ProjectInfo { info }).await {
-            state.session_hub.disconnect(&sid, &tx).await;
-            return;
-        }
+        // ProjectInfo is sent by the background task above. Do not hold the
+        // WebSocket handshake open while VM probes, Git, and memory finish.
     }
 
     // Server-side keepalive: send a lightweight data frame every 8s. Browser
@@ -1631,6 +1649,32 @@ async fn handle_ws(
             ClientMsg::FileTree => {
                 socket.send_file_tree().await;
             }
+            ClientMsg::FileTreeExpand { path } => {
+                let Some((guard, project)) = socket.lock_project().await else {
+                    continue;
+                };
+                let root = nonoclaw_core::display_path(project.cwd());
+                let entries = state
+                    .project_service
+                    .file_tree_expand_for(&project, &path)
+                    .await
+                    .unwrap_or_default();
+                drop(guard);
+                socket
+                    .send_current(ServerMsg::FileTreeExpanded {
+                        root,
+                        path,
+                        entries,
+                    })
+                    .await;
+            }
+            ClientMsg::ToolSchema { name } => {
+                if let Some(input_schema) = state.project_service.tool_schema(&name) {
+                    socket
+                        .send_current(ServerMsg::ToolSchema { name, input_schema })
+                        .await;
+                }
+            }
 
             // ── Project registry (frontend project tree) ────────────────────
             ClientMsg::ListProjects => {
@@ -1735,6 +1779,15 @@ async fn handle_ws(
                 let Some((project_transition, project)) = socket.lock_project().await else {
                     continue;
                 };
+                if let Some(results) = state
+                    .project_service
+                    .cached_models_health(project.cwd())
+                    .await
+                {
+                    drop(project_transition);
+                    socket.send(ServerMsg::ModelsHealth { results }).await;
+                    continue;
+                }
                 let config = project.config();
                 let configs: Vec<ClientConfig> = config
                     .all_models()
@@ -1810,6 +1863,10 @@ async fn handle_ws(
                     elapsed_s = started.elapsed().as_secs(),
                     "models health check finished"
                 );
+                state
+                    .project_service
+                    .store_models_health(project.cwd(), results.clone())
+                    .await;
                 socket.send(ServerMsg::ModelsHealth { results }).await;
             }
             ClientMsg::SddAction {
@@ -1917,7 +1974,7 @@ async fn handle_ws(
                     continue;
                 };
                 drop(project_transition);
-                let git = nonoclaw_tools::vm::git::snapshot(project.cwd()).await;
+                let git = state.project_service.git_for(&project, true).await;
                 socket
                     .send_current(ServerMsg::GitStatus {
                         cwd: nonoclaw_core::display_path(project.cwd()),
@@ -3949,6 +4006,8 @@ mod characterization_tests {
             ClientMsg::PermissionDecision { .. } => "permission_decision",
             ClientMsg::QuestionAnswer { .. } => "question_answer",
             ClientMsg::FileTree => "file_tree",
+            ClientMsg::FileTreeExpand { .. } => "file_tree_expand",
+            ClientMsg::ToolSchema { .. } => "tool_schema",
             ClientMsg::OpenFile { .. } => "open_file",
             ClientMsg::SddAction { .. } => "sdd_action",
             ClientMsg::GitAction { .. } => "git_action",

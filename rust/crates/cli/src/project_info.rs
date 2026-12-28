@@ -40,6 +40,51 @@ fn redact_extension_text(value: &str) -> String {
     redact_text(&output)
 }
 
+/// Load the two Mneme collections used by Insight. Native mode reads through
+/// the VM file bridge, while local and hybrid projects use the host checkout.
+/// Keeping this as one future lets the caller overlap the read with the Git
+/// probe instead of serializing independent project metadata requests.
+async fn load_project_memory(
+    cwd: &Path,
+    native: bool,
+) -> (
+    Vec<nonoclaw_tools::memory::Fact>,
+    Vec<nonoclaw_tools::memory::Bead>,
+) {
+    if !native {
+        return (
+            nonoclaw_tools::memory::load_facts(cwd),
+            nonoclaw_tools::memory::load_beads(cwd),
+        );
+    }
+
+    let (facts_result, beads_result) = tokio::join!(
+        nonoclaw_tools::vm::project::native_memory_files(cwd, "facts"),
+        nonoclaw_tools::vm::project::native_memory_files(cwd, "beads"),
+    );
+    let facts = match facts_result {
+        Ok(files) => files
+            .into_iter()
+            .filter_map(|(_, content)| nonoclaw_tools::memory::Fact::from_markdown(&content))
+            .collect(),
+        Err(error) => {
+            tracing::warn!(%error, "native VM facts unavailable");
+            Vec::new()
+        }
+    };
+    let beads = match beads_result {
+        Ok(files) => files
+            .into_iter()
+            .filter_map(|(_, content)| nonoclaw_tools::memory::Bead::from_markdown(&content))
+            .collect(),
+        Err(error) => {
+            tracing::warn!(%error, "native VM beads unavailable");
+            Vec::new()
+        }
+    };
+    (facts, beads)
+}
+
 /// The full project-context payload sent to the browser.
 #[derive(Debug, Serialize, Clone)]
 pub struct ProjectInfo {
@@ -100,6 +145,9 @@ pub struct ToolInfo {
     pub aliases: Vec<String>,
     pub prompt_preview: String, // ≤400 chars
     pub input_schema: serde_json::Value,
+    /// Schemas are loaded on demand when a tool row is expanded in Insight.
+    #[serde(default)]
+    pub schema_loaded: bool,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -244,7 +292,8 @@ pub async fn gather(
                 read_only: t.is_read_only(&serde_json::json!({})),
                 aliases: t.aliases().iter().map(|s| s.to_string()).collect(),
                 prompt_preview: "[tool prompt hidden]".into(),
-                input_schema: t.input_schema(),
+                input_schema: serde_json::json!({}),
+                schema_loaded: false,
             }
         })
         .collect();
@@ -342,41 +391,14 @@ pub async fn gather(
     } else {
         None
     };
-    // Facts and beads are independent read-only VM queries. Run them in
-    // parallel so the initial Insight payload pays one SSH round-trip window
-    // instead of two. Host-backed projects load each collection exactly once.
-    let (mut facts, bead_files) = if native_memory {
-        let (facts_result, beads_result) = tokio::join!(
-            nonoclaw_tools::vm::project::native_memory_files(cwd, "facts"),
-            nonoclaw_tools::vm::project::native_memory_files(cwd, "beads"),
-        );
-        let facts = match facts_result {
-            Ok(files) => files
-                .into_iter()
-                .filter_map(|(_, content)| nonoclaw_tools::memory::Fact::from_markdown(&content))
-                .collect(),
-            Err(error) => {
-                tracing::warn!(%error, "native VM facts unavailable");
-                Vec::new()
-            }
-        };
-        let beads = match beads_result {
-            Ok(files) => files
-                .into_iter()
-                .filter_map(|(_, content)| nonoclaw_tools::memory::Bead::from_markdown(&content))
-                .collect(),
-            Err(error) => {
-                tracing::warn!(%error, "native VM beads unavailable");
-                Vec::new()
-            }
-        };
-        (facts, beads)
-    } else {
-        (
-            nonoclaw_tools::memory::load_facts(cwd),
-            nonoclaw_tools::memory::load_beads(cwd),
-        )
-    };
+    // Memory and Git are independent read-only project probes. Start both
+    // before awaiting either one so VM-backed projects do not pay two serial
+    // SSH round trips during the initial Insight load.
+    let (memory, git) = tokio::join!(
+        load_project_memory(cwd, native_memory),
+        nonoclaw_tools::vm::git::snapshot(cwd),
+    );
+    let (mut facts, bead_files) = memory;
     facts.sort_by(|a, b| {
         b.importance
             .partial_cmp(&a.importance)
@@ -451,7 +473,7 @@ pub async fn gather(
         "aging": compact::AGING_FOLD_FROM, "prune": compact::PRUNE_THRESHOLD_CHARS,
         "keep": compact::KEEP_RECENT_TURNS,
     });
-    let git = Some(nonoclaw_tools::vm::git::snapshot(cwd).await);
+    let git = Some(git);
     let model_providers = crate::billing::model_provider_map(config.all_models());
 
     ProjectInfo {

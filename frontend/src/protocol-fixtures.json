@@ -30,6 +30,8 @@
     "type": "provider_balance_check",
     "force": false
   },
+  "file_tree_expand": { "type": "file_tree_expand", "path": "src" },
+  "tool_schema": { "type": "tool_schema", "name": "Read" },
   "provider_balances": {
     "type": "provider_balances",
     "balances": [],

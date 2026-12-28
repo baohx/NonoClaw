@@ -62,6 +62,12 @@ pub(super) enum ClientMsg {
         answer: Option<String>,
     },
     FileTree,
+    FileTreeExpand {
+        path: String,
+    },
+    ToolSchema {
+        name: String,
+    },
     OpenFile {
         path: String,
         #[serde(default)]
@@ -346,6 +352,22 @@ pub(super) enum ServerMsg {
     FileTree {
         root: String,
         entries: Vec<FileEntry>,
+    },
+    FileTreeExpanded {
+        root: String,
+        path: String,
+        entries: Vec<FileEntry>,
+    },
+    ToolSchema {
+        name: String,
+        input_schema: serde_json::Value,
+    },
+    /// Lightweight project identity sent before the slower file-tree and
+    /// Insight probes complete. The browser can render the project shell and
+    /// loading state immediately while the full snapshot arrives later.
+    WorkspaceReady {
+        root: String,
+        model: String,
     },
     SessionPrompts {
         session_id: String,
@@ -1166,6 +1188,8 @@ mod tests {
             ClientMsg::PermissionDecision { .. } => "permission_decision",
             ClientMsg::QuestionAnswer { .. } => "question_answer",
             ClientMsg::FileTree => "file_tree",
+            ClientMsg::FileTreeExpand { .. } => "file_tree_expand",
+            ClientMsg::ToolSchema { .. } => "tool_schema",
             ClientMsg::OpenFile { .. } => "open_file",
             ClientMsg::SddAction { .. } => "sdd_action",
             ClientMsg::GitAction { .. } => "git_action",
@@ -1270,6 +1294,11 @@ mod tests {
                 "question_answer",
             ),
             (r#"{"type":"file_tree"}"#, "file_tree"),
+            (
+                r#"{"type":"file_tree_expand","path":"src"}"#,
+                "file_tree_expand",
+            ),
+            (r#"{"type":"tool_schema","name":"Read"}"#, "tool_schema"),
             (
                 r#"{"type":"open_file","path":"src/main.rs","force_code":true}"#,
                 "open_file",

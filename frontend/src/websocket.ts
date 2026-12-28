@@ -651,6 +651,17 @@ export function dispatchServerMessage(message: ServerMsg): void {
     case "file_tree":
       state.setFileTree(message.root, message.entries);
       break;
+    case "file_tree_expanded":
+      state.mergeFileTree(message.root, message.entries);
+      break;
+    case "workspace_ready":
+      // Publish the active root immediately. The full file tree and Insight
+      // snapshot follow asynchronously and replace this empty shell.
+      if (!state.fileTreeRoot) state.setFileTree(message.root, []);
+      break;
+    case "tool_schema":
+      state.setToolSchema(message.name, message.input_schema);
+      break;
     case "session_prompts":
       state.setSessionPrompts(message.session_id, message.prompts);
       break;

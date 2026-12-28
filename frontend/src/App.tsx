@@ -495,6 +495,7 @@ export default function App() {
                   entries={fileTree}
                   onOpen={handleOpenFile}
                   onRefresh={() => send({ type: "file_tree" })}
+                  onExpand={(path) => send({ type: "file_tree_expand", path })}
                   onSwitchProject={(path) => send({ type: "switch_project", path })}
                   collapsed={!railSections.files}
                   onToggleCollapsed={() => toggleRailSection("files")}

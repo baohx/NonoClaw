@@ -40,8 +40,12 @@ if target is None:
 else:
     path = root / target
     if (not path.is_relative_to(root) or ".." in path.parts or ".git" in path.parts
-            or path.resolve(strict=True) != path or not path.is_file()):
+            or path.resolve(strict=True) != path or not (path.is_file() or path.is_dir())):
         sys.exit(2)
+    if path.is_dir():
+        walk(path, len(path.relative_to(root).parts))
+        print(json.dumps(entries))
+        sys.exit(0)
     # No desktop file handlers: an untrusted checkout may contain launchers.
     subprocess.Popen(["xfce4-terminal", "--disable-server", "-x", "nano", "--ignorercfiles", "--", str(path)],
                      cwd=root, env=dict(os.environ, DISPLAY=":99"), start_new_session=True,

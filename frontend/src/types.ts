@@ -344,6 +344,19 @@ export interface FileTreeMsg {
   entries: FileEntry[];
 }
 
+export interface FileTreeExpandedMsg {
+  type: "file_tree_expanded";
+  root: string;
+  path: string;
+  entries: FileEntry[];
+}
+
+export interface WorkspaceReadyMsg {
+  type: "workspace_ready";
+  root: string;
+  model: string;
+}
+
 /** First user prompt of one run within a session (for the rail browser). */
 export interface SessionRunPrompt {
   preview: string;
@@ -369,6 +382,7 @@ export interface ToolInfo {
   prompt_preview: string;
   /** JSON Schema (object) describing the tool's input parameters. */
   input_schema: Record<string, unknown>;
+  schema_loaded?: boolean;
 }
 export interface McpServerInfo {
   name: string;
@@ -748,6 +762,9 @@ export type ServerMsg =
   | MessagesLoadedMsg
   | HistoryPageMsg
   | FileTreeMsg
+  | FileTreeExpandedMsg
+  | WorkspaceReadyMsg
+  | { type: "tool_schema"; name: string; input_schema: Record<string, unknown> }
   | SessionPromptsMsg
   | ProjectInfoMsg
   | SystemProbeMsg
@@ -834,6 +851,16 @@ export interface FileTreeRequest {
   type: "file_tree";
 }
 
+export interface FileTreeExpandRequest {
+  type: "file_tree_expand";
+  path: string;
+}
+
+export interface ToolSchemaRequest {
+  type: "tool_schema";
+  name: string;
+}
+
 export interface SwitchProjectRequest {
   type: "switch_project";
   path: string;
@@ -909,6 +936,8 @@ export type ClientMsg =
   | PermissionDecision
   | QuestionAnswer
   | FileTreeRequest
+  | FileTreeExpandRequest
+  | ToolSchemaRequest
   | OpenFileRequest
   | SwitchProjectRequest
   | ListProjectsRequest

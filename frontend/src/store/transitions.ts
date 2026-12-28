@@ -102,6 +102,8 @@ function outboundKey(message: ClientMsg): string {
     case "migrate_workspace":
       throw new Error("Project changes cannot be queued");
     case "file_tree":
+    case "file_tree_expand":
+    case "tool_schema":
     case "git_refresh":
     case "project_info_refresh":
     case "models_health_check":

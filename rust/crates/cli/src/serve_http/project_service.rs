@@ -28,14 +28,29 @@ const FILE_TREE_SKIP_DIRS: &[&str] = &[
     ".dart_tool",
 ];
 const FILE_TREE_MAX_DEPTH: u32 = 10;
+const FILE_TREE_INITIAL_DEPTH: u32 = 1;
 const FILE_TREE_MAX_ENTRIES: usize = 10_000;
 const BALANCE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+const GIT_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(3);
+const MODELS_HEALTH_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
 struct BalanceCache {
     cwd: PathBuf,
     fingerprint: u64,
     fetched_at: std::time::Instant,
     balances: Vec<nonoclaw_engine::ProviderBalance>,
+}
+
+struct GitCache {
+    cwd: PathBuf,
+    fetched_at: std::time::Instant,
+    snapshot: nonoclaw_tools::vm::git::Snapshot,
+}
+
+struct ModelsHealthCache {
+    cwd: PathBuf,
+    fetched_at: std::time::Instant,
+    results: Vec<super::protocol::ModelHealthEntry>,
 }
 
 /// Single owner for project snapshots. The refresh gate explicitly deduplicates
@@ -47,6 +62,8 @@ pub(super) struct ProjectService {
     refresh_gate: Mutex<()>,
     balance_gate: Mutex<()>,
     balance_cache: Mutex<Option<BalanceCache>>,
+    git_cache: Mutex<Option<GitCache>>,
+    models_health_cache: Mutex<Option<ModelsHealthCache>>,
     system_cache: Mutex<Option<nonoclaw_engine::RuntimeProbeReport>>,
     system_generation: std::sync::atomic::AtomicU64,
 }
@@ -59,6 +76,8 @@ impl ProjectService {
             refresh_gate: Mutex::new(()),
             balance_gate: Mutex::new(()),
             balance_cache: Mutex::new(None),
+            git_cache: Mutex::new(None),
+            models_health_cache: Mutex::new(None),
             system_cache: Mutex::new(None),
             system_generation: std::sync::atomic::AtomicU64::new(0),
         }
@@ -70,13 +89,41 @@ impl ProjectService {
     ) -> Result<Vec<FileEntry>, String> {
         let cwd = project.cwd();
         if !nonoclaw_tools::vm::project::is_native(cwd) {
-            return Ok(build_file_tree(cwd));
+            return Ok(build_file_tree(cwd, FILE_TREE_INITIAL_DEPTH));
         }
         let tree = nonoclaw_tools::vm::project::native_files(
             cwd,
             None,
             FILE_TREE_SKIP_DIRS,
-            FILE_TREE_MAX_DEPTH,
+            FILE_TREE_INITIAL_DEPTH,
+            FILE_TREE_MAX_ENTRIES,
+        )
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+        serde_json::from_str(&tree).map_err(|_| "无法解析 VM 文件列表".into())
+    }
+
+    pub(super) async fn file_tree_expand_for(
+        &self,
+        project: &ProjectContext,
+        path: &str,
+    ) -> Result<Vec<FileEntry>, String> {
+        let cwd = project.cwd();
+        if !nonoclaw_tools::vm::project::is_native(cwd) {
+            return Ok(build_file_tree_at(
+                cwd,
+                path,
+                Path::new(path).components().count() as u32 + 1,
+            ));
+        }
+        let tree = nonoclaw_tools::vm::project::native_files(
+            cwd,
+            Some(path),
+            FILE_TREE_SKIP_DIRS,
+            std::cmp::min(
+                FILE_TREE_MAX_DEPTH,
+                Path::new(path).components().count() as u32 + 1,
+            ),
             FILE_TREE_MAX_ENTRIES,
         )
         .await
@@ -301,6 +348,57 @@ impl ProjectService {
         crate::project_info::git_show(project.cwd(), sha).await
     }
 
+    pub(super) async fn git_for(
+        &self,
+        project: &ProjectContext,
+        force: bool,
+    ) -> nonoclaw_tools::vm::git::Snapshot {
+        if !force {
+            let cache = self.git_cache.lock().await;
+            if let Some(cache) = cache.as_ref().filter(|cache| {
+                cache.cwd == project.cwd() && cache.fetched_at.elapsed() < GIT_CACHE_TTL
+            }) {
+                return cache.snapshot.clone();
+            }
+        }
+        let snapshot = nonoclaw_tools::vm::git::snapshot(project.cwd()).await;
+        *self.git_cache.lock().await = Some(GitCache {
+            cwd: project.cwd().to_path_buf(),
+            fetched_at: std::time::Instant::now(),
+            snapshot: snapshot.clone(),
+        });
+        snapshot
+    }
+
+    pub(super) async fn cached_models_health(
+        &self,
+        cwd: &Path,
+    ) -> Option<Vec<super::protocol::ModelHealthEntry>> {
+        let cache = self.models_health_cache.lock().await;
+        cache
+            .as_ref()
+            .filter(|cache| {
+                cache.cwd == cwd && cache.fetched_at.elapsed() < MODELS_HEALTH_CACHE_TTL
+            })
+            .map(|cache| cache.results.clone())
+    }
+
+    pub(super) async fn store_models_health(
+        &self,
+        cwd: &Path,
+        results: Vec<super::protocol::ModelHealthEntry>,
+    ) {
+        *self.models_health_cache.lock().await = Some(ModelsHealthCache {
+            cwd: cwd.to_path_buf(),
+            fetched_at: std::time::Instant::now(),
+            results,
+        });
+    }
+
+    pub(super) fn tool_schema(&self, name: &str) -> Option<serde_json::Value> {
+        self.registry.find(name).map(|tool| tool.input_schema())
+    }
+
     pub(super) async fn open_for(
         &self,
         project: &ProjectContext,
@@ -356,15 +454,22 @@ fn balance_fingerprint(entries: &[(String, nonoclaw_engine::ProviderBillingEntry
     hasher.finish()
 }
 
-fn build_file_tree(root: &Path) -> Vec<FileEntry> {
+fn build_file_tree(root: &Path, max_depth: u32) -> Vec<FileEntry> {
     let mut entries = Vec::new();
     let mut count = 0;
-    walk_dir(root, root, 0, &mut entries, &mut count);
+    walk_dir(root, root, 0, max_depth, &mut entries, &mut count);
     entries
 }
 
-fn walk_dir(root: &Path, dir: &Path, depth: u32, out: &mut Vec<FileEntry>, count: &mut usize) {
-    if depth >= FILE_TREE_MAX_DEPTH || *count >= FILE_TREE_MAX_ENTRIES {
+fn walk_dir(
+    root: &Path,
+    dir: &Path,
+    depth: u32,
+    max_depth: u32,
+    out: &mut Vec<FileEntry>,
+    count: &mut usize,
+) {
+    if depth >= max_depth || *count >= FILE_TREE_MAX_ENTRIES {
         return;
     }
     let Ok(read) = std::fs::read_dir(dir) else {
@@ -407,9 +512,38 @@ fn walk_dir(root: &Path, dir: &Path, depth: u32, out: &mut Vec<FileEntry>, count
         });
         *count += 1;
         if is_dir {
-            walk_dir(root, &entry.path(), depth + 1, out, count);
+            walk_dir(root, &entry.path(), depth + 1, max_depth, out, count);
         }
     }
+}
+
+fn build_file_tree_at(root: &Path, relative: &str, max_depth: u32) -> Vec<FileEntry> {
+    let target = Path::new(relative);
+    if target.is_absolute()
+        || target
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+        || target
+            .components()
+            .any(|part| matches!(part, std::path::Component::Normal(name) if name == ".git"))
+    {
+        return Vec::new();
+    }
+    let dir = root.join(target);
+    if !dir.is_dir() {
+        return Vec::new();
+    }
+    let mut entries = Vec::new();
+    let mut count = 0;
+    walk_dir(
+        root,
+        &dir,
+        target.components().count() as u32,
+        max_depth,
+        &mut entries,
+        &mut count,
+    );
+    entries
 }
 
 fn resolve_within(roots: &[PathBuf], relative: &str) -> Option<PathBuf> {
@@ -545,7 +679,7 @@ mod tests {
         std::fs::write(temp.path().join("visible.txt"), "ok").unwrap();
         std::fs::create_dir(temp.path().join("target")).unwrap();
         std::fs::write(temp.path().join("target/hidden.txt"), "no").unwrap();
-        let entries = build_file_tree(temp.path());
+        let entries = build_file_tree(temp.path(), FILE_TREE_MAX_DEPTH);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].path, "visible.txt");
     }
@@ -558,7 +692,7 @@ mod tests {
         std::fs::write(temp.path().join(".nonoclaw/rules/a.md"), "rule").unwrap();
         std::fs::write(temp.path().join(".gitignore"), "x").unwrap();
         std::fs::write(temp.path().join("visible.txt"), "ok").unwrap();
-        let entries = build_file_tree(temp.path());
+        let entries = build_file_tree(temp.path(), FILE_TREE_MAX_DEPTH);
         let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
         assert!(paths.contains(&".nonoclaw"));
         assert!(paths.contains(&".nonoclaw/NONOCLAW.md"));
