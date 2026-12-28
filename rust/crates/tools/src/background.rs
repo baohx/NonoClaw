@@ -17,7 +17,6 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-const MAX_RETAINED_TASKS: usize = 256;
 const MAX_TERMINAL_TASKS: usize = 128;
 
 fn now_timestamp() -> String {
@@ -279,9 +278,7 @@ fn prune_terminal_tasks(state: &mut ManagerState) {
         .filter(|task| task.task.status.is_terminal())
         .count();
     let over_limit = terminal_count.saturating_sub(MAX_TERMINAL_TASKS);
-    let over_total = state.tasks.len().saturating_sub(MAX_RETAINED_TASKS);
-    let remove_count = over_limit.max(over_total);
-    if remove_count == 0 {
+    if over_limit == 0 {
         return;
     }
     let mut candidates = state
@@ -297,7 +294,7 @@ fn prune_terminal_tasks(state: &mut ManagerState) {
         })
         .collect::<Vec<_>>();
     candidates.sort_by(|left, right| left.1.cmp(&right.1));
-    for (id, _, output_path) in candidates.into_iter().take(remove_count) {
+    for (id, _, output_path) in candidates.into_iter().take(over_limit) {
         state.tasks.remove(&id);
         let _ = std::fs::remove_file(output_path);
     }
@@ -485,6 +482,31 @@ mod tests {
             MAX_TERMINAL_TASKS
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pruning_does_not_drop_running_tasks_when_all_slots_are_busy() {
+        let mut state = ManagerState::default();
+        for index in 0..300 {
+            state.tasks.insert(
+                format!("running-{index}"),
+                ManagedTask {
+                    task: BackgroundTask {
+                        id: format!("running-{index}"),
+                        command: "sleep".into(),
+                        status: TaskStatus::Running,
+                        output_path: PathBuf::new(),
+                        exit_code: None,
+                        started_at: format!("{index:03}"),
+                        completed_at: None,
+                    },
+                    cancel: CancellationToken::new(),
+                    notified: false,
+                },
+            );
+        }
+        prune_terminal_tasks(&mut state);
+        assert_eq!(state.tasks.len(), 300);
     }
 
     #[cfg(unix)]
