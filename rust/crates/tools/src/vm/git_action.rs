@@ -186,6 +186,7 @@ impl Outcome {
 
 #[derive(Deserialize)]
 #[serde(untagged)]
+#[allow(clippy::large_enum_variant)]
 enum Reply {
     Verify {
         check: BTreeMap<String, Option<String>>,
@@ -393,7 +394,7 @@ async fn execute(cwd: &Path, action: Action, request_id: Option<String>) -> Resu
                 let publish: Result<Outcome> = Err(anyhow::anyhow!("当前平台不支持从 VM 首次发布"));
                 publish.unwrap_or_else(|err| {
                     Outcome::failed(
-                        &err.chain()
+                        err.chain()
                             .map(|e| e.to_string())
                             .collect::<Vec<_>>()
                             .join("。"),
@@ -693,7 +694,13 @@ async fn run(
 }
 
 pub async fn apply(cwd: &Path, action: Action, request_id: Option<String>) -> Outcome {
-    let seconds = if matches!(action, Action::Fetch { background: true, .. }) {
+    let seconds = if matches!(
+        action,
+        Action::Fetch {
+            background: true,
+            ..
+        }
+    ) {
         25
     } else if matches!(
         action,
@@ -710,7 +717,7 @@ pub async fn apply(cwd: &Path, action: Action, request_id: Option<String>) -> Ou
     .await
     {
         Ok(Ok(result)) => result,
-        Ok(Err(error)) => Outcome::failed(&error.to_string()),
+        Ok(Err(error)) => Outcome::failed(error.to_string()),
         Err(_) => Outcome::failed("操作超时，请先核对历史和远端状态，避免重复操作"),
     }
 }

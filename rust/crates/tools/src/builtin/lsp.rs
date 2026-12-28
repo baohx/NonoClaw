@@ -9,7 +9,6 @@ use nonoclaw_core::{Error, PermissionResult, Result};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
-use crate::builtin::resolve_path;
 use crate::tool::{Tool, ToolCtx, ToolResult};
 use crate::vm::{project, workspace};
 
@@ -57,7 +56,7 @@ impl Navigation<'_> {
                 message: "expected a text file".into(),
             });
         }
-        let path = resolve_path(self.cwd, file);
+        let path = workspace::local_path(self.cwd, file)?;
         let content = std::fs::read_to_string(&path).map_err(|e| Error::Tool {
             tool: "LSP".into(),
             message: format!("read: {e}"),

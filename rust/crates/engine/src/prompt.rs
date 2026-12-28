@@ -16,20 +16,15 @@ use crate::skills::{SkillDisclosure, SkillsManager};
 /// keeps identity + safety + task-completion. `Ultra` uses a purpose-built,
 /// compact agent contract and removes redundant tool prose. `Custom` lets
 /// callers pick an explicit set of section names.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum PromptProfile {
     Full,
     Minimal,
     Ultra,
     /// Compact instructions and on-demand tool discovery for coding tasks.
+    #[default]
     Lean,
     Custom(std::collections::HashSet<String>),
-}
-
-impl Default for PromptProfile {
-    fn default() -> Self {
-        Self::Lean
-    }
 }
 
 impl PromptProfile {
@@ -284,6 +279,7 @@ pub fn build_system_blocks(
 
 /// Like [`build_system_blocks`] but lets callers pick a [`PromptProfile`]
 /// to slim the prompt for compact models or cost-sensitive runs.
+#[allow(clippy::too_many_arguments)]
 pub fn build_system_blocks_with_profile(
     cwd: &std::path::Path,
     system: &SystemContext,
@@ -311,6 +307,7 @@ pub fn build_system_blocks_with_profile(
 
 /// Measured variant used by the engine's content-free token budget event.
 /// Every string appended to the system array is attributed to one component.
+#[allow(clippy::too_many_arguments)]
 pub fn build_system_blocks_with_profile_measured(
     cwd: &std::path::Path,
     _system: &SystemContext,

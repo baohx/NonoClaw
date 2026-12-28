@@ -12,6 +12,8 @@ pub enum Route {
 }
 
 static ROUTE: RwLock<Route> = RwLock::new(Route::Environment);
+
+type ClientPool = Arc<Mutex<Option<(Route, Arc<Client>)>>>;
 pub fn set_route(next: Route) {
     // Snapshot before project settings can populate process environment.
     let _ = bypass();
@@ -92,7 +94,7 @@ pub fn configure_command(cmd: &mut tokio::process::Command) {
 #[derive(Clone)]
 pub struct RoutedClient {
     configure: fn(ClientBuilder) -> ClientBuilder,
-    pool: Arc<Mutex<Option<(Route, Arc<Client>)>>>,
+    pool: ClientPool,
 }
 
 impl RoutedClient {

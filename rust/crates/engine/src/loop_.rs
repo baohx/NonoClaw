@@ -951,17 +951,15 @@ fn plain_user_texts(messages: &[Message]) -> Vec<String> {
     messages
         .iter()
         .filter(|message| is_plain_history_user(message))
-        .filter_map(|message| match &message.content {
-            MessageContent::Text(text) => Some(text.clone()),
-            MessageContent::Blocks(blocks) => Some(
-                blocks
-                    .iter()
-                    .filter_map(|block| match block {
-                        ContentBlock::Text { text, .. } => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect::<String>(),
-            ),
+        .map(|message| match &message.content {
+            MessageContent::Text(text) => text.clone(),
+            MessageContent::Blocks(blocks) => blocks
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<String>(),
         })
         .filter(|text| !text.is_empty())
         .collect()
@@ -1270,6 +1268,7 @@ pub struct EngineOptions {
     /// agent profile declares a `model` override. `None` in unit tests and when
     /// no configuration was loaded; profile model overrides then fall back to
     /// the shared subagent client with a warning.
+    #[allow(clippy::type_complexity)]
     pub subagent_client_factory: Option<Arc<dyn Fn(&str) -> Result<Arc<Client>> + Send + Sync>>,
     /// Chars-per-token divisor for the token estimator. Default 4 (Claude).
     /// DeepSeek / GLM tokenize Chinese text more aggressively — set to 2–3
@@ -1379,7 +1378,7 @@ impl Default for EngineOptions {
             chars_per_token: 4,
             context_window: None,
             max_budget_usd: None,
-            wall_time_limit_seconds: None,
+            wall_time_limit_seconds: Some(crate::settings::DEFAULT_WALL_TIME_LIMIT_SECONDS),
             environment: None,
             token_mode: crate::budget::TokenMode::default(),
             context_budget: crate::budget::ContextBudget::default(),
@@ -1969,14 +1968,13 @@ impl QueryEngine {
         // run boundary so the in-run prefix bytes stay stable.
         if self.options.auto_compact {
             let (microd, micro_count) = crate::compact::micro_compact(&self.messages, 0);
-            if micro_count > 0 {
-                if self
+            if micro_count > 0
+                && self
                     .persist_compaction(microd.clone(), self.session_revision)
                     .await
-                {
-                    self.messages = microd;
-                    self.cache.invalidate_message_char_cache();
-                }
+            {
+                self.messages = microd;
+                self.cache.invalidate_message_char_cache();
             }
         }
         self.cache.frozen_idx = self.messages.len();
@@ -5214,7 +5212,8 @@ mod tests {
                 false,
             )])),
         ];
-        let prepared = prepare_messages_for_request(true, None, &messages, true, 1_000_000, 10_000, 0);
+        let prepared =
+            prepare_messages_for_request(true, None, &messages, true, 1_000_000, 10_000, 0);
         let serialized = serde_json::to_string(&prepared).unwrap();
         assert!(!serialized.contains("hunter2"), "kv secret leaked");
         assert!(!serialized.contains("MIIEow"), "private key body leaked");

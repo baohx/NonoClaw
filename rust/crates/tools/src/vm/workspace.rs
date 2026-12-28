@@ -149,7 +149,7 @@ pub fn display_guest_search_output(cwd: &Path, output: &str, isolated: bool) -> 
         .lines()
         .map(|line| {
             if let Some(rest) = line.strip_prefix(&prefix) {
-                format!("{rest}")
+                rest.to_string()
             } else {
                 line.to_string()
             }
@@ -226,6 +226,31 @@ pub fn project_path(cwd: &Path, raw: &str) -> Result<String> {
         isolated(&backend::settings_for(cwd)),
         backend::is_native(cwd),
     )
+}
+
+/// Resolve a local workspace path with the same containment and credential
+/// checks used by VM-backed file tools. This is used by local-only readers
+/// such as LSP, which must not turn an absolute path into an arbitrary host
+/// file read when no VM backend is active.
+pub fn local_path(cwd: &Path, raw: &str) -> Result<PathBuf> {
+    let root = cwd
+        .canonicalize()
+        .map_err(|e| unavailable(format!("workspace is unavailable: {e}")))?;
+    let candidate = host_path_for_input(&root, raw, false);
+    let path = candidate
+        .canonicalize()
+        .map_err(|e| unavailable(format!("path is unavailable: {e}")))?;
+    if !path.starts_with(&root) {
+        return Err(unavailable(
+            "path outside the current project is not allowed",
+        ));
+    }
+    if crate::sensitive::is_sensitive_path(&path) {
+        return Err(unavailable(
+            "paths that may contain credentials are not allowed",
+        ));
+    }
+    Ok(path)
 }
 
 async fn instruction_lock<'a>(
@@ -459,6 +484,17 @@ mod tests {
         ] {
             assert!(native_path(cwd, path).is_err(), "accepted {path}");
         }
+    }
+
+    #[test]
+    fn local_path_rejects_escape_and_sensitive_files() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("README.md"), "ok").unwrap();
+        std::fs::write(root.path().join(".env"), "TOKEN=secret").unwrap();
+        assert!(local_path(root.path(), "README.md").is_ok());
+        assert!(local_path(root.path(), ".env").is_err());
+        assert!(local_path(root.path(), "/etc/passwd").is_err());
+        assert!(local_path(root.path(), "../passwd").is_err());
     }
 
     #[test]

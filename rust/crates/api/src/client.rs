@@ -276,7 +276,7 @@ pub fn normalize_usage_to_anthropic_shape(
     format: ApiFormat,
 ) -> nonoclaw_core::Usage {
     match format {
-        ApiFormat::Anthropic => usage.clone(),
+        ApiFormat::Anthropic => *usage,
         _ => {
             let read = usage.cache_read_input_tokens;
             let creation = usage.cache_creation_input_tokens;
@@ -426,15 +426,16 @@ impl Client {
             ));
         }
         validate_base_url(&base_url)?;
-        let http = crate::network::RoutedClient::new(|builder| builder
-            .user_agent(concat!("nonoclaw/", env!("CARGO_PKG_VERSION")))
-            .connect_timeout(std::time::Duration::from_secs(30))
-            // Read (inactivity) timeout, not a total request deadline: an
-            // SSE stream with a long native-thinking phase can legitimately
-            // run well past 300s while chunks keep arriving; a total timeout
-            // kills it mid-flight ("error decoding response body").
-            .read_timeout(std::time::Duration::from_secs(STREAM_READ_TIMEOUT_SECS))
-        );
+        let http = crate::network::RoutedClient::new(|builder| {
+            builder
+                .user_agent(concat!("nonoclaw/", env!("CARGO_PKG_VERSION")))
+                .connect_timeout(std::time::Duration::from_secs(30))
+                // Read (inactivity) timeout, not a total request deadline: an
+                // SSE stream with a long native-thinking phase can legitimately
+                // run well past 300s while chunks keep arriving; a total timeout
+                // kills it mid-flight ("error decoding response body").
+                .read_timeout(std::time::Duration::from_secs(STREAM_READ_TIMEOUT_SECS))
+        });
         Ok(Client {
             http,
             api_key,
@@ -494,7 +495,7 @@ impl Client {
             m.contains("v4-pro") || m.contains("v4_pro")
         } {
             capabilities.images = CapabilityStatus::Unsupported {
-                reason: "DeepSeek V4-Pro is text-only; use deepseek-flash for images".into(),
+                reason: "DeepSeek V4-Pro is text-only; use deepseek-flash for images",
             };
         }
         capabilities
@@ -570,7 +571,8 @@ impl Client {
     /// Liveness probes have no turn parameters.
     fn request(&self, url: String, params: Option<&RequestParams>) -> reqwest::RequestBuilder {
         let mut req = self
-            .http.current()
+            .http
+            .current()
             .post(url)
             .header("content-type", "application/json");
         match self.format {
@@ -4152,6 +4154,7 @@ mod tests {
         (format!("http://{address}"), task)
     }
 
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn terminal_frames_stop_before_invalid_data_on_an_open_connection() {
         let _env_guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -4180,6 +4183,7 @@ mod tests {
         }
     }
 
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn pre_stream_retry_is_bounded_and_emits_trace_event() {
         let _env_guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -4238,6 +4242,7 @@ mod tests {
         )));
     }
 
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn cancellation_preserves_received_partial_content() {
         let _env_guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -4268,6 +4273,7 @@ mod tests {
         ));
     }
 
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn mid_stream_transport_failure_returns_structured_partial_output() {
         let _env_guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());

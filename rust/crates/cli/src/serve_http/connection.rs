@@ -1995,7 +1995,7 @@ async fn handle_ws(
                 let total = snapshot.messages.len();
                 let before = before.unwrap_or(0).min(total);
                 let page = match selected_session
-                    .history_page(before, limit.max(1).min(500))
+                    .history_page(before, limit.clamp(1, 500))
                     .await
                 {
                     Ok(page) => page,

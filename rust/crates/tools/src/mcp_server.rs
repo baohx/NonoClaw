@@ -222,7 +222,10 @@ mod tests {
             .iter()
             .filter_map(|tool| tool["name"].as_str())
             .collect();
-        assert_eq!(names.len(), 25);
+        // The built-in registry currently exposes 26 MCP-safe tools. Keep the
+        // count assertion synchronized with the actual registry so a newly
+        // added safe tool cannot silently disappear from the MCP surface.
+        assert_eq!(names.len(), 26);
         assert!(names.contains(&"VmDesktop"));
         assert!(names.contains(&"Read"));
         assert!(names.contains(&"VideoGenerate"));

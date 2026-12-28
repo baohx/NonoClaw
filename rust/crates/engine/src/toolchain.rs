@@ -152,9 +152,11 @@ where
         on_update(report.clone());
         report.entries[index] = previous_entry;
     }
-    let probes = futures::future::join_all(EXECUTABLE_NAMES.iter().map(|name| {
-        probe_one(config, settings, name, timeout, output_limit)
-    }))
+    let probes = futures::future::join_all(
+        EXECUTABLE_NAMES
+            .iter()
+            .map(|name| probe_one(config, settings, name, timeout, output_limit)),
+    )
     .await;
     for (index, probe) in probes.into_iter().enumerate() {
         report.entries[index] = probe;

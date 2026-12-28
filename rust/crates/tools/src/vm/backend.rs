@@ -58,11 +58,7 @@ fn project_key_with_roots(
     home: Option<PathBuf>,
 ) -> PathBuf {
     let (canonical, root) = canonical_and_private_root(cwd, configured, home);
-    let key = canonical
-        .to_string_lossy()
-        .trim_start_matches(['/', '\\'])
-        .replace(['/', '\\', ':'], "-");
-    root.join("projects").join(key)
+    super::super::project_identity::project_storage_dir(&root, &canonical)
 }
 
 pub(super) fn private_data_root(cwd: &Path) -> PathBuf {
@@ -594,7 +590,11 @@ mod tests {
         let home = PathBuf::from("/home/tester");
         let key =
             project_key_with_roots(project, Some(project.join(".nonoclaw")), Some(home.clone()));
-        assert_eq!(key, home.join(".nonoclaw/projects/workspace-project"));
+        assert_eq!(
+            key,
+            home.join(".nonoclaw/projects")
+                .join(crate::project_identity::project_id(project))
+        );
         assert!(!key.starts_with(project));
         assert_eq!(
             project_key_with_roots(
@@ -608,7 +608,9 @@ mod tests {
         let external = PathBuf::from("/var/lib/nonoclaw");
         assert_eq!(
             project_key_with_roots(project, Some(external.clone()), Some(home)),
-            external.join("projects/workspace-project")
+            external
+                .join("projects")
+                .join(crate::project_identity::project_id(project))
         );
     }
 

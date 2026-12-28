@@ -451,7 +451,7 @@ mod tests {
     fn build_is_incremental_and_search_finds_recall() {
         let cwd = std::env::temp_dir().join(format!("sessidx2-{}", uuid::Uuid::new_v4()));
         let sessions = cwd.join("sessions");
-        std::fs::create_dir_all(&cwd.join(".nonoclaw/memory")).unwrap();
+        std::fs::create_dir_all(cwd.join(".nonoclaw/memory")).unwrap();
         write_session(
             &sessions,
             "aaa",

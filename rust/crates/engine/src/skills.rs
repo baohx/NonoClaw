@@ -999,7 +999,7 @@ pub fn parse_skill(path: &Path) -> Option<Skill> {
         .and_then(|p| p.file_name())
         .and_then(|n| n.to_str())
         .map(|s| s.to_string());
-    let source = path.parent().map(|p| display_path(p)).unwrap_or_default();
+    let source = path.parent().map(display_path).unwrap_or_default();
 
     let mut skill = parse_skill_str(&text, fallback_name.as_deref(), &source)?;
 

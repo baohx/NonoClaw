@@ -19,7 +19,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use nonoclaw_api::{
     ApiFormat, Client, ClientConfig, ClientFactory, ClientPurpose, ThinkingConfig, DEFAULT_BASE_URL,
@@ -34,7 +34,10 @@ use crate::budget::{ContextBudget, ContextBudgetSettings, TokenMode};
 use crate::EngineOptions;
 
 pub const DEFAULT_MODEL: &str = "claude-sonnet-4-5-20250929";
-pub const DEFAULT_MAX_TURNS: u32 = 99_999;
+/// Conservative default for interactive and headless runs. Callers can raise
+/// it explicitly after setting an appropriate budget and wall-clock limit.
+pub const DEFAULT_MAX_TURNS: u32 = 200;
+pub const DEFAULT_WALL_TIME_LIMIT_SECONDS: u64 = 60 * 60;
 pub const DEFAULT_MAX_TOKENS: u32 = 8192;
 // Used only when the provider does not report a context window. Providers
 // with a known window derive a safer limit from that window below.
@@ -77,7 +80,7 @@ pub const CONFIG_REFERENCE: &[ConfigFieldReference] = &[
     },
     ConfigFieldReference {
         name: "maxTurns",
-        description: "Maximum agent turns per run (default 99,999).",
+        description: "Maximum agent turns per run (default 200).",
     },
     ConfigFieldReference {
         name: "maxTokens",
@@ -1688,7 +1691,9 @@ impl ResolvedConfig {
             chars_per_token,
             context_window,
             max_budget_usd: overrides.max_budget_usd,
-            wall_time_limit_seconds: overrides.wall_time_limit_seconds,
+            wall_time_limit_seconds: overrides
+                .wall_time_limit_seconds
+                .or(Some(DEFAULT_WALL_TIME_LIMIT_SECONDS)),
             environment: None,
             token_mode,
             context_budget,
@@ -2914,13 +2919,7 @@ fn record_environment_reference_sources(
         // field attributed to its settings file.
         if let Some((variable, true)) = environment_reference_names(raw).into_iter().next() {
             if environment.get(&variable).is_some() {
-                set_scalar_source(
-                    sources,
-                    &field,
-                    ConfigSource::Environment {
-                        variable: variable.into(),
-                    },
-                );
+                set_scalar_source(sources, &field, ConfigSource::Environment { variable });
             }
         }
     };
@@ -3445,9 +3444,50 @@ pub fn apply_settings_env(settings: &SettingsFile) {
     let Some(environment) = &settings.env else {
         return;
     };
+    let mut applied = applied_settings_env().lock().unwrap();
     for (key, value) in environment {
         if !value.is_empty() && std::env::var_os(key).is_none() {
             std::env::set_var(key, value);
+            applied.insert(key.clone(), value.clone());
+        }
+    }
+}
+
+// `settings.env` is exported for subprocesses that only read process env. Keep
+// a record of values that this compatibility bridge injected so a project
+// switch can remove them before resolving the next project's settings. Without
+// this, process-wide env precedence makes the first project's credentials win
+// for every later project in the same server process.
+static APPLIED_SETTINGS_ENV: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+fn applied_settings_env() -> &'static Mutex<HashMap<String, String>> {
+    APPLIED_SETTINGS_ENV.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Remove values previously injected by [`apply_settings_env`]. Explicit
+/// process values and values changed by a caller are preserved. The returned
+/// entries can be restored if preparing a replacement project fails.
+pub fn clear_applied_settings_env() -> Vec<(String, String)> {
+    let mut applied = applied_settings_env().lock().unwrap();
+    let entries = std::mem::take(&mut *applied);
+    let mut removed = Vec::new();
+    for (key, value) in entries {
+        if std::env::var(&key).ok().as_deref() == Some(value.as_str()) {
+            std::env::remove_var(&key);
+            removed.push((key, value));
+        }
+    }
+    removed
+}
+
+/// Restore settings env values after a failed project preparation, while
+/// preserving any value supplied by another caller in the meantime.
+pub fn restore_applied_settings_env(values: &[(String, String)]) {
+    let mut applied = applied_settings_env().lock().unwrap();
+    for (key, value) in values {
+        if std::env::var_os(key).is_none() {
+            std::env::set_var(key, value);
+            applied.insert(key.clone(), value.clone());
         }
     }
 }
@@ -3566,7 +3606,10 @@ mod tests {
         let options = config.resolve_run(RunConfigOverrides::default()).options;
         assert_eq!(options.context_window, Some(1_048_576));
         assert_eq!(options.compact_threshold_tokens, 1_013_760);
-        assert_eq!(crate::loop_::prefire_limit(options.compact_threshold_tokens), 811_008);
+        assert_eq!(
+            crate::loop_::prefire_limit(options.compact_threshold_tokens),
+            811_008
+        );
     }
 
     #[test]
@@ -4811,9 +4854,11 @@ mod tests {
 
     #[test]
     fn apply_settings_env_exports_as_fallback() {
+        let _guard = crate::TEST_ENV_LOCK.lock().unwrap();
         // Use unlikely-to-collide keys and restore whatever was there.
         let key = "NONOCLAW_TEST_ENV_FALLBACK_KEY";
         let saved = std::env::var_os(key);
+        clear_applied_settings_env();
         unsafe { std::env::remove_var(key) };
 
         // No env block → no-op.
@@ -4828,9 +4873,21 @@ mod tests {
         apply_settings_env(&settings);
         assert_eq!(std::env::var(key).unwrap(), "from-file");
 
+        let removed = clear_applied_settings_env();
+        assert_eq!(removed, vec![(key.to_string(), "from-file".to_string())]);
+        assert!(std::env::var_os(key).is_none());
+
+        let next_settings = serde_json::from_str::<SettingsFile>(&format!(
+            r#"{{"env": {{"{key}": "from-next-project"}}}}"#
+        ))
+        .unwrap();
+        apply_settings_env(&next_settings);
+        assert_eq!(std::env::var(key).unwrap(), "from-next-project");
+
         unsafe { std::env::set_var(key, "from-process") };
-        apply_settings_env(&settings);
+        apply_settings_env(&next_settings);
         assert_eq!(std::env::var(key).unwrap(), "from-process");
+        clear_applied_settings_env();
 
         match saved {
             Some(v) => unsafe { std::env::set_var(key, v) },

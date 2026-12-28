@@ -152,8 +152,7 @@ fn read_task(cwd: &Path, id: &str) -> Option<Value> {
     let text = std::fs::read_to_string(ledger_path(cwd)).ok()?;
     text.lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|entry| entry.get("id").and_then(Value::as_str) == Some(id))
-        .last()
+        .rfind(|entry| entry.get("id").and_then(Value::as_str) == Some(id))
 }
 
 fn append_task(cwd: &Path, task: &Value) -> Result<()> {
@@ -401,7 +400,7 @@ impl Tool for VideoGenerateTool {
         append_task(ctx.cwd, &task)?;
 
         match self
-            .run_to_completion(&cancel, ctx, &task_id, &profile, &prompt, &images)
+            .run_to_completion(&cancel, ctx, &task_id, profile, &prompt, &images)
             .await
         {
             Ok(file_path) => {
@@ -442,7 +441,8 @@ impl VideoGenerateTool {
 
         // Submit.
         let payload = build_payload(&profile.name, prompt, images);
-        let response = client.current()
+        let response = client
+            .current()
             .post(&url)
             .header("Authorization", format!("Bearer {}", profile.api_key))
             .json(&payload)
@@ -490,7 +490,8 @@ impl VideoGenerateTool {
                     POLL_BUDGET.as_secs()
                 ));
             }
-            let response = client.current()
+            let response = client
+                .current()
                 .get(&query_url)
                 .header("Authorization", format!("Bearer {}", profile.api_key))
                 .timeout(SUBMIT_TIMEOUT)
@@ -539,7 +540,8 @@ impl VideoGenerateTool {
 
         // Download.
         let _ = update_status(ctx.cwd, task_id, "downloading", None);
-        let bytes = client.current()
+        let bytes = client
+            .current()
             .get(&video_url)
             .timeout(DOWNLOAD_TIMEOUT)
             .send()

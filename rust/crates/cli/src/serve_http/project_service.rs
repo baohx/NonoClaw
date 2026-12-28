@@ -85,16 +85,17 @@ impl ProjectService {
         let balances = self
             .fetch_balances_with_timeout(project.config(), Some(std::time::Duration::from_secs(3)))
             .await;
-        let info = self.gather_with(
-            &project,
-            model,
-            project.config(),
-            false,
-            None,
-            &mut |_| {},
-            balances,
-        )
-        .await;
+        let info = self
+            .gather_with(
+                &project,
+                model,
+                project.config(),
+                false,
+                None,
+                &mut |_| {},
+                balances,
+            )
+            .await;
         tracing::info!(
             elapsed_ms = started.elapsed().as_millis() as u64,
             project = %project.cwd().display(),
@@ -162,6 +163,7 @@ impl ProjectService {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn gather_with(
         &self,
         project: &ProjectContext,

@@ -1,5 +1,5 @@
-# NonoClaw — Rust rewrite of Claude Code (agent CLI).
-# `src/` at the repo root is the immutable TypeScript reference implementation.
+# NonoClaw — Rust agent CLI and desktop runtime.
+# The TypeScript reference implementation lives under `frontend/src/`.
 [workspace]
 resolver = "2"
 members = [
@@ -15,7 +15,7 @@ version = "1.0.0"
 edition = "2021"
 rust-version = "1.82"
 license = "MIT"
-repository = "https://github.com/anthropics/claude-code"
+repository = "https://github.com/baohx/NonoClaw"
 
 # Shared dependency versions — reference from each crate as `dep.workspace = true`.
 [workspace.dependencies]

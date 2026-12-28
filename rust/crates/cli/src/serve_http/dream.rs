@@ -17,8 +17,9 @@
 //! automation) with a fixed four-phase prompt, restricted to read + Memory
 //! tools, low max_turns.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use tokio::sync::Mutex;
@@ -33,40 +34,86 @@ use super::connection::AppState;
 /// the loser skips its round. Released on drop (or process exit).
 struct DreamLock {
     _file: Option<std::fs::File>,
+    path: Option<PathBuf>,
+}
+
+fn held_dream_locks() -> &'static StdMutex<HashSet<PathBuf>> {
+    static HELD: OnceLock<StdMutex<HashSet<PathBuf>>> = OnceLock::new();
+    HELD.get_or_init(|| StdMutex::new(HashSet::new()))
 }
 
 impl DreamLock {
     /// Try to acquire the per-project dream lock (non-blocking). Returns
-    /// `None` only when another process holds it; IO errors degrade to an
-    /// unlocked guard so a transient failure never disables dreaming.
+    /// `None` means another process holds it or the lock could not be safely
+    /// created. Dreaming must fail closed when its cross-process guard fails.
     fn try_acquire(cwd: &Path) -> Option<DreamLock> {
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
-            let dir = nonoclaw_engine::session::project_dir(cwd)?;
-            let _ = std::fs::create_dir_all(&dir);
-            let path = dir.join("last_dream.lock");
-            let Ok(file) = std::fs::OpenOptions::new()
+            let primary =
+                nonoclaw_engine::session::project_dir(cwd).map(|dir| dir.join("last_dream.lock"));
+            let mut path = primary.unwrap_or_else(|| cwd.join(".nonoclaw/last_dream.lock"));
+            if held_dream_locks().lock().unwrap().contains(&path) {
+                return None;
+            }
+            let file = match std::fs::OpenOptions::new()
                 .create(true)
                 .write(true)
                 .truncate(false)
                 .open(&path)
-            else {
-                tracing::warn!(path = %path.display(), "dream lock open failed; proceeding unlocked");
-                return Some(DreamLock { _file: None });
+            {
+                Ok(file) => file,
+                Err(primary_error) => {
+                    path = cwd.join(".nonoclaw/last_dream.lock");
+                    if let Some(parent) = path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    match std::fs::OpenOptions::new()
+                        .create(true)
+                        .write(true)
+                        .truncate(false)
+                        .open(&path)
+                    {
+                        Ok(file) => file,
+                        Err(error) => {
+                            tracing::warn!(
+                                path = %path.display(),
+                                ?primary_error,
+                                ?error,
+                                "dream lock open failed"
+                            );
+                            return None;
+                        }
+                    }
+                }
             };
             let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
             if rc != 0 {
                 tracing::debug!(path = %path.display(), "dream skipped: another process holds the dream lock");
                 return None;
             }
-            Some(DreamLock { _file: Some(file) })
+            held_dream_locks().lock().unwrap().insert(path.clone());
+            Some(DreamLock {
+                _file: Some(file),
+                path: Some(path),
+            })
         }
         #[cfg(not(unix))]
         {
             // No flock on non-unix; single-serve assumption.
             let _ = cwd;
-            Some(DreamLock { _file: None })
+            Some(DreamLock {
+                _file: None,
+                path: None,
+            })
+        }
+    }
+}
+
+impl Drop for DreamLock {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            held_dream_locks().lock().unwrap().remove(&path);
         }
     }
 }
@@ -823,7 +870,7 @@ fn reward_brief_with_ledger(
         for s in sessions.iter().take(selected) {
             brief.push_str(&format!(
                 "- session {}（{} runs，均分 {:.2}，波动 {:.2}，最差 {}）：{}\n",
-                &s.session_id.chars().take(8).collect::<String>(),
+                s.session_id.chars().take(8).collect::<String>(),
                 s.runs,
                 s.mean,
                 s.std,
@@ -865,8 +912,8 @@ fn reward_brief_with_ledger(
         if (outcome.cache_read_tokens as f64) < 0.6 * denominator as f64 {
             low_hit_runs.push(format!(
                 "session {} run {}（{}/{}，{:.0}%）",
-                &outcome.session_id.chars().take(8).collect::<String>(),
-                &outcome.run_id.chars().take(8).collect::<String>(),
+                outcome.session_id.chars().take(8).collect::<String>(),
+                outcome.run_id.chars().take(8).collect::<String>(),
                 outcome.cache_read_tokens,
                 denominator,
                 100.0 * outcome.cache_read_tokens as f64 / denominator as f64,
@@ -1986,7 +2033,7 @@ mod tests {
         let dir = std::env::temp_dir().join("dream_reward_brief_priority");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let lines = vec![
+        let lines = [
             r#"{"type":"user","text":"t"}"#.to_string(),
             r#"{"kind":"run_outcome","run_id":"r1","status":"error","reward":-1.0,"turns":6,"detail":"boom"}"#.to_string(),
         ];

@@ -254,16 +254,18 @@ async fn export_workspace(tap_ip: &str, cwd: &Path) -> String {
     // export of this dir.
     let entry =
         format!("{subnet}(rw,sync,no_subtree_check,insecure,all_squash,anonuid=1000,anongid=1000)");
-    let script = format!(
-        r#"apk add --no-cache nfs-utils >/dev/null 2>&1
+    // Keep user-controlled paths out of the shell source. The container gets
+    // them as environment values and the shell passes them as quoted argv
+    // values to awk. This command runs privileged with the host PID namespace
+    // and /etc mounted, so interpolation here would be a host compromise.
+    let script = r#"apk add --no-cache nfs-utils >/dev/null 2>&1
 test -f /hostetc/exports || touch /hostetc/exports
-awk -v dir='{dir}' -v entry='{entry}' '
-  $1 == dir {{ if (index($0, entry) == 0) print $0 " " entry; else print $0; found=1; next }}
-  {{ print }}
-  END {{ if (!found) print dir " " entry }}
+awk -v dir="$NONOCLAW_EXPORT_DIR" -v entry="$NONOCLAW_EXPORT_ENTRY" '
+  $1 == dir { if (index($0, entry) == 0) print $0 " " entry; else print $0; found=1; next }
+  { print }
+  END { if (!found) print dir " " entry }
 ' /hostetc/exports > /tmp/e && cp /tmp/e /hostetc/exports
-nsenter -t 1 -m -n exportfs -ra 2>&1 || echo EXPORTFS_FAILED"#
-    );
+nsenter -t 1 -m -n exportfs -ra 2>&1 || echo EXPORTFS_FAILED"#;
     let out = Command::new("docker")
         .args([
             "run",
@@ -273,11 +275,17 @@ nsenter -t 1 -m -n exportfs -ra 2>&1 || echo EXPORTFS_FAILED"#
             "host",
             "-v",
             "/etc:/hostetc",
+            "-e",
+            "NONOCLAW_EXPORT_DIR",
+            "-e",
+            "NONOCLAW_EXPORT_ENTRY",
             "alpine",
             "sh",
             "-c",
-            &script,
+            script,
         ])
+        .env("NONOCLAW_EXPORT_DIR", &dir)
+        .env("NONOCLAW_EXPORT_ENTRY", &entry)
         .output()
         .await;
     match out {

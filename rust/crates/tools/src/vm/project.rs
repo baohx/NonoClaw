@@ -227,9 +227,7 @@ pub fn create_project(
     let existed = path.exists();
     let cwd = if existed {
         ensure!(path.is_dir(), "所选项目路径不是文件夹");
-        let cwd = path
-            .canonicalize()
-            .context("无法解析所选项目文件夹")?;
+        let cwd = path.canonicalize().context("无法解析所选项目文件夹")?;
         ensure!(
             cwd.read_dir()?.next().is_none(),
             "所选项目文件夹不为空，请使用“添加已有目录”打开现有项目"
