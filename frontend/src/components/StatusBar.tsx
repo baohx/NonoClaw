@@ -50,7 +50,7 @@ export default function StatusBar({ onNew, onOpenSessions, onShowQr, onWorkspace
 
   return <header className="deskbar">
     <div className={leftHidden ? "desk-brand folded" : "desk-brand"}>
-      {!leftHidden && <strong><Paw size={20}/>NonoClaw</strong>}
+      {!leftHidden && <strong><Paw size={20}/><span className="desk-name">NonoClaw <span className="desk-version">v{version}</span></span></strong>}
       <button title="切换侧栏" aria-label="切换侧栏" onClick={() => state().toggleLeftRail()}><Icon name="panel"/></button>
     </div>
     <div className="desk-title" title={title}>{title}</div>
