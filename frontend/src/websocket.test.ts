@@ -42,6 +42,15 @@ function resetStore(): void {
 
 {
   resetStore();
+  dispatchServerMessage({ type: "workspace_ready", root: "/native", model: "fixture" });
+  assert(useStore.getState().operation?.label === "正在准备项目", "workspace identity starts a visible project operation");
+  dispatchServerMessage({ type: "file_tree", root: "/native", entries: [] });
+  assert(useStore.getState().operation?.detail?.includes("项目文件已加载") === true, "file tree progress updates the project operation");
+  resetStore();
+}
+
+{
+  resetStore();
   const store = useStore.getState;
   const project = { path: "/one", name: "course", added_at: "" };
   store().setProjects([{ ...project, mode: "hybrid" }]);
@@ -79,6 +88,23 @@ function resetStore(): void {
   store().setProjectInfo(info);
   dispatchServerMessage({ type: "git_show", sha, output: "old patch" });
   assert(!store().pendingCommit && !store().projectInfo, "switch discards old patches and snapshots");
+  resetStore();
+}
+
+{
+  resetStore();
+  const store = useStore.getState;
+  const startedAt = 1700000000000;
+  store().setOperation({ kind: "git", status: "active", label: "正在执行 Git 操作", startedAt, updatedAt: startedAt });
+  const id = store().operation?.id;
+  store().setOperation({ kind: "git", status: "success", label: "Git 操作完成", detail: "main", startedAt, updatedAt: startedAt + 10 });
+  assert(!!id && store().operation?.id === id, "one operation keeps one stable ID across status updates");
+  assert(store().operationHistory.length === 1 && store().operationHistory[0].status === "success",
+    "operation history stores the latest state once");
+  dispatchServerMessage({ type: "error", operation: "github_mcp", message: "bridge unavailable" });
+  assert(store().operation?.status === "failure" && store().operation?.kind === "tool",
+    "background operation failures enter the global operation center");
+  assert(store().operationHistory.length === 2, "a distinct background failure gets its own history entry");
   resetStore();
 }
 
@@ -139,6 +165,20 @@ function resetStore(): void {
     type: "error", operation: "project_context_changed", message: "reconnecting",
   });
   assert(useStore.getState() === before, "project reconnect should not add chat errors");
+}
+
+{
+  resetStore();
+  dispatchServerMessage({
+    type: "info", session_id: "old-session", model: "fixture", available_models: [], project_root: "/old",
+  });
+  dispatchServerMessage({
+    type: "info", session_id: "new-session", model: "fixture", available_models: [], project_root: "/new",
+  });
+  const operation = useStore.getState().operation;
+  assert(operation?.kind === "project_sync" && operation.label === "项目已切换" && operation.projectRoot === "/new",
+    "project switch records the new authoritative project");
+  resetStore();
 }
 
 {

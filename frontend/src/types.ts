@@ -234,6 +234,7 @@ export type HarnessMode = "lean" | "ultra" | "full";
 
 export type OperationStatus = "active" | "waiting" | "cancelling" | "success" | "failure" | "info";
 export interface OperationState {
+  id: string;
   kind: "run" | "tool" | "project_sync" | "vm" | "git";
   status: OperationStatus;
   label: string;
@@ -241,9 +242,12 @@ export interface OperationState {
   runId?: string;
   toolName?: string;
   executionLocation?: string;
+  projectRoot?: string;
+  sessionId?: string;
   startedAt: number;
   updatedAt: number;
 }
+export type OperationInput = Omit<OperationState, "id"> & { id?: string };
 
 export interface InfoMsg {
   harness_mode?: HarnessMode | "minimal";

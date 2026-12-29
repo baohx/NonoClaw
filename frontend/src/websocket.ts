@@ -6,7 +6,7 @@ import { clearMobileAccessToken, getBrowserAccessToken, sanitizeBrowserText, san
 import { useStore } from "./store";
 import { acceptScopedEnvelope } from "./store/transitions";
 import { traceEntryFromEvent, traceTerminalEntry } from "./trace";
-import type { ClientMsg, GitResult, OperationState, ProjectChangeRequest, ProjectChangeResult, ProjectSwitchNotice, ScopedSubagentEvent, ServerMsg, SwitchProjectRequest } from "./types";
+import type { ClientMsg, GitResult, OperationInput, OperationState, ProjectChangeRequest, ProjectChangeResult, ProjectSwitchNotice, ScopedSubagentEvent, ServerMsg, SwitchProjectRequest } from "./types";
 
 const RECONNECT_DELAY_MS = 500;
 const MAX_RECONNECT_DELAY_MS = 10_000;
@@ -256,6 +256,16 @@ export function useWebSocket(url: string) {
           if (!latest.mounted || latest.socket !== socket
             || !useStore.getState().markDisconnected(generation)) return;
           interruptWrites(latest);
+          const currentOperation = useStore.getState().operation;
+          if (currentOperation && (currentOperation.status === "active" || currentOperation.status === "cancelling")) {
+            useStore.getState().setOperation({
+              ...currentOperation,
+              status: "waiting",
+              label: "连接中断，正在恢复",
+              detail: "当前任务状态会在重连后核对",
+              updatedAt: Date.now(),
+            });
+          }
           setRetrying(false);
           latest.socket = null;
           setBlockedSwitch(null);
@@ -454,6 +464,17 @@ export function useWebSocket(url: string) {
     }
     const runtime = runtimeRef.current;
     const socket = runtime.socket;
+    const current = useStore.getState();
+    if (message.type === "project_info_refresh") {
+      const now = Date.now();
+      current.setOperation({ kind: "project_sync", status: "active", label: "正在刷新项目状态", detail: "读取 VM、文件和 Git 权威来源", startedAt: now, updatedAt: now });
+    } else if (message.type === "git_refresh") {
+      const now = Date.now();
+      current.setOperation({ kind: "git", status: "active", label: "正在刷新 Git 状态", detail: current.projectInfo?.runtime?.git_authority === "vm" ? "读取 VM 仓库" : "读取宿主机仓库", startedAt: now, updatedAt: now });
+    } else if (message.type === "file_tree" && current.projectInfo?.runtime?.workspace_authority === "vm") {
+      const now = Date.now();
+      current.setOperation({ kind: "vm", status: "active", label: "正在读取 VM 工作区", detail: current.projectInfo.runtime.workspace_root, startedAt: now, updatedAt: now });
+    }
     // Control messages must not wait for a fresh stream event. A model can
     // spend a long time in a provider/tool call with no websocket traffic,
     // and delaying cancel until the stale-connection recovery path leaves
@@ -632,10 +653,25 @@ function scheduleDelta(text: string, thinking: boolean): void {
 export function dispatchServerMessage(message: ServerMsg): void {
   const state = useStore.getState();
   switch (message.type) {
-    case "info":
+    case "info": {
+      const previousRoot = state.fileTreeRoot;
       setBrowserHistoryRedaction(message.redact_history !== false);
       state.setInfo(message, setMobileAccessToken(message.auth_token));
+      if (previousRoot && message.project_root && previousRoot !== message.project_root) {
+        const now = Date.now();
+        state.setOperation({
+          kind: "project_sync",
+          status: "success",
+          label: "项目已切换",
+          detail: message.project_root,
+          projectRoot: message.project_root,
+          sessionId: message.session_id,
+          startedAt: state.operation?.startedAt ?? now,
+          updatedAt: now,
+        });
+      }
       break;
+    }
     case "session_list":
       state.setSessions(message.sessions);
       break;
@@ -681,6 +717,11 @@ export function dispatchServerMessage(message: ServerMsg): void {
     }
     case "file_tree":
       state.setFileTree(message.root, message.entries);
+      if (state.operation?.kind === "vm" && state.operation.status === "active") {
+        state.setOperation({ ...state.operation, status: "success", label: "VM 工作区已同步", detail: `${message.entries.length} 个条目`, updatedAt: Date.now() });
+      } else if (state.operation?.kind === "project_sync" && state.operation.status === "active") {
+        state.setOperation({ ...state.operation, detail: `项目文件已加载 · ${message.entries.length} 个条目`, updatedAt: Date.now() });
+      }
       break;
     case "file_tree_expanded":
       state.mergeFileTree(message.root, message.entries);
@@ -689,6 +730,15 @@ export function dispatchServerMessage(message: ServerMsg): void {
       // Publish the active root immediately. The full file tree and Insight
       // snapshot follow asynchronously and replace this empty shell.
       if (!state.fileTreeRoot) state.setFileTree(message.root, []);
+      state.setOperation({
+        kind: "project_sync",
+        status: "active",
+        label: "正在准备项目",
+        detail: message.root,
+        projectRoot: message.root,
+        startedAt: state.operation?.startedAt ?? Date.now(),
+        updatedAt: Date.now(),
+      });
       break;
     case "tool_schema":
       state.setToolSchema(message.name, message.input_schema);
@@ -698,6 +748,15 @@ export function dispatchServerMessage(message: ServerMsg): void {
       break;
     case "project_info":
       state.setProjectInfo(message.info);
+      if (state.operation?.kind === "project_sync" && state.operation.status === "active") {
+        state.setOperation({
+          ...state.operation,
+          status: "success",
+          label: "项目状态已刷新",
+          detail: message.info.runtime?.workspace_authority === "vm" ? "文件与 Git 以 VM 为准" : "文件与 Git 以宿主机为准",
+          updatedAt: Date.now(),
+        });
+      }
       break;
     case "models_health":
       state.setModelsHealth(message.results);
@@ -721,6 +780,15 @@ export function dispatchServerMessage(message: ServerMsg): void {
     case "git_status":
       if (state.projectInfo?.cwd === message.cwd) {
         state.setProjectInfo({ ...state.projectInfo, git: message.git });
+        if (state.operation?.kind === "git" && state.operation.status === "active") {
+          state.setOperation({
+            ...state.operation,
+            status: "success",
+            label: "Git 状态已更新",
+            detail: message.git.state === "ready" ? `${message.git.branch ?? "当前分支"} · ${message.git.source.toUpperCase()}` : "仓库状态不可用",
+            updatedAt: Date.now(),
+          });
+        }
       }
       break;
     case "git_show":
@@ -733,7 +801,7 @@ export function dispatchServerMessage(message: ServerMsg): void {
       const now = message.timestamp_ms ?? Date.now();
       const activeOperation = (update: Partial<OperationState>, fallback: OperationState["kind"] = "run") => {
         const current = useStore.getState().operation;
-        const base: OperationState = current ?? {
+        const base: OperationInput = current ?? {
           kind: fallback,
           status: "active",
           label: "正在执行任务",
@@ -747,9 +815,9 @@ export function dispatchServerMessage(message: ServerMsg): void {
       if (event.kind === "permission_requested") activeOperation({ kind: "tool", status: "waiting", label: "等待权限确认", detail: event.tool_name, toolName: event.tool_name, runId: message.run_id }, "tool");
       if (event.kind === "tool_execution_started") activeOperation({ kind: "tool", status: "active", label: `${event.tool_name || "工具"} 正在执行`, detail: event.tool_name, toolName: event.tool_name, runId: message.run_id }, "tool");
       if (event.kind === "tool_result") activeOperation({ kind: "tool", status: event.ok === false ? "failure" : "success", label: event.ok === false ? "工具执行失败" : "工具执行完成", detail: event.name || event.id, executionLocation: event.execution_location, runId: message.run_id }, "tool");
-      if (event.kind === "cancellation_requested") activeOperation({ status: "cancelling", label: "正在停止任务", runId: message.run_id });
-      if (event.kind === "run_error") activeOperation({ status: "failure", label: "任务失败", detail: event.message || event.detail, runId: message.run_id });
-      if (event.kind === "run_finished") activeOperation({ status: event.status === "cancelled" ? "info" : event.status === "failed" ? "failure" : "success", label: event.status === "cancelled" ? "任务已停止" : event.status === "failed" ? "任务失败" : "任务完成", runId: message.run_id });
+      if (event.kind === "cancellation_requested") activeOperation({ kind: "run", status: "cancelling", label: "正在停止任务", runId: message.run_id });
+      if (event.kind === "run_error") activeOperation({ kind: "run", status: "failure", label: "任务失败", detail: event.message || event.detail, runId: message.run_id });
+      if (event.kind === "run_finished") activeOperation({ kind: "run", status: event.status === "cancelled" ? "info" : event.status === "failed" ? "failure" : "success", label: event.status === "cancelled" ? "任务已停止" : event.status === "failed" ? "任务失败" : "任务完成", runId: message.run_id });
       // Child ordering and lifecycle are entirely scoped to child_sequence.
       // Never let child events advance parent run metadata, trace, breath,
       // streaming/model/usage, or terminal state.
@@ -983,6 +1051,17 @@ export function dispatchServerMessage(message: ServerMsg): void {
           code: message.code,
           trace_id: message.trace_id,
         }));
+        if (message.operation && message.operation !== "project_context_changed") {
+          const now = Date.now();
+          state.setOperation({
+            kind: message.operation === "git_action" ? "git" : "tool",
+            status: "failure",
+            label: "后台操作失败",
+            detail: safeMessage,
+            startedAt: now,
+            updatedAt: now,
+          });
+        }
         breathController.signalError(safeMessage);
       }
       break;

@@ -9,6 +9,7 @@ import type {
   InfoMsg,
   ModelHealthEntry,
   ModelInfo,
+  OperationInput,
   OperationState,
   PermissionMode,
   PermissionRequired,
@@ -140,6 +141,8 @@ export interface RunSlice {
   cacheWriteTokens: number;
   multiRun: MultiRunState | null;
   operation: OperationState | null;
+  operationHistory: OperationState[];
+  nextOperationId: number;
   acceptRunMessage: (meta: {
     runId: string;
     sessionId: string;
@@ -159,7 +162,7 @@ export interface RunSlice {
   runUsageBase: UsageState | null;
   setRunUsage: (run: { input: number; output: number; cacheRead: number; cacheWrite: number }, phase: "live" | "final") => void;
   setUsageTotal: (t: { input: number; output: number; cacheRead: number; cacheWrite: number }) => void;
-  setOperation: (operation: OperationState | null) => void;
+  setOperation: (operation: OperationInput | null) => void;
 }
 
 
@@ -665,6 +668,8 @@ export const createRunSlice: Slice<RunSlice> = (set) => ({
   cacheWriteTokens: 0,
   multiRun: null,
   operation: null,
+  operationHistory: [],
+  nextOperationId: 1,
   acceptRunMessage: (meta, terminal) => {
     let accepted = false;
     set((state) => {
@@ -717,7 +722,28 @@ export const createRunSlice: Slice<RunSlice> = (set) => ({
     cacheReadTokens: t.cacheRead,
     cacheWriteTokens: t.cacheWrite,
   }),
-  setOperation: (operation) => set({ operation }),
+  setOperation: (input) => set((state) => {
+    if (!input) return { operation: null };
+    const previous = state.operation;
+    const terminal = (status: OperationState["status"]) => status === "success" || status === "failure" || status === "info";
+    const startsNew = !previous
+      || !!input.id
+      || input.kind !== previous.kind
+      || input.startedAt !== previous.startedAt
+      || (terminal(previous.status) && input.status === "active");
+    const id = input.id ?? (startsNew
+      ? `${input.kind}-${input.startedAt}-${state.nextOperationId}`
+      : previous.id);
+    const next = {
+      ...input,
+      id,
+      projectRoot: input.projectRoot ?? previous?.projectRoot ?? (state.fileTreeRoot || undefined),
+      sessionId: input.sessionId ?? previous?.sessionId ?? (state.sessionId || undefined),
+    };
+    const without = state.operationHistory.filter((entry) => entry.id !== id);
+    const history = [next, ...without].slice(0, 24);
+    return { operation: next, operationHistory: history, nextOperationId: startsNew && !input.id ? state.nextOperationId + 1 : state.nextOperationId };
+  }),
 });
 
 export const createToolSlice: Slice<ToolSlice> = (set) => ({

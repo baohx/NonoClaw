@@ -43,6 +43,21 @@
 .operation-center__body strong { font-weight: 600; }
 .operation-center__body small { color: var(--muted); max-width: 460px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .operation-center__state { margin-left: auto; color: var(--muted); font-size: 11px; flex: none; }
+.operation-center--collapsed { padding: 5px 8px; opacity: .86; }
+.operation-center--collapsed .operation-center__icon { color: var(--muted); }
+.operation-center__history { position: relative; margin-left: 2px; flex: none; }
+.operation-center__history summary { display: grid; place-items: center; width: 24px; height: 24px; border-radius: 6px; color: var(--muted); cursor: pointer; list-style: none; }
+.operation-center__history summary::-webkit-details-marker { display: none; }
+.operation-center__history summary:hover { background: var(--accent-soft); color: var(--text); }
+.operation-center__history-popover { position: absolute; z-index: 31; top: 29px; right: 0; width: min(330px, calc(100vw - 32px)); padding: 9px; border: 1px solid var(--border); border-radius: 10px; background: light-dark(#fff, #2c2c2c); box-shadow: 0 8px 28px #0003; }
+.operation-center__history-popover > strong { display: block; padding: 0 3px 6px; font-size: 11px; color: var(--muted); }
+.operation-center__history-row { display: grid; grid-template-columns: 7px minmax(0, 1fr) auto; align-items: center; gap: 7px; padding: 5px 3px; font-size: 11px; }
+.operation-center__history-row span:nth-child(2) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.operation-center__history-row small { color: var(--muted); }
+.operation-center__history-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--sky); }
+.operation-center__history-dot--success, .operation-center__history-dot--info { background: var(--green); }
+.operation-center__history-dot--failure { background: var(--danger); }
+.operation-center__history-dot--waiting, .operation-center__history-dot--cancelling { background: var(--amber); }
 .operation-center--active .operation-center__icon svg, .operation-center--cancelling .operation-center__icon svg { animation: operation-spin 1.1s linear infinite; }
 @keyframes operation-spin { to { transform: rotate(360deg); } }
 .deskbar button, .desk-nav button, .desk-project, .desk-context button, .session-expand,
