@@ -208,6 +208,63 @@
 .stage .msg .markdown-body { font: 15px/1.78 var(--font-sans); }
 .stage .tool-hidden-placeholder { border: 0; background: none; padding: 2px 0; font: 12px var(--font-sans); }
 .tool-hidden-placeholder button:hover { color: var(--text); }
+
+/* Per-turn file change review, modeled after the compact Codex change card. */
+.change-summary {
+  margin: 14px auto 18px; max-width: 764px; overflow: hidden;
+  border: 1px solid var(--border); border-radius: 11px; background: var(--glass);
+  box-shadow: var(--shadow-sm); font-size: 12px;
+}
+.change-summary__head { display: flex; align-items: center; gap: 10px; min-height: 52px; padding: 8px 12px; border-bottom: 1px solid var(--border); }
+.change-summary__icon { display: grid; place-items: center; width: 29px; height: 29px; border: 1px solid var(--border-strong); border-radius: 8px; color: var(--muted); font-size: 18px; }
+.change-summary__title { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.change-summary__title strong { font-weight: 600; }
+.change-summary__title span, .change-summary__head b, .change-summary__file b { font-size: 11px; font-weight: 500; }
+.change-summary__add, .change-review__files em { color: var(--green); font-style: normal; }
+.change-summary__del, .change-review__files i { color: var(--rose); font-style: normal; }
+.change-summary__actions { margin-left: auto; display: flex; gap: 6px; }
+.change-summary button, .change-review button { border: 0; border-radius: 7px; background: transparent; color: var(--muted); font: inherit; cursor: pointer; }
+.change-summary__actions button { padding: 7px 10px; border: 1px solid var(--border); background: var(--bg); color: var(--text); }
+.change-summary button:hover, .change-review button:hover { background: var(--accent-soft); color: var(--text); }
+.change-summary__files { display: grid; }
+.change-summary__file { display: flex; align-items: center; gap: 10px; min-width: 0; width: 100%; padding: 8px 12px; text-align: left; }
+.change-summary__file span { flex: 1; min-width: 0; overflow: hidden; color: var(--muted); text-overflow: ellipsis; white-space: nowrap; }
+.change-summary__file b { flex: none; white-space: nowrap; }
+.change-summary__file em, .change-summary__file i { font-style: normal; font-weight: 500; }
+.change-summary__file em { color: var(--green); }
+.change-summary__file i { color: var(--rose); }
+.change-summary__more { display: block; width: 100%; padding: 8px 12px; border-top: 1px solid var(--border) !important; text-align: left; }
+.change-summary__more span { margin-left: 4px; font-size: 15px; }
+.change-review { position: fixed; z-index: 45; inset: 0; display: grid; place-items: center; padding: 24px; }
+.change-review__backdrop { position: absolute; inset: 0; background: #0008 !important; border-radius: 0 !important; cursor: default !important; }
+.change-review__panel { position: relative; display: flex; flex-direction: column; width: min(1020px, 100%); height: min(78vh, 700px); overflow: hidden; border: 1px solid var(--border); border-radius: 12px; background: var(--bg); box-shadow: var(--shadow-dialog); }
+.change-review__header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 15px; border-bottom: 1px solid var(--border); }
+.change-review__header div { display: flex; align-items: baseline; gap: 10px; }
+.change-review__header strong { font-size: 14px; }
+.change-review__header span { color: var(--muted); font-size: 11px; }
+.change-review__header button { padding: 6px 9px; border: 1px solid var(--border); }
+.change-review__body { display: grid; grid-template-columns: minmax(220px, 34%) minmax(0, 1fr); min-height: 0; flex: 1; }
+.change-review__files { overflow: auto; border-right: 1px solid var(--border); padding: 7px; }
+.change-review__files button { display: flex; align-items: center; gap: 8px; width: 100%; padding: 8px; text-align: left; }
+.change-review__files button.is-selected { background: var(--accent-soft); color: var(--text); }
+.change-review__files button span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.change-review__files button b { flex: none; font-size: 11px; font-weight: 500; white-space: nowrap; }
+.change-review__diff { min-width: 0; overflow: auto; background: var(--bg-deep); }
+.change-review__diff-head { display: flex; align-items: center; gap: 10px; padding: 10px 13px; border-bottom: 1px solid var(--border); background: var(--glass); }
+.change-review__diff-head code { overflow: hidden; color: var(--text); text-overflow: ellipsis; white-space: nowrap; }
+.change-review__diff-head small, .change-review__note { color: var(--muted); font-size: 10px; }
+.change-review__diff pre { margin: 0; padding: 12px 14px; overflow: visible; color: var(--muted); font: 12px/1.6 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.change-review__diff pre span { display: block; margin: 0 -4px; padding: 0 4px; }
+.change-review__diff pre .is-add { background: color-mix(in srgb, var(--green) 16%, transparent); color: var(--green); }
+.change-review__diff pre .is-del { background: color-mix(in srgb, var(--rose) 13%, transparent); color: var(--rose); }
+.change-review__diff pre .is-empty { color: var(--muted); }
+.change-review__note { display: block; padding: 0 14px 12px; }
+@media (max-width: 650px) {
+  .change-review { padding: 10px; }
+  .change-review__panel { height: min(88vh, 760px); }
+  .change-review__body { grid-template-columns: 1fr; grid-template-rows: minmax(120px, 34%) minmax(0, 1fr); }
+  .change-review__files { border-right: 0; border-bottom: 1px solid var(--border); }
+}
 @media (max-width: 1000px) {
   .app-root .insight { display: flex; position: absolute; right: 0; top: 48px; bottom: 0; width: min(316px,90%); z-index: 9; box-shadow: -8px 0 32px #0004; }
 }
