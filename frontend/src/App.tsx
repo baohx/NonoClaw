@@ -159,8 +159,8 @@ export default function App() {
 
   useEffect(() => {
     const handler = (event: Event) => {
-      const offset = (event as CustomEvent<{ offset?: number }>).detail?.offset ?? 0;
-      send({ type: "operation_history", offset, limit: 24 });
+      const cursor = (event as CustomEvent<{ cursor?: string }>).detail?.cursor;
+      send({ type: "operation_history", ...(cursor ? { cursor } : {}), limit: 24 });
     };
     window.addEventListener("nonoclaw:operation-history-page", handler);
     return () => window.removeEventListener("nonoclaw:operation-history-page", handler);

@@ -820,8 +820,9 @@ export type ServerMsg =
   | ModelsHealthMsg
   | ProviderBalancesMsg
   | ProjectsListMsg
-  | { type: "operation_snapshot"; project_root: string; operations: OperationWire[]; next_offset?: number }
-  | { type: "operation_history"; project_root: string; operations: OperationWire[]; next_offset?: number }
+  | { type: "operation_snapshot"; project_root: string; operations: OperationWire[]; next_cursor?: string; next_offset?: number }
+  | { type: "operation_history"; project_root: string; operations: OperationWire[]; next_cursor?: string; next_offset?: number }
+  | { type: "operation_update"; project_root: string; operation: OperationWire }
   | WorkspaceMigrationMsg
   | ProjectSwitchNotice;
 
@@ -996,7 +997,7 @@ export type ClientMsg =
   | ModelsHealthCheckRequest
   | ProviderBalanceCheckRequest
   | { type: "git_refresh" }
-  | { type: "operation_history"; session_id?: string; offset?: number; limit?: number }
+  | { type: "operation_history"; session_id?: string; cursor?: string; offset?: number; limit?: number }
   | GitShowRequest
   | SessionPromptsRequest
   | LoadOlderRequest

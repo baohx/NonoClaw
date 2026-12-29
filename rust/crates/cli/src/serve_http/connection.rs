@@ -113,8 +113,9 @@ pub(super) struct AppState {
     /// Session peer registration and revisioned broadcast owner.
     pub(super) session_hub: SessionHub,
     /// Server-authoritative operation lifecycle records. The registry is
-    /// process-wide so a reconnect can recover state while project filters
-    /// prevent cross-project leakage.
+    /// persisted under the NonoClaw data directory so reconnects and server
+    /// restarts can recover redacted history while project filters prevent
+    /// cross-project leakage.
     pub(super) operation_registry: super::operation_registry::OperationRegistry,
     pub(super) pending_permissions: Arc<PermissionMap>,
     pub(super) pending_questions: Arc<QuestionMap>,
@@ -1391,15 +1392,16 @@ async fn handle_ws(
             })
             .await;
         let initial_root = nonoclaw_core::display_path(initial_project.cwd());
-        let (initial_operations, initial_next_offset) = state
+        let (initial_operations, initial_next_cursor) = state
             .operation_registry
-            .page(&initial_root, None, 0, 24)
+            .page(&initial_root, None, None, 24)
             .await;
         socket
             .send_current(ServerMsg::OperationSnapshot {
                 project_root: initial_root,
                 operations: initial_operations,
-                next_offset: initial_next_offset,
+                next_offset: initial_next_cursor.as_ref().map(|_| 24),
+                next_cursor: initial_next_cursor,
             })
             .await;
         // Publish project identity before any VM boot, Git, memory, or runtime
@@ -1484,6 +1486,41 @@ async fn handle_ws(
                 .send(WsMessage::Text(frame))
                 .await
                 .is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    // Broadcast every redacted lifecycle update to all connected windows. The
+    // project filter prevents a client from seeing another project's records.
+    let tx_operations = Arc::clone(&tx);
+    let operation_generation = socket.generation;
+    let operation_root = nonoclaw_core::display_path(initial_project.cwd());
+    let mut operation_updates = state.operation_registry.subscribe();
+    let operation_state = Arc::clone(&state);
+    let operation_handle = tokio::spawn(async move {
+        loop {
+            let update = match operation_updates.recv().await {
+                Ok(update) => update,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
+            if operation_state.project().generation() != operation_generation
+                || update.record.project_root != operation_root
+            {
+                continue;
+            }
+            let message = match serde_json::to_string(&ServerMsg::OperationUpdate {
+                project_root: operation_root.clone(),
+                operation: update.record,
+            }) {
+                Ok(message) => message,
+                Err(_) => break,
+            };
+            let mut writer = tx_operations.lock().await;
+            if operation_state.project().generation() != operation_generation
+                || writer.send(WsMessage::Text(message)).await.is_err()
             {
                 break;
             }
@@ -1731,6 +1768,7 @@ async fn handle_ws(
             }
             ClientMsg::OperationHistory {
                 session_id,
+                cursor,
                 offset,
                 limit,
             } => {
@@ -1738,16 +1776,32 @@ async fn handle_ws(
                     continue;
                 };
                 let root = nonoclaw_core::display_path(project.cwd());
-                let (operations, next_offset) = state
-                    .operation_registry
-                    .page(&root, session_id.as_deref(), offset, limit)
-                    .await;
+                let legacy_offset = cursor.is_none().then_some(offset).flatten();
+                let (operations, next_cursor) = if let Some(cursor) = cursor {
+                    state
+                        .operation_registry
+                        .page(&root, session_id.as_deref(), Some(&cursor), limit)
+                        .await
+                } else if let Some(offset) = offset {
+                    state
+                        .operation_registry
+                        .page_offset(&root, session_id.as_deref(), offset, limit)
+                        .await
+                } else {
+                    state
+                        .operation_registry
+                        .page(&root, session_id.as_deref(), None, limit)
+                        .await
+                };
                 drop(project_transition);
                 socket
                     .send_current(ServerMsg::OperationHistory {
                         project_root: root,
                         operations,
-                        next_offset,
+                        next_cursor: next_cursor.clone(),
+                        next_offset: legacy_offset.and_then(|offset| {
+                            next_cursor.as_ref().map(|_| offset + limit.min(100))
+                        }),
                     })
                     .await;
             }
@@ -1816,13 +1870,14 @@ async fn handle_ws(
                     .await;
                 socket.send_current(ServerMsg::ProjectInfo { info }).await;
                 let root = nonoclaw_core::display_path(project.cwd());
-                let (operations, next_offset) =
-                    state.operation_registry.page(&root, None, 0, 24).await;
+                let (operations, next_cursor) =
+                    state.operation_registry.page(&root, None, None, 24).await;
                 socket
                     .send_current(ServerMsg::OperationSnapshot {
                         project_root: root,
                         operations,
-                        next_offset,
+                        next_offset: next_cursor.as_ref().map(|_| 24),
+                        next_cursor,
                     })
                     .await;
             }
@@ -2032,13 +2087,14 @@ async fn handle_ws(
                                     .await;
                                 drop(transition);
                                 let root = nonoclaw_core::display_path(project.cwd());
-                                let (operations, next_offset) =
-                                    state.operation_registry.page(&root, None, 0, 24).await;
+                                let (operations, next_cursor) =
+                                    state.operation_registry.page(&root, None, None, 24).await;
                                 socket
                                     .send_current(ServerMsg::OperationSnapshot {
                                         project_root: root,
                                         operations,
-                                        next_offset,
+                                        next_offset: next_cursor.as_ref().map(|_| 24),
+                                        next_cursor,
                                     })
                                     .await;
                                 continue;
@@ -2146,13 +2202,14 @@ async fn handle_ws(
                     })
                     .await;
                 let root = nonoclaw_core::display_path(project.cwd());
-                let (operations, next_offset) =
-                    state.operation_registry.page(&root, None, 0, 24).await;
+                let (operations, next_cursor) =
+                    state.operation_registry.page(&root, None, None, 24).await;
                 socket
                     .send_current(ServerMsg::OperationSnapshot {
                         project_root: root,
                         operations,
-                        next_offset,
+                        next_offset: next_cursor.as_ref().map(|_| 24),
+                        next_cursor,
                     })
                     .await;
             }
@@ -2874,13 +2931,16 @@ async fn handle_ws(
                     })
                     .await;
                 let next_root = nonoclaw_core::display_path(next.cwd());
-                let (operations, next_offset) =
-                    state.operation_registry.page(&next_root, None, 0, 24).await;
+                let (operations, next_cursor) = state
+                    .operation_registry
+                    .page(&next_root, None, None, 24)
+                    .await;
                 socket
                     .send_current(ServerMsg::OperationSnapshot {
                         project_root: next_root,
                         operations,
-                        next_offset,
+                        next_offset: next_cursor.as_ref().map(|_| 24),
+                        next_cursor,
                     })
                     .await;
                 if !socket.send_file_tree().await {
@@ -3318,6 +3378,7 @@ async fn handle_ws(
     }
     // Loop exited — stop the keepalive pinger for this connection.
     ping_handle.abort();
+    operation_handle.abort();
     // Flush the close handshake even if another sender still holds this sink.
     let _ = tokio::time::timeout(std::time::Duration::from_secs(1), async {
         tx.lock().await.close().await

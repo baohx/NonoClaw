@@ -169,16 +169,19 @@ function resetStore(): void {
   dispatchServerMessage({ type: "operation_snapshot", project_root: "/one", operations: [
     operation("current", "active", 20),
     operation("old", "success", 10),
-  ], next_offset: 2 });
+  ], next_cursor: "10:old" });
   assert(useStore.getState().operation?.id === "current" && useStore.getState().operationHistory.length === 2,
     "server snapshot restores the latest operation and bounded project history");
   dispatchServerMessage({ type: "operation_history", project_root: "/one", operations: [
     operation("older", "success", 1),
-  ], next_offset: undefined });
+  ], next_cursor: undefined });
   assert(useStore.getState().operationHistory.some((item) => item.id === "older"),
     "paged operation history merges older records without replacing the active operation");
-  assert(useStore.getState().operationHistoryNextOffset === null,
+  assert(useStore.getState().operationHistoryNextCursor === null,
     "the last page clears the server pagination cursor");
+  dispatchServerMessage({ type: "operation_update", project_root: "/one", operation: operation("current", "success", 30) });
+  assert(useStore.getState().operation?.id === "current" && useStore.getState().operation?.status === "success",
+    "cross-client lifecycle updates replace the authoritative operation in place");
   dispatchServerMessage({ type: "operation_snapshot", project_root: "/one", operations: [] });
   assert(useStore.getState().operation === null && useStore.getState().operationHistory.length === 0,
     "an authoritative empty snapshot clears stale browser-only operation records");

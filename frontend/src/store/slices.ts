@@ -144,7 +144,7 @@ export interface RunSlice {
   multiRun: MultiRunState | null;
   operation: OperationState | null;
   operationHistory: OperationState[];
-  operationHistoryNextOffset: number | null;
+  operationHistoryNextCursor: string | null;
   nextOperationId: number;
   acceptRunMessage: (meta: {
     runId: string;
@@ -167,8 +167,8 @@ export interface RunSlice {
   setUsageTotal: (t: { input: number; output: number; cacheRead: number; cacheWrite: number }) => void;
   setOperation: (operation: OperationInput | null) => void;
   clearOperationHistory: () => void;
-  replaceOperationHistory: (operations: OperationWire[], nextOffset?: number) => void;
-  mergeOperationHistory: (operations: OperationWire[], nextOffset?: number) => void;
+  replaceOperationHistory: (operations: OperationWire[], nextCursor?: string) => void;
+  mergeOperationHistory: (operations: OperationWire[], nextCursor?: string) => void;
 }
 
 
@@ -358,7 +358,7 @@ function boundaryCleanup(state: AppState, sessionId: string): Partial<AppState> 
     outboundQueue: [],
     operation: null,
     operationHistory: [],
-    operationHistoryNextOffset: null,
+    operationHistoryNextCursor: null,
   };
 }
 
@@ -456,7 +456,7 @@ export const createSessionSlice: Slice<SessionSlice> = (set, get) => ({
         pendingCommit: null,
         operation: null,
         operationHistory: [],
-        operationHistoryNextOffset: null,
+        operationHistoryNextCursor: null,
       }
       : {}),
     ...(state.sessionId && state.sessionId !== info.session_id ? boundaryCleanup(state, info.session_id) : {}),
@@ -688,7 +688,7 @@ export const createRunSlice: Slice<RunSlice> = (set) => ({
   multiRun: null,
   operation: initialOperationHistory[0] ?? null,
   operationHistory: initialOperationHistory,
-  operationHistoryNextOffset: null,
+  operationHistoryNextCursor: null,
   nextOperationId: 1,
   acceptRunMessage: (meta, terminal) => {
     let accepted = false;
@@ -771,9 +771,9 @@ export const createRunSlice: Slice<RunSlice> = (set) => ({
     const history = active ? [active] : [];
     if (history.length === 0) clearOperationHistory();
     else persistOperationHistory(history);
-    return { operation: active, operationHistory: history, operationHistoryNextOffset: null };
+    return { operation: active, operationHistory: history, operationHistoryNextCursor: null };
   }),
-  replaceOperationHistory: (operations, nextOffset) => set((state) => {
+  replaceOperationHistory: (operations, nextCursor) => set((state) => {
     const history = operations.map((item) => ({
       id: item.id,
       kind: item.kind,
@@ -786,9 +786,9 @@ export const createRunSlice: Slice<RunSlice> = (set) => ({
       updatedAt: item.updated_at_ms,
     } satisfies OperationState));
     persistOperationHistory(history);
-    return { operation: history[0] ?? null, operationHistory: history, operationHistoryNextOffset: nextOffset ?? null };
+    return { operation: history[0] ?? null, operationHistory: history, operationHistoryNextCursor: nextCursor ?? null };
   }),
-  mergeOperationHistory: (operations, nextOffset) => set((state) => {
+  mergeOperationHistory: (operations, nextCursor) => set((state) => {
     const byId = new Map(state.operationHistory.map((item) => [item.id, item]));
     for (const item of operations) {
       byId.set(item.id, {
@@ -808,7 +808,7 @@ export const createRunSlice: Slice<RunSlice> = (set) => ({
     return {
       operation: history[0] ?? state.operation,
       operationHistory: history,
-      operationHistoryNextOffset: nextOffset ?? null,
+      operationHistoryNextCursor: nextCursor ?? null,
     };
   }),
 });

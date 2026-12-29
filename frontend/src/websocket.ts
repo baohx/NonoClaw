@@ -679,11 +679,28 @@ export function dispatchServerMessage(message: ServerMsg): void {
       // switch. It is the authoritative boundary for the new project, so it
       // must replace stale local records even while fileTreeRoot still names
       // the previous project.
-      state.replaceOperationHistory(message.operations, message.next_offset);
+      state.replaceOperationHistory(message.operations, message.next_cursor);
       break;
     case "operation_history": {
       if (!state.fileTreeRoot || !message.project_root || message.project_root === state.fileTreeRoot) {
-        state.mergeOperationHistory(message.operations, message.next_offset);
+        state.mergeOperationHistory(message.operations, message.next_cursor);
+      }
+      break;
+    }
+    case "operation_update": {
+      if (!state.fileTreeRoot || !message.project_root || message.project_root === state.fileTreeRoot) {
+        const operation = message.operation;
+        state.setOperation({
+          id: operation.id,
+          kind: operation.kind,
+          status: operation.status,
+          label: operation.label,
+          detail: operation.detail,
+          projectRoot: operation.project_root,
+          sessionId: operation.session_id,
+          startedAt: operation.started_at_ms,
+          updatedAt: operation.updated_at_ms,
+        });
       }
       break;
     }

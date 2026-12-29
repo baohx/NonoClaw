@@ -168,8 +168,13 @@ pub(super) enum ClientMsg {
     OperationHistory {
         #[serde(default)]
         session_id: Option<String>,
+        /// Stable cursor returned by the previous page. The old offset field
+        /// is accepted for one release for older clients, but new clients use
+        /// the cursor so inserts cannot shift the next page.
         #[serde(default)]
-        offset: usize,
+        cursor: Option<String>,
+        #[serde(default)]
+        offset: Option<usize>,
         #[serde(default = "default_operation_page_size")]
         limit: usize,
     },
@@ -448,13 +453,21 @@ pub(super) enum ServerMsg {
         project_root: String,
         operations: Vec<super::operation_registry::OperationRecord>,
         #[serde(skip_serializing_if = "Option::is_none")]
+        next_cursor: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         next_offset: Option<usize>,
     },
     OperationHistory {
         project_root: String,
         operations: Vec<super::operation_registry::OperationRecord>,
         #[serde(skip_serializing_if = "Option::is_none")]
+        next_cursor: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         next_offset: Option<usize>,
+    },
+    OperationUpdate {
+        project_root: String,
+        operation: super::operation_registry::OperationRecord,
     },
 }
 
