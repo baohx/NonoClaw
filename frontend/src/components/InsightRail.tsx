@@ -58,6 +58,7 @@ export default function InsightRail({ info, onOpen, onRefresh, onTrajectoryOpen,
         </span>
       </div>
       <TechnicalTrace />
+      <RuntimeAuthority info={info} />
       <ExecutionLocation />
       <div className="acc">
         {!info && <div className="acc-empty">正在等待项目快照…</div>}
@@ -946,6 +947,25 @@ function ExecutionLocation() {
         <span>{String(entry.details.execution_location).toUpperCase()}</span>
         <span>{entry.summary}</span>
       </div>)}
+    </div>
+  );
+}
+
+function RuntimeAuthority({ info }: { info: ProjectInfo | null }) {
+  const runtime = info?.runtime;
+  if (!runtime) return null;
+  const mode = runtime.execution_mode === "native" ? "Native VM" : runtime.execution_mode === "hybrid" ? "Hybrid VM" : runtime.execution_mode === "local" ? "宿主机" : "共享 VM";
+  const vm = runtime.vm_status === "not_required" ? "无需 VM" : runtime.vm_ready ? `VM 就绪 · ${runtime.vm_backend ?? "VM"}` : `VM ${runtime.vm_status}`;
+  return (
+    <div className="runtime-authority" aria-label="项目运行状态">
+      <div className="runtime-authority__head"><strong>项目运行状态</strong><span className={`dot ${runtime.vm_ready || runtime.vm_status === "not_required" ? "on" : runtime.vm_status === "stopped" ? "off" : "bad"}`} /></div>
+      <div className="runtime-authority__grid">
+        <span>执行</span><b>{mode}</b>
+        <span>文件权威</span><b>{runtime.workspace_authority.toUpperCase()}</b>
+        <span>Git 权威</span><b>{runtime.git_authority.toUpperCase()}</b>
+        <span>工作区</span><code title={runtime.workspace_root}>{runtime.workspace_root}</code>
+        <span>状态</span><b>{vm}</b>
+      </div>
     </div>
   );
 }

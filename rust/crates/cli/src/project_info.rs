@@ -133,6 +133,71 @@ pub struct ProjectInfo {
     pub video_tasks_in_flight: u64,
     /// Current proxy decision (mode, active, probe). No settings write.
     pub proxy: nonoclaw_engine::ProxyStatus,
+    /// Canonical execution, workspace, and Git authority for this project.
+    pub runtime: ProjectRuntimeState,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct ProjectRuntimeState {
+    pub execution_mode: nonoclaw_tools::vm::project::ProjectMode,
+    pub workspace_authority: &'static str,
+    pub git_authority: &'static str,
+    pub workspace_root: String,
+    pub git_source: &'static str,
+    pub vm_status: &'static str,
+    pub vm_backend: Option<&'static str>,
+    pub vm_instance: Option<String>,
+    pub vm_ready: bool,
+}
+
+fn runtime_state(cwd: &Path, git: &GitInfo) -> ProjectRuntimeState {
+    use nonoclaw_tools::vm::{backend, project};
+    let mode = project::project_mode(cwd);
+    let vm_required = mode != project::ProjectMode::Local;
+    let instance = backend::load_instance(cwd, "default");
+    let (vm_status, vm_backend, vm_instance, vm_ready) = if !vm_required {
+        ("not_required", None, None, false)
+    } else if let Some(instance) = instance {
+        let status = match instance.state {
+            backend::VmState::Stopped => "stopped",
+            backend::VmState::Starting => "starting",
+            backend::VmState::Running => "running",
+            backend::VmState::Stopping => "stopping",
+        };
+        let backend_name = match instance.backend {
+            backend::VmBackend::Qemu => "qemu",
+            backend::VmBackend::Firecracker => "firecracker",
+        };
+        (
+            status,
+            Some(backend_name),
+            Some(instance.name.clone()),
+            backend::guest_ready_for_project(cwd, &instance),
+        )
+    } else {
+        ("stopped", None, None, false)
+    };
+    let authority = match mode {
+        project::ProjectMode::Native => "vm",
+        project::ProjectMode::Hybrid => "host",
+        project::ProjectMode::Local | project::ProjectMode::Shared => "host",
+    };
+    let workspace_root = if mode == project::ProjectMode::Native {
+        nonoclaw_tools::vm::workspace::workspace_root(cwd)
+    } else {
+        nonoclaw_core::display_path(cwd)
+    };
+    ProjectRuntimeState {
+        execution_mode: mode,
+        workspace_authority: authority,
+        git_authority: if git.source == "vm" { "vm" } else { "host" },
+        workspace_root,
+        git_source: git.source,
+        vm_status,
+        vm_backend,
+        vm_instance,
+        vm_ready,
+    }
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -474,6 +539,7 @@ pub async fn gather(
         "keep": compact::KEEP_RECENT_TURNS,
     });
     let git = Some(git);
+    let runtime = runtime_state(cwd, git.as_ref().unwrap());
     let model_providers = crate::billing::model_provider_map(config.all_models());
 
     ProjectInfo {
@@ -504,6 +570,7 @@ pub async fn gather(
         model_providers,
         video_tasks_in_flight: video_tasks_in_flight(cwd),
         proxy: nonoclaw_engine::current_proxy_status(),
+        runtime,
     }
 }
 

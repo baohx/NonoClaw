@@ -232,6 +232,19 @@ export interface ModelInfo { default?: boolean; name: string; label: string; con
 
 export type HarnessMode = "lean" | "ultra" | "full";
 
+export type OperationStatus = "active" | "waiting" | "cancelling" | "success" | "failure" | "info";
+export interface OperationState {
+  kind: "run" | "tool" | "project_sync" | "vm" | "git";
+  status: OperationStatus;
+  label: string;
+  detail?: string;
+  runId?: string;
+  toolName?: string;
+  executionLocation?: string;
+  startedAt: number;
+  updatedAt: number;
+}
+
 export interface InfoMsg {
   harness_mode?: HarnessMode | "minimal";
   project_root?: string;
@@ -540,6 +553,20 @@ export interface GitInfo {
   recent_commits: CommitInfo[];
   user: string | null;
 }
+
+/** Canonical project execution state. The UI uses this as the single source
+ * of truth for where files, Git, and VM work actually live. */
+export interface ProjectRuntimeState {
+  execution_mode: ProjectMode | "shared";
+  workspace_authority: "host" | "vm" | "cloud";
+  git_authority: "host" | "vm" | "cloud";
+  workspace_root: string;
+  git_source: "host" | "vm";
+  vm_status: "not_required" | "stopped" | "starting" | "running" | "stopping" | "unknown";
+  vm_backend: "qemu" | "firecracker" | null;
+  vm_instance: string | null;
+  vm_ready: boolean;
+}
 export interface RuntimeExecutableProbe {
   name: string;
   status: "checking" | "available" | "missing" | "invalid" | "version mismatch";
@@ -619,6 +646,8 @@ export interface ProjectInfo {
   video_tasks_in_flight: number;
   /** Current proxy decision. Not a settings editor. */
   proxy: ProxyStatus;
+  /** Authoritative execution/workspace/Git state for the active project. */
+  runtime: ProjectRuntimeState;
 }
 
 export interface ProxyStatus {

@@ -4178,6 +4178,17 @@ mod characterization_tests {
             model_providers: vec![],
             video_tasks_in_flight: 0,
             proxy: nonoclaw_engine::ProxyStatus::pending(),
+            runtime: crate::project_info::ProjectRuntimeState {
+                execution_mode: nonoclaw_tools::vm::project::ProjectMode::Local,
+                workspace_authority: "host",
+                git_authority: "host",
+                workspace_root: "/fixture".into(),
+                git_source: "host",
+                vm_status: "not_required",
+                vm_backend: None,
+                vm_instance: None,
+                vm_ready: false,
+            },
         };
         let system_probe = project_info.system.clone();
         let messages = vec![

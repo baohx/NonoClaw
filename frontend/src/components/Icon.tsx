@@ -20,6 +20,9 @@ const paths = {
   phone: "M6 3h12v18H6zM11 18h2",
   tool: "M4 7h16M4 17h16M8 4v6m8 4v6",
   back: "M20 12H4m7-7-7 7 7 7",
+  check: "m5 12 4 4L19 6",
+  warning: "M12 3 2.8 20h18.4L12 3Zm0 6v5m0 3h.01",
+  loader: "M12 3v3m0 12v3M3 12h3m12 0h3m-15.4-6.4 2.1 2.1m12.6 0 2.1-2.1m-2.1 12.6 2.1 2.1m-12.6 0 2.1-2.1",
 };
 export function Icon({ name, size = 18 }: { name: keyof typeof paths; size?: number }) {
   return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={name === "more" ? 3 : 1.7} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={paths[name]} /></svg>;

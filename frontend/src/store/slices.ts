@@ -9,6 +9,7 @@ import type {
   InfoMsg,
   ModelHealthEntry,
   ModelInfo,
+  OperationState,
   PermissionMode,
   PermissionRequired,
   ProjectInfo,
@@ -138,6 +139,7 @@ export interface RunSlice {
   cacheReadTokens: number;
   cacheWriteTokens: number;
   multiRun: MultiRunState | null;
+  operation: OperationState | null;
   acceptRunMessage: (meta: {
     runId: string;
     sessionId: string;
@@ -157,7 +159,9 @@ export interface RunSlice {
   runUsageBase: UsageState | null;
   setRunUsage: (run: { input: number; output: number; cacheRead: number; cacheWrite: number }, phase: "live" | "final") => void;
   setUsageTotal: (t: { input: number; output: number; cacheRead: number; cacheWrite: number }) => void;
+  setOperation: (operation: OperationState | null) => void;
 }
+
 
 export interface ToolSlice {
   toolCards: Record<string, true>;
@@ -660,6 +664,7 @@ export const createRunSlice: Slice<RunSlice> = (set) => ({
   cacheReadTokens: 0,
   cacheWriteTokens: 0,
   multiRun: null,
+  operation: null,
   acceptRunMessage: (meta, terminal) => {
     let accepted = false;
     set((state) => {
@@ -712,6 +717,7 @@ export const createRunSlice: Slice<RunSlice> = (set) => ({
     cacheReadTokens: t.cacheRead,
     cacheWriteTokens: t.cacheWrite,
   }),
+  setOperation: (operation) => set({ operation }),
 });
 
 export const createToolSlice: Slice<ToolSlice> = (set) => ({

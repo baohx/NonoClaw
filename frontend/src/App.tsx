@@ -26,6 +26,7 @@ import SessionRail from "./components/SessionRail";
 import StatusBar from "./components/StatusBar";
 import TrajectoryGovernance from "./components/TrajectoryGovernance";
 import VideoStudio from "./components/VideoStudio";
+import OperationCenter from "./components/OperationCenter";
 
 const WS_PROTO = window.location.protocol === "https:" ? "wss" : "ws";
 const WS_URL = `${WS_PROTO}://${window.location.host}/ws`;
@@ -325,6 +326,8 @@ export default function App() {
         // effect above advances one model only after an accepted terminal.
         useStore.getState().startMultiRun(models.slice(1), realPrompt);
         useStore.getState().setAgentRunning(true);
+        const startedAt = Date.now();
+        useStore.getState().setOperation({ kind: "run", status: "active", label: "多模型任务正在执行", detail: models.join(", "), startedAt, updatedAt: startedAt });
         send({ type: "run", prompt: realPrompt, model: models[0] });
         return;
       }
@@ -356,6 +359,8 @@ export default function App() {
       });
       userScrolledUp.current = false;
       useStore.getState().setAgentRunning(true);
+      const startedAt = Date.now();
+      useStore.getState().setOperation({ kind: "run", status: "active", label: "Agent 正在执行", detail: projectName, startedAt, updatedAt: startedAt });
       const store = useStore.getState();
       const activeModel = store.availableModels.length > 0 ? store.model : undefined;
       // Only send an effort the active model actually declares.
@@ -466,6 +471,7 @@ export default function App() {
           onShowQr={() => setShowQr(true)}
           onWorkspace={() => { useStore.getState().setLeftRailCollapsed(false); setWorkspace(true); }}
         />
+        <OperationCenter />
         <div className={bodyClass}>
           {!leftRailCollapsed && <button className="rail-shade" aria-label="关闭侧栏" onClick={() => useStore.getState().toggleLeftRail()} />}
           <aside className="rail">

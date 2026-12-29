@@ -6,7 +6,7 @@ import { clearMobileAccessToken, getBrowserAccessToken, sanitizeBrowserText, san
 import { useStore } from "./store";
 import { acceptScopedEnvelope } from "./store/transitions";
 import { traceEntryFromEvent, traceTerminalEntry } from "./trace";
-import type { ClientMsg, GitResult, ProjectChangeRequest, ProjectChangeResult, ProjectSwitchNotice, ScopedSubagentEvent, ServerMsg, SwitchProjectRequest } from "./types";
+import type { ClientMsg, GitResult, OperationState, ProjectChangeRequest, ProjectChangeResult, ProjectSwitchNotice, ScopedSubagentEvent, ServerMsg, SwitchProjectRequest } from "./types";
 
 const RECONNECT_DELAY_MS = 500;
 const MAX_RECONNECT_DELAY_MS = 10_000;
@@ -208,6 +208,27 @@ export function useWebSocket(url: string) {
               return;
             }
             if (message.type === "project_switch_blocked" || message.type === "project_sync") {
+              const now = Date.now();
+              const current = useStore.getState().operation;
+              if (message.type === "project_sync") {
+                useStore.getState().setOperation({
+                  kind: "project_sync",
+                  status: message.status === "syncing" ? "active" : message.status === "failed" ? "failure" : "success",
+                  label: message.status === "syncing" ? "正在同步项目" : message.status === "failed" ? "项目同步失败" : "项目同步完成",
+                  detail: message.path,
+                  startedAt: current?.startedAt ?? now,
+                  updatedAt: now,
+                });
+              } else {
+                useStore.getState().setOperation({
+                  kind: "run",
+                  status: "waiting",
+                  label: "等待停止任务后切换项目",
+                  detail: message.active_summary || `${message.active_runs} 个任务仍在运行或排队`,
+                  startedAt: current?.startedAt ?? now,
+                  updatedAt: now,
+                });
+              }
               setBlockedSwitch(message.type === "project_sync" && message.status === "completed"
                 ? null : { ...message, socket });
               return;
@@ -300,6 +321,8 @@ export function useWebSocket(url: string) {
       return Promise.resolve({ type: "git_result", cwd: request.cwd, ok: false, view: null,
         message: "项目已切换、连接不可用或操作进行中，请稍后检查仓库。" });
     }
+    const startedAt = Date.now();
+    useStore.getState().setOperation({ kind: "git", status: "active", label: "正在执行 Git 操作", detail: request.action.kind, startedAt, updatedAt: startedAt });
     return new Promise((finish) => {
       const waitsForAlignment = ["align", "inspect", "alignment_status"].includes(request.action.kind);
       const deadline = window.setTimeout(() => {
@@ -307,6 +330,8 @@ export function useWebSocket(url: string) {
       }, waitsForAlignment ? 610_000 : 310_000);
       const pending = { cwd: request.cwd, finish: (result: GitResult) => {
         window.clearTimeout(deadline);
+        const now = Date.now();
+        useStore.getState().setOperation({ kind: "git", status: result.ok ? "success" : "failure", label: result.ok ? "Git 操作完成" : "Git 操作失败", detail: result.message, startedAt, updatedAt: now });
         finish(result);
       } };
       runtime.gitPending = pending;
@@ -367,6 +392,8 @@ export function useWebSocket(url: string) {
           reasoning_effort: selected?.reasoning_efforts?.includes(state.reasoningEffort ?? "") ? state.reasoningEffort : undefined}));
       } catch { return interruptWrites(runtime); }
       state.setAgentRunning(true);
+      const startedAt = Date.now();
+      state.setOperation({ kind: "run", status: "active", label: "SDD 正在执行", detail: "需求与开发流程", startedAt, updatedAt: startedAt });
       state.addMessage({id: "sdd-" + Date.now(), role: "user", content: prompt});
     });
   }
@@ -402,6 +429,8 @@ export function useWebSocket(url: string) {
           || state.agentRunning || state.multiRun || state.compacting || getBrowserAccessToken(window.location.search)))) {
       return Promise.resolve({ type: "error", message: "请在本机连接当前项目，等待任务结束后再操作。" });
     }
+    const startedAt = Date.now();
+    useStore.getState().setOperation({ kind: "project_sync", status: "active", label: request.type === "create_project" ? "正在创建项目" : "正在迁移工作区", detail: "准备项目状态", startedAt, updatedAt: startedAt });
     return new Promise(resolve => {
       // Drop the transport on timeout so a late acknowledgement cannot
       // complete a subsequent request on the same connection.
@@ -409,6 +438,8 @@ export function useWebSocket(url: string) {
       runtime.projectPending = { request, finish: result => {
         window.clearTimeout(timer);
         runtime.projectPending = undefined;
+        const now = Date.now();
+        useStore.getState().setOperation({ kind: "project_sync", status: result.type === "error" ? "failure" : "success", label: result.type === "error" ? "项目操作失败" : "项目操作完成", detail: result.type === "error" ? result.message : undefined, startedAt, updatedAt: now });
         resolve(result);
       } };
       try { socket.send(JSON.stringify(request)); } catch { interruptWrites(runtime); }
@@ -699,6 +730,26 @@ export function dispatchServerMessage(message: ServerMsg): void {
       break;
     case "event": {
       const event = message.event;
+      const now = message.timestamp_ms ?? Date.now();
+      const activeOperation = (update: Partial<OperationState>, fallback: OperationState["kind"] = "run") => {
+        const current = useStore.getState().operation;
+        const base: OperationState = current ?? {
+          kind: fallback,
+          status: "active",
+          label: "正在执行任务",
+          startedAt: now,
+          updatedAt: now,
+        };
+        state.setOperation({ ...base, ...update, updatedAt: now });
+      };
+      if (event.kind === "run_started") activeOperation({ kind: "run", status: "active", label: "Agent 正在执行", runId: message.run_id });
+      if (event.kind === "tool_queued") activeOperation({ kind: "tool", status: "waiting", label: "工具等待执行", detail: event.tool_name, toolName: event.tool_name, runId: message.run_id }, "tool");
+      if (event.kind === "permission_requested") activeOperation({ kind: "tool", status: "waiting", label: "等待权限确认", detail: event.tool_name, toolName: event.tool_name, runId: message.run_id }, "tool");
+      if (event.kind === "tool_execution_started") activeOperation({ kind: "tool", status: "active", label: `${event.tool_name || "工具"} 正在执行`, detail: event.tool_name, toolName: event.tool_name, runId: message.run_id }, "tool");
+      if (event.kind === "tool_result") activeOperation({ kind: "tool", status: event.ok === false ? "failure" : "success", label: event.ok === false ? "工具执行失败" : "工具执行完成", detail: event.name || event.id, executionLocation: event.execution_location, runId: message.run_id }, "tool");
+      if (event.kind === "cancellation_requested") activeOperation({ status: "cancelling", label: "正在停止任务", runId: message.run_id });
+      if (event.kind === "run_error") activeOperation({ status: "failure", label: "任务失败", detail: event.message || event.detail, runId: message.run_id });
+      if (event.kind === "run_finished") activeOperation({ status: event.status === "cancelled" ? "info" : event.status === "failed" ? "failure" : "success", label: event.status === "cancelled" ? "任务已停止" : event.status === "failed" ? "任务失败" : "任务完成", runId: message.run_id });
       // Child ordering and lifecycle are entirely scoped to child_sequence.
       // Never let child events advance parent run metadata, trace, breath,
       // streaming/model/usage, or terminal state.
@@ -828,6 +879,7 @@ export function dispatchServerMessage(message: ServerMsg): void {
         stop_reason: message.stop_reason,
       }));
       state.completeRun();
+      state.setOperation({ kind: "run", status: message.stop_reason === "cancelled" ? "info" : "success", label: message.stop_reason === "cancelled" ? "任务已停止" : "任务完成", runId: message.run_id, startedAt: useStore.getState().operation?.startedAt ?? (message.timestamp_ms ?? Date.now()), updatedAt: message.timestamp_ms ?? Date.now() });
       const input = message.usage.input_tokens ?? 0;
       const output = message.usage.output_tokens ?? 0;
       const cacheRead = message.usage.cache_read_input_tokens ?? 0;
@@ -846,6 +898,7 @@ export function dispatchServerMessage(message: ServerMsg): void {
     case "run_attached": {
       if (message.session_id !== state.sessionId) break;
       useStore.setState({ agentRunning: true, activeRunId: message.run_id, cancelling: false });
+      state.setOperation({ kind: "run", status: "active", label: "任务正在执行", detail: "已接管后台运行", runId: message.run_id, startedAt: state.operation?.startedAt ?? Date.now(), updatedAt: Date.now() });
       if (message.prompt) state.addMessage({
         id: `prompt-${message.run_id}`, role: "user", content: sanitizeBrowserText(message.prompt),
       });
@@ -868,6 +921,7 @@ export function dispatchServerMessage(message: ServerMsg): void {
         role: "system",
         content: `⏳ queued — position ${message.position} (starts automatically when the current run finishes)`,
       });
+      state.setOperation({ kind: "run", status: "waiting", label: "任务正在排队", detail: `队列位置 ${message.position}`, runId: state.activeRunId ?? undefined, startedAt: state.operation?.startedAt ?? Date.now(), updatedAt: Date.now() });
       break;
     }
     case "error": {
@@ -903,6 +957,7 @@ export function dispatchServerMessage(message: ServerMsg): void {
         state.setCancelling(false);
         state.setCompacting(false);
         state.cancelMultiRun();
+        state.setOperation({ kind: "run", status: "failure", label: "任务失败", detail: safeMessage, runId: message.run_id, startedAt: state.operation?.startedAt ?? Date.now(), updatedAt: Date.now() });
         if (state.runUsageBase) {
           state.setRunUsage({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, "final");
         }
