@@ -1,5 +1,6 @@
 import { sddCommand, sddPrompt, type SddView } from "./sdd.ts";
 import { useStore } from "./store.ts";
+import { loadOperationHistory } from "./operationHistory.ts";
 import { encodeGitAction, discardPendingDeltas, dispatchServerMessage, switchResponse } from "./websocket.ts";
 import type { ProjectInfo, ServerMsg } from "./types.ts";
 
@@ -88,6 +89,51 @@ function resetStore(): void {
   store().setProjectInfo(info);
   dispatchServerMessage({ type: "git_show", sha, output: "old patch" });
   assert(!store().pendingCommit && !store().projectInfo, "switch discards old patches and snapshots");
+  resetStore();
+}
+
+{
+  resetStore();
+  const storage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  const saved = new Map<string, string>();
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+    getItem: (key: string) => saved.get(key) ?? null,
+    setItem: (key: string, value: string) => saved.set(key, value),
+    removeItem: (key: string) => saved.delete(key),
+  } });
+  try {
+    const startedAt = 1700000000010;
+    useStore.getState().setOperation({
+      kind: "run", status: "active", label: "Agent 正在执行 /home/baohx/project", startedAt, updatedAt: startedAt,
+    });
+    const raw = saved.get("nonoclaw:operation-history:v1");
+    assert(typeof raw === "string" && raw.includes('"label":"Agent 正在执行 [PATH]"') && !raw.includes("projectRoot"),
+      "operation history persists only the redacted audit fields");
+    assert(loadOperationHistory()[0]?.label === "上次操作未确认", "in-flight audit records reload as unconfirmed");
+    useStore.getState().setOperation({
+      kind: "run", status: "success", label: "任务完成", startedAt, updatedAt: startedAt + 1,
+    });
+    assert(loadOperationHistory()[0]?.label === "任务完成" && loadOperationHistory()[0]?.status === "success",
+      "completed audit records reload unchanged");
+    saved.set("nonoclaw:operation-history:v1", JSON.stringify([{
+      id: "interrupted", kind: "run", status: "active", label: "Agent 正在执行",
+      startedAt, updatedAt: startedAt,
+    }]));
+    assert(loadOperationHistory()[0]?.status === "info" && loadOperationHistory()[0]?.label === "上次操作未确认",
+      "in-flight records reload as explicitly unconfirmed");
+    useStore.getState().clearOperationHistory();
+    assert(saved.get("nonoclaw:operation-history:v1") === undefined && useStore.getState().operationHistory.length === 0,
+      "clearing operation history removes completed audit records");
+    useStore.getState().setOperation({
+      kind: "run", status: "active", label: "Agent 正在执行", startedAt, updatedAt: startedAt,
+    });
+    useStore.getState().clearOperationHistory();
+    assert(useStore.getState().operation?.status === "active" && useStore.getState().operationHistory.length === 1,
+      "clearing history preserves an active operation");
+  } finally {
+    if (storage) Object.defineProperty(globalThis, "localStorage", storage);
+    else Reflect.deleteProperty(globalThis, "localStorage");
+  }
   resetStore();
 }
 

@@ -24,6 +24,7 @@ import type {
   TraceBatchWire,
 } from "../types";
 import { sanitizeBrowserText, sanitizeBrowserValue, sanitizeMediaAttachment, sanitizeProjectInfo } from "../security";
+import { clearOperationHistory, isTerminalOperation, loadOperationHistory, persistOperationHistory, MAX_OPERATION_HISTORY } from "../operationHistory";
 import {
   appendTraceEntry,
   appendTrajectoryTraceEntry,
@@ -163,6 +164,7 @@ export interface RunSlice {
   setRunUsage: (run: { input: number; output: number; cacheRead: number; cacheWrite: number }, phase: "live" | "final") => void;
   setUsageTotal: (t: { input: number; output: number; cacheRead: number; cacheWrite: number }) => void;
   setOperation: (operation: OperationInput | null) => void;
+  clearOperationHistory: () => void;
 }
 
 
@@ -651,6 +653,8 @@ export const createSessionSlice: Slice<SessionSlice> = (set, get) => ({
   })),
 });
 
+const initialOperationHistory = loadOperationHistory();
+
 export const createRunSlice: Slice<RunSlice> = (set) => ({
   runSequences: {},
   terminalRuns: {},
@@ -667,8 +671,8 @@ export const createRunSlice: Slice<RunSlice> = (set) => ({
   cacheReadTokens: 0,
   cacheWriteTokens: 0,
   multiRun: null,
-  operation: null,
-  operationHistory: [],
+  operation: initialOperationHistory[0] ?? null,
+  operationHistory: initialOperationHistory,
   nextOperationId: 1,
   acceptRunMessage: (meta, terminal) => {
     let accepted = false;
@@ -725,14 +729,14 @@ export const createRunSlice: Slice<RunSlice> = (set) => ({
   setOperation: (input) => set((state) => {
     if (!input) return { operation: null };
     const previous = state.operation;
-    const terminal = (status: OperationState["status"]) => status === "success" || status === "failure" || status === "info";
+    const terminal = isTerminalOperation;
     const startsNew = !previous
       || !!input.id
       || input.kind !== previous.kind
       || input.startedAt !== previous.startedAt
       || (terminal(previous.status) && input.status === "active");
     const id = input.id ?? (startsNew
-      ? `${input.kind}-${input.startedAt}-${state.nextOperationId}`
+      ? `${input.kind}-${globalThis.crypto?.randomUUID?.() ?? `${input.startedAt}-${state.nextOperationId}`}`
       : previous.id);
     const next = {
       ...input,
@@ -741,8 +745,17 @@ export const createRunSlice: Slice<RunSlice> = (set) => ({
       sessionId: input.sessionId ?? previous?.sessionId ?? (state.sessionId || undefined),
     };
     const without = state.operationHistory.filter((entry) => entry.id !== id);
-    const history = [next, ...without].slice(0, 24);
+    const history = [next, ...without].slice(0, MAX_OPERATION_HISTORY);
+    persistOperationHistory(history);
     return { operation: next, operationHistory: history, nextOperationId: startsNew && !input.id ? state.nextOperationId + 1 : state.nextOperationId };
+  }),
+  clearOperationHistory: () => set((state) => {
+    const current = state.operation;
+    const active = current && !isTerminalOperation(current.status) ? current : null;
+    const history = active ? [active] : [];
+    if (history.length === 0) clearOperationHistory();
+    else persistOperationHistory(history);
+    return { operation: active, operationHistory: history };
   }),
 });
 
