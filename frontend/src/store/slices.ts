@@ -10,6 +10,7 @@ import type {
   ModelHealthEntry,
   ModelInfo,
   OperationInput,
+  OperationWire,
   OperationState,
   PermissionMode,
   PermissionRequired,
@@ -143,6 +144,7 @@ export interface RunSlice {
   multiRun: MultiRunState | null;
   operation: OperationState | null;
   operationHistory: OperationState[];
+  operationHistoryNextOffset: number | null;
   nextOperationId: number;
   acceptRunMessage: (meta: {
     runId: string;
@@ -165,6 +167,8 @@ export interface RunSlice {
   setUsageTotal: (t: { input: number; output: number; cacheRead: number; cacheWrite: number }) => void;
   setOperation: (operation: OperationInput | null) => void;
   clearOperationHistory: () => void;
+  replaceOperationHistory: (operations: OperationWire[], nextOffset?: number) => void;
+  mergeOperationHistory: (operations: OperationWire[], nextOffset?: number) => void;
 }
 
 
@@ -352,6 +356,9 @@ function boundaryCleanup(state: AppState, sessionId: string): Partial<AppState> 
     resolvedQuestionIds: [],
     attachments: [],
     outboundQueue: [],
+    operation: null,
+    operationHistory: [],
+    operationHistoryNextOffset: null,
   };
 }
 
@@ -442,7 +449,15 @@ export const createSessionSlice: Slice<SessionSlice> = (set, get) => ({
   setInfo: (info, hasMobileAccessToken = false) => set((state) => ({
     ...harnessSelection(info),
     ...(info.project_root && info.project_root !== state.fileTreeRoot
-      ? { fileTreeRoot: info.project_root, fileTree: [], projectInfo: null, pendingCommit: null }
+      ? {
+        fileTreeRoot: info.project_root,
+        fileTree: [],
+        projectInfo: null,
+        pendingCommit: null,
+        operation: null,
+        operationHistory: [],
+        operationHistoryNextOffset: null,
+      }
       : {}),
     ...(state.sessionId && state.sessionId !== info.session_id ? boundaryCleanup(state, info.session_id) : {}),
     model: info.model,
@@ -673,6 +688,7 @@ export const createRunSlice: Slice<RunSlice> = (set) => ({
   multiRun: null,
   operation: initialOperationHistory[0] ?? null,
   operationHistory: initialOperationHistory,
+  operationHistoryNextOffset: null,
   nextOperationId: 1,
   acceptRunMessage: (meta, terminal) => {
     let accepted = false;
@@ -755,7 +771,45 @@ export const createRunSlice: Slice<RunSlice> = (set) => ({
     const history = active ? [active] : [];
     if (history.length === 0) clearOperationHistory();
     else persistOperationHistory(history);
-    return { operation: active, operationHistory: history };
+    return { operation: active, operationHistory: history, operationHistoryNextOffset: null };
+  }),
+  replaceOperationHistory: (operations, nextOffset) => set((state) => {
+    const history = operations.map((item) => ({
+      id: item.id,
+      kind: item.kind,
+      status: item.status,
+      label: item.label,
+      detail: item.detail,
+      projectRoot: item.project_root,
+      sessionId: item.session_id,
+      startedAt: item.started_at_ms,
+      updatedAt: item.updated_at_ms,
+    } satisfies OperationState));
+    persistOperationHistory(history);
+    return { operation: history[0] ?? null, operationHistory: history, operationHistoryNextOffset: nextOffset ?? null };
+  }),
+  mergeOperationHistory: (operations, nextOffset) => set((state) => {
+    const byId = new Map(state.operationHistory.map((item) => [item.id, item]));
+    for (const item of operations) {
+      byId.set(item.id, {
+        id: item.id,
+        kind: item.kind,
+        status: item.status,
+        label: item.label,
+        detail: item.detail,
+        projectRoot: item.project_root,
+        sessionId: item.session_id,
+        startedAt: item.started_at_ms,
+        updatedAt: item.updated_at_ms,
+      });
+    }
+    const history = [...byId.values()].sort((left, right) => right.updatedAt - left.updatedAt).slice(0, MAX_OPERATION_HISTORY);
+    persistOperationHistory(history);
+    return {
+      operation: history[0] ?? state.operation,
+      operationHistory: history,
+      operationHistoryNextOffset: nextOffset ?? null,
+    };
   }),
 });
 

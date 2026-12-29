@@ -248,6 +248,19 @@ export interface OperationState {
   updatedAt: number;
 }
 export type OperationInput = Omit<OperationState, "id"> & { id?: string };
+export interface OperationWire {
+  id: string;
+  project_root: string;
+  session_id?: string;
+  kind: OperationState["kind"];
+  status: OperationState["status"];
+  label: string;
+  detail?: string;
+  started_at_ms: number;
+  updated_at_ms: number;
+  retry_key?: string;
+  retryable: boolean;
+}
 
 export interface InfoMsg {
   harness_mode?: HarnessMode | "minimal";
@@ -807,6 +820,8 @@ export type ServerMsg =
   | ModelsHealthMsg
   | ProviderBalancesMsg
   | ProjectsListMsg
+  | { type: "operation_snapshot"; project_root: string; operations: OperationWire[]; next_offset?: number }
+  | { type: "operation_history"; project_root: string; operations: OperationWire[]; next_offset?: number }
   | WorkspaceMigrationMsg
   | ProjectSwitchNotice;
 
@@ -959,7 +974,7 @@ export interface ModelsHealthMsg {
 
 export type ClientMsg =
   | { type: "sdd_action"; cwd: string; after_run?: boolean; request_id: number; action: import("./sdd").SddAction }
-  | { type: "git_action"; cwd: string; request_id?: string; action: GitAction }
+  | { type: "git_action"; cwd: string; request_id?: string; retry_key?: string; action: GitAction }
   | RunRequest
   | CancelRequest
   | ClearRequest
@@ -981,6 +996,7 @@ export type ClientMsg =
   | ModelsHealthCheckRequest
   | ProviderBalanceCheckRequest
   | { type: "git_refresh" }
+  | { type: "operation_history"; session_id?: string; offset?: number; limit?: number }
   | GitShowRequest
   | SessionPromptsRequest
   | LoadOlderRequest

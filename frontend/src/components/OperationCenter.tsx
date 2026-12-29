@@ -15,7 +15,9 @@ const labels: Record<string, string> = {
 export default function OperationCenter() {
   const operation = useStore((s) => s.operation);
   const history = useStore((s) => s.operationHistory);
+  const nextOffset = useStore((s) => s.operationHistoryNextOffset);
   const clearHistory = useStore((s) => s.clearOperationHistory);
+  const [pageOffset, setPageOffset] = useState<number | null>(null);
   const [visible, setVisible] = useState(false);
   useEffect(() => {
     if (!operation) {
@@ -28,9 +30,15 @@ export default function OperationCenter() {
       return () => window.clearTimeout(timer);
     }
   }, [operation]);
+  useEffect(() => setPageOffset(null), [operation?.projectRoot]);
   if (!operation) return null;
   const terminal = operation.status === "success" || operation.status === "failure" || operation.status === "info";
   const unconfirmed = operation.label === "上次操作未确认";
+  const loadMore = () => {
+    const offset = nextOffset ?? pageOffset ?? history.length;
+    window.dispatchEvent(new CustomEvent("nonoclaw:operation-history-page", { detail: { offset } }));
+    setPageOffset(offset + 24);
+  };
   return <>
     <div className={`operation-center operation-center--${operation.status}${unconfirmed ? " operation-center--unconfirmed" : ""}${visible ? "" : " operation-center--collapsed"}`} role="status" aria-live="polite">
       <span className="operation-center__icon"><Icon name={terminal ? (operation.status === "failure" || unconfirmed ? "warning" : "check") : "loader"} size={15}/></span>
@@ -51,6 +59,7 @@ export default function OperationCenter() {
             <span>{entry.label}</span>
             <small>{labels[entry.status] || entry.status}</small>
           </div>)}
+          {nextOffset !== null && <button type="button" className="operation-center__history-more" onClick={loadMore}>加载更早操作</button>}
         </div>
       </details>}
     </div>

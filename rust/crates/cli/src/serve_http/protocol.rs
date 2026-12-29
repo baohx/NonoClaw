@@ -84,6 +84,8 @@ pub(super) enum ClientMsg {
         cwd: String,
         #[serde(default)]
         request_id: Option<String>,
+        #[serde(default)]
+        retry_key: Option<String>,
         action: nonoclaw_tools::vm::git_action::Action,
     },
     GitRefresh,
@@ -161,6 +163,15 @@ pub(super) enum ClientMsg {
     /// nothing on disk is touched. Removal of the active project is refused.
     RemoveProject {
         path: String,
+    },
+    /// Request the authoritative operation page for the active project.
+    OperationHistory {
+        #[serde(default)]
+        session_id: Option<String>,
+        #[serde(default)]
+        offset: usize,
+        #[serde(default = "default_operation_page_size")]
+        limit: usize,
     },
 }
 
@@ -433,6 +444,18 @@ pub(super) enum ServerMsg {
         created_path: Option<String>,
         projects: Vec<RegisteredProject>,
     },
+    OperationSnapshot {
+        project_root: String,
+        operations: Vec<super::operation_registry::OperationRecord>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        next_offset: Option<usize>,
+    },
+    OperationHistory {
+        project_root: String,
+        operations: Vec<super::operation_registry::OperationRecord>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        next_offset: Option<usize>,
+    },
 }
 
 /// A project directory registered in the server-side project registry.
@@ -492,6 +515,10 @@ pub(super) fn safe_error(
 
 fn default_history_page_size() -> usize {
     100
+}
+
+fn default_operation_page_size() -> usize {
+    24
 }
 
 pub(super) fn timestamp_ms() -> u64 {
@@ -1208,6 +1235,7 @@ mod tests {
             ClientMsg::CreateProject { .. } => "create_project",
             ClientMsg::AddProject { .. } => "add_project",
             ClientMsg::RemoveProject { .. } => "remove_project",
+            ClientMsg::OperationHistory { .. } => "operation_history",
         }
     }
 

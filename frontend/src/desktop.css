@@ -55,6 +55,8 @@
 .operation-center__history-heading strong { font-size: 11px; color: var(--muted); }
 .operation-center__history-heading button { border: 0; padding: 2px 4px; border-radius: 4px; background: transparent; color: var(--muted); cursor: pointer; font: inherit; font-size: 10px; }
 .operation-center__history-heading button:hover { background: var(--accent-soft); color: var(--text); }
+.operation-center__history-more { width: 100%; margin-top: 5px; padding: 5px; border: 0; border-top: 1px solid var(--border); background: transparent; color: var(--muted); cursor: pointer; font: inherit; font-size: 10px; }
+.operation-center__history-more:hover { color: var(--text); background: var(--accent-soft); }
 .operation-center__history-row { display: grid; grid-template-columns: 7px minmax(0, 1fr) auto; align-items: center; gap: 7px; padding: 5px 3px; font-size: 11px; }
 .operation-center__history-row span:nth-child(2) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .operation-center__history-row small { color: var(--muted); }

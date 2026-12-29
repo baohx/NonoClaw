@@ -112,6 +112,10 @@ pub(super) struct AppState {
     pub(super) project_registry: ProjectRegistry,
     /// Session peer registration and revisioned broadcast owner.
     pub(super) session_hub: SessionHub,
+    /// Server-authoritative operation lifecycle records. The registry is
+    /// process-wide so a reconnect can recover state while project filters
+    /// prevent cross-project leakage.
+    pub(super) operation_registry: super::operation_registry::OperationRegistry,
     pub(super) pending_permissions: Arc<PermissionMap>,
     pub(super) pending_questions: Arc<QuestionMap>,
     /// Metadata for pending permission requests (for REST API inspection).
@@ -413,6 +417,7 @@ pub(super) fn upload_exploration_state(
         session_service: SessionService::new(),
         project_registry: ProjectRegistry::load_or_ephemeral(),
         session_hub: SessionHub::new(),
+        operation_registry: super::operation_registry::OperationRegistry::new(),
         pending_permissions: Arc::new(Mutex::new(HashMap::new())),
         pending_questions: Arc::new(Mutex::new(HashMap::new())),
         permission_meta: Arc::new(Mutex::new(HashMap::new())),
@@ -812,6 +817,7 @@ pub async fn serve(
         session_service: SessionService::new(),
         project_registry: ProjectRegistry::load_or_ephemeral(),
         session_hub: SessionHub::new(),
+        operation_registry: super::operation_registry::OperationRegistry::new(),
         pending_permissions: Arc::new(Mutex::new(HashMap::new())),
         pending_questions: Arc::new(Mutex::new(HashMap::new())),
         permission_meta: Arc::new(Mutex::new(HashMap::new())),
@@ -1384,6 +1390,18 @@ async fn handle_ws(
                 created_path: None,
             })
             .await;
+        let initial_root = nonoclaw_core::display_path(initial_project.cwd());
+        let (initial_operations, initial_next_offset) = state
+            .operation_registry
+            .page(&initial_root, None, 0, 24)
+            .await;
+        socket
+            .send_current(ServerMsg::OperationSnapshot {
+                project_root: initial_root,
+                operations: initial_operations,
+                next_offset: initial_next_offset,
+            })
+            .await;
         // Publish project identity before any VM boot, Git, memory, or runtime
         // probes. This lets the frontend render the project shell immediately
         // while the existing parallel tree/snapshot work continues below.
@@ -1711,11 +1729,45 @@ async fn handle_ws(
                 };
                 socket.send(response).await;
             }
+            ClientMsg::OperationHistory {
+                session_id,
+                offset,
+                limit,
+            } => {
+                let Some((project_transition, project)) = socket.lock_project().await else {
+                    continue;
+                };
+                let root = nonoclaw_core::display_path(project.cwd());
+                let (operations, next_offset) = state
+                    .operation_registry
+                    .page(&root, session_id.as_deref(), offset, limit)
+                    .await;
+                drop(project_transition);
+                socket
+                    .send_current(ServerMsg::OperationHistory {
+                        project_root: root,
+                        operations,
+                        next_offset,
+                    })
+                    .await;
+            }
             ClientMsg::ProjectInfoRefresh => {
                 let Some((project_transition, project)) = socket.lock_project().await else {
                     continue;
                 };
                 let current_model = state.active_model.lock().await.clone();
+                let operation = state
+                    .operation_registry
+                    .start(
+                        nonoclaw_core::display_path(project.cwd()),
+                        shared_sid.clone(),
+                        "project_sync",
+                        "正在刷新项目状态",
+                        super::protocol::timestamp_ms(),
+                        None,
+                        true,
+                    )
+                    .await;
                 // The refresh may probe external runtimes, so retain immutable
                 // inputs but release the transition gate first.
                 drop(project_transition);
@@ -1753,7 +1805,26 @@ async fn handle_ws(
                     })
                     .await;
                 let _ = forward_updates.await;
+                let _ = state
+                    .operation_registry
+                    .finish(
+                        &operation.id,
+                        "success",
+                        Some("项目状态已刷新".into()),
+                        super::protocol::timestamp_ms(),
+                    )
+                    .await;
                 socket.send_current(ServerMsg::ProjectInfo { info }).await;
+                let root = nonoclaw_core::display_path(project.cwd());
+                let (operations, next_offset) =
+                    state.operation_registry.page(&root, None, 0, 24).await;
+                socket
+                    .send_current(ServerMsg::OperationSnapshot {
+                        project_root: root,
+                        operations,
+                        next_offset,
+                    })
+                    .await;
             }
             ClientMsg::ProviderBalanceCheck { force } => {
                 let Some((project_transition, project)) = socket.lock_project().await else {
@@ -1924,6 +1995,7 @@ async fn handle_ws(
                 cwd,
                 action,
                 request_id,
+                retry_key,
             } => {
                 use nonoclaw_tools::vm::git_action::{self, Outcome};
                 let Some((transition, project)) = socket.lock_project().await else {
@@ -1941,6 +2013,50 @@ async fn handle_ws(
                         .unwrap_or_else(|| "后台任务".into());
                     Outcome::failed(format!("请等待当前任务结束后再进行 Git 操作。{detail}"))
                 } else {
+                    let retry_key = retry_key.or_else(|| request_id.clone());
+                    if let Some(key) = retry_key.as_deref() {
+                        if let Some(previous) = state
+                            .operation_registry
+                            .find_retry(
+                                key,
+                                &nonoclaw_core::display_path(project.cwd()),
+                                shared_sid.as_deref(),
+                            )
+                            .await
+                        {
+                            if previous.status == "active" || previous.status == "waiting" {
+                                let result =
+                                    Outcome::failed("相同 Git 操作正在执行，请等待当前操作完成");
+                                socket
+                                    .send_current(ServerMsg::GitResult { cwd, result })
+                                    .await;
+                                drop(transition);
+                                let root = nonoclaw_core::display_path(project.cwd());
+                                let (operations, next_offset) =
+                                    state.operation_registry.page(&root, None, 0, 24).await;
+                                socket
+                                    .send_current(ServerMsg::OperationSnapshot {
+                                        project_root: root,
+                                        operations,
+                                        next_offset,
+                                    })
+                                    .await;
+                                continue;
+                            }
+                        }
+                    }
+                    let operation = state
+                        .operation_registry
+                        .start(
+                            nonoclaw_core::display_path(project.cwd()),
+                            shared_sid.clone(),
+                            "git",
+                            "正在执行 Git 操作",
+                            super::protocol::timestamp_ms(),
+                            retry_key,
+                            true,
+                        )
+                        .await;
                     if matches!(
                         action,
                         git_action::Action::Fetch {
@@ -1958,11 +2074,38 @@ async fn handle_ws(
                                 tx: &tx,
                                 generation,
                             };
+                            let _ = state
+                                .operation_registry
+                                .finish(
+                                    &operation.id,
+                                    if result.ok { "success" } else { "failure" },
+                                    Some(if result.ok {
+                                        "Git 操作已完成".into()
+                                    } else {
+                                        "Git 操作失败".into()
+                                    }),
+                                    super::protocol::timestamp_ms(),
+                                )
+                                .await;
                             socket.send(ServerMsg::GitResult { cwd, result }).await;
                         });
                         continue;
                     }
-                    git_action::apply(project.cwd(), action, request_id).await
+                    let result = git_action::apply(project.cwd(), action, request_id).await;
+                    let _ = state
+                        .operation_registry
+                        .finish(
+                            &operation.id,
+                            if result.ok { "success" } else { "failure" },
+                            Some(if result.ok {
+                                "Git 操作已完成".into()
+                            } else {
+                                "Git 操作失败".into()
+                            }),
+                            super::protocol::timestamp_ms(),
+                        )
+                        .await;
+                    result
                 };
                 drop(transition);
                 socket
@@ -1974,11 +2117,42 @@ async fn handle_ws(
                     continue;
                 };
                 drop(project_transition);
+                let operation = state
+                    .operation_registry
+                    .start(
+                        nonoclaw_core::display_path(project.cwd()),
+                        shared_sid.clone(),
+                        "git",
+                        "正在刷新 Git 状态",
+                        super::protocol::timestamp_ms(),
+                        None,
+                        true,
+                    )
+                    .await;
                 let git = state.project_service.git_for(&project, true).await;
+                let _ = state
+                    .operation_registry
+                    .finish(
+                        &operation.id,
+                        "success",
+                        Some("Git 状态已更新".into()),
+                        super::protocol::timestamp_ms(),
+                    )
+                    .await;
                 socket
                     .send_current(ServerMsg::GitStatus {
                         cwd: nonoclaw_core::display_path(project.cwd()),
                         git,
+                    })
+                    .await;
+                let root = nonoclaw_core::display_path(project.cwd());
+                let (operations, next_offset) =
+                    state.operation_registry.page(&root, None, 0, 24).await;
+                socket
+                    .send_current(ServerMsg::OperationSnapshot {
+                        project_root: root,
+                        operations,
+                        next_offset,
                     })
                     .await;
             }
@@ -2172,6 +2346,18 @@ async fn handle_ws(
                     continue;
                 };
                 let session_id = session_for_run.id().to_string();
+                let operation = state
+                    .operation_registry
+                    .start(
+                        nonoclaw_core::display_path(state.project().cwd()),
+                        Some(session_id.clone()),
+                        "run",
+                        "Agent 正在执行",
+                        super::protocol::timestamp_ms(),
+                        None,
+                        true,
+                    )
+                    .await;
 
                 // Serialize run startup with project replacement. The guard is
                 // released only after the controller is visible in SessionHub.
@@ -2189,6 +2375,7 @@ async fn handle_ws(
                     arguments,
                     attachments,
                     project_generation: socket.generation,
+                    operation_id: Some(operation.id.clone()),
                 };
                 let hub = &state.session_hub;
                 if hub.queue_len(&session_id).await.is_none() {
@@ -2202,6 +2389,7 @@ async fn handle_ws(
                             session_for_run,
                             request,
                             Some(tx.clone()),
+                            Some(operation.id.clone()),
                         ));
                         continue;
                     }
@@ -2223,6 +2411,27 @@ async fn handle_ws(
                         "queue_full",
                     ),
                 };
+                if matches!(msg, ServerMsg::RunQueued { .. }) {
+                    let _ = state
+                        .operation_registry
+                        .update(
+                            &operation.id,
+                            "waiting",
+                            Some("等待当前会话中的任务完成".into()),
+                            super::protocol::timestamp_ms(),
+                        )
+                        .await;
+                } else if matches!(msg, ServerMsg::Error { .. }) {
+                    let _ = state
+                        .operation_registry
+                        .finish(
+                            &operation.id,
+                            "failure",
+                            Some("运行队列已满".into()),
+                            super::protocol::timestamp_ms(),
+                        )
+                        .await;
+                }
                 socket.send(msg).await;
             }
 
@@ -2662,6 +2871,16 @@ async fn handle_ws(
                     .send_current(ServerMsg::ProjectsList {
                         projects,
                         created_path: None,
+                    })
+                    .await;
+                let next_root = nonoclaw_core::display_path(next.cwd());
+                let (operations, next_offset) =
+                    state.operation_registry.page(&next_root, None, 0, 24).await;
+                socket
+                    .send_current(ServerMsg::OperationSnapshot {
+                        project_root: next_root,
+                        operations,
+                        next_offset,
                     })
                     .await;
                 if !socket.send_file_tree().await {
@@ -3119,6 +3338,7 @@ async fn launch_run(
     session_for_run: nonoclaw_engine::Session,
     request: QueuedRun,
     origin: Option<super::protocol::Tx>,
+    operation_id: Option<String>,
 ) {
     let session_id = session_for_run.id().to_string();
     let feed = state.session_hub.feed(&session_id).await;
@@ -3133,6 +3353,26 @@ async fn launch_run(
         &feed,
     )
     .await;
+
+    if let Some(id) = operation_id.as_deref() {
+        let status = run_lease
+            .terminal_status()
+            .map(|status| match status {
+                RunTerminalStatus::Done => "success",
+                RunTerminalStatus::Cancelled => "info",
+                RunTerminalStatus::Error => "failure",
+            })
+            .unwrap_or("failure");
+        let _ = state
+            .operation_registry
+            .finish(
+                id,
+                status,
+                Some("任务已结束".into()),
+                super::protocol::timestamp_ms(),
+            )
+            .await;
+    }
 
     feed.finish().await;
     state
@@ -3831,6 +4071,7 @@ async fn drain_queue(state: Arc<AppState>, session: nonoclaw_engine::Session) {
             lease.finish().await;
             continue;
         }
+        let operation_id = run.operation_id.clone();
         tokio::spawn(launch_run(
             state.clone(),
             project,
@@ -3839,6 +4080,7 @@ async fn drain_queue(state: Arc<AppState>, session: nonoclaw_engine::Session) {
             session.clone(),
             run,
             None,
+            operation_id,
         ));
     }
     hub.prune(&sid).await;
@@ -4026,6 +4268,7 @@ mod characterization_tests {
             ClientMsg::CreateProject { .. } => "create_project",
             ClientMsg::AddProject { .. } => "add_project",
             ClientMsg::RemoveProject { .. } => "remove_project",
+            ClientMsg::OperationHistory { .. } => "operation_history",
         }
     }
 

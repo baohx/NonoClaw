@@ -108,6 +108,7 @@ function outboundKey(message: ClientMsg): string {
     case "project_info_refresh":
     case "models_health_check":
     case "provider_balance_check":
+    case "operation_history":
     case "cancel":
     case "clear":
     case "compact":

@@ -31,7 +31,9 @@ interface SocketRuntime {
 
 export function encodeGitAction(request: Extract<ClientMsg, { type: "git_action" }>): string {
   // The guest generates an ID when plain HTTP lacks randomUUID.
-  return JSON.stringify({ ...request, request_id: request.request_id ?? globalThis.crypto?.randomUUID?.() });
+  const request_id = request.request_id ?? globalThis.crypto?.randomUUID?.();
+  const retry_key = request.retry_key ?? request_id;
+  return JSON.stringify({ ...request, request_id, retry_key });
 }
 
 function websocketUrl(url: string, resume: boolean): string {
@@ -669,6 +671,19 @@ export function dispatchServerMessage(message: ServerMsg): void {
           startedAt: state.operation?.startedAt ?? now,
           updatedAt: now,
         });
+      }
+      break;
+    }
+    case "operation_snapshot":
+      // The server sends this frame before WorkspaceReady during a project
+      // switch. It is the authoritative boundary for the new project, so it
+      // must replace stale local records even while fileTreeRoot still names
+      // the previous project.
+      state.replaceOperationHistory(message.operations, message.next_offset);
+      break;
+    case "operation_history": {
+      if (!state.fileTreeRoot || !message.project_root || message.project_root === state.fileTreeRoot) {
+        state.mergeOperationHistory(message.operations, message.next_offset);
       }
       break;
     }

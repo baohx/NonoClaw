@@ -2,7 +2,10 @@ import type { OperationState, OperationStatus } from "./types";
 import { sanitizeBrowserText } from "./security";
 
 export const OPERATION_HISTORY_STORAGE_KEY = "nonoclaw:operation-history:v1";
-export const MAX_OPERATION_HISTORY = 24;
+// Keep several pages locally so the server's paged history remains useful
+// after a reconnect. The operation center still renders only its compact top
+// window, while older pages can be merged without evicting them immediately.
+export const MAX_OPERATION_HISTORY = 120;
 
 type PersistedOperation = Pick<OperationState, "id" | "kind" | "status" | "label" | "startedAt" | "updatedAt">;
 

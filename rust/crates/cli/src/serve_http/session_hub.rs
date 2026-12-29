@@ -66,6 +66,12 @@ pub(super) struct RunLease {
 }
 
 impl RunLease {
+    pub(super) fn terminal_status(&self) -> Option<nonoclaw_engine::RunTerminalStatus> {
+        self.controller
+            .as_ref()
+            .and_then(|controller| controller.terminal().map(|terminal| terminal.status))
+    }
+
     /// Attach the controller after reserving the session but before starting
     /// the engine. This lets callers take a consistent session snapshot while
     /// already owning the one-writer slot.
@@ -224,6 +230,7 @@ pub(super) struct QueuedRun {
     pub arguments: Option<String>,
     pub attachments: Option<Vec<super::protocol::AttachmentRef>>,
     pub project_generation: u64,
+    pub operation_id: Option<String>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -784,6 +791,7 @@ mod tests {
             arguments: None,
             attachments: None,
             project_generation: 7,
+            operation_id: None,
         }
     }
 

@@ -157,6 +157,15 @@ export default function App() {
     }
   }, [connectionStatus, send]);
 
+  useEffect(() => {
+    const handler = (event: Event) => {
+      const offset = (event as CustomEvent<{ offset?: number }>).detail?.offset ?? 0;
+      send({ type: "operation_history", offset, limit: 24 });
+    };
+    window.addEventListener("nonoclaw:operation-history-page", handler);
+    return () => window.removeEventListener("nonoclaw:operation-history-page", handler);
+  }, [send]);
+
   const userScrolledUp = useRef(false);
   const transcriptRef = useRef<HTMLDivElement>(null);
 

@@ -156,6 +156,37 @@ function resetStore(): void {
 
 {
   resetStore();
+  const operation = (id: string, status: "active" | "success", updated: number) => ({
+    id,
+    project_root: "/one",
+    kind: "git" as const,
+    status,
+    label: status === "active" ? "正在执行 Git 操作" : "Git 操作完成",
+    started_at_ms: updated - 5,
+    updated_at_ms: updated,
+    retryable: true,
+  });
+  dispatchServerMessage({ type: "operation_snapshot", project_root: "/one", operations: [
+    operation("current", "active", 20),
+    operation("old", "success", 10),
+  ], next_offset: 2 });
+  assert(useStore.getState().operation?.id === "current" && useStore.getState().operationHistory.length === 2,
+    "server snapshot restores the latest operation and bounded project history");
+  dispatchServerMessage({ type: "operation_history", project_root: "/one", operations: [
+    operation("older", "success", 1),
+  ], next_offset: undefined });
+  assert(useStore.getState().operationHistory.some((item) => item.id === "older"),
+    "paged operation history merges older records without replacing the active operation");
+  assert(useStore.getState().operationHistoryNextOffset === null,
+    "the last page clears the server pagination cursor");
+  dispatchServerMessage({ type: "operation_snapshot", project_root: "/one", operations: [] });
+  assert(useStore.getState().operation === null && useStore.getState().operationHistory.length === 0,
+    "an authoritative empty snapshot clears stale browser-only operation records");
+  resetStore();
+}
+
+{
+  resetStore();
   const store = useStore.getState;
   store().setFileTree("/balance", []);
   store().setProjectInfo({ cwd: "/balance", provider_balances: [] } as unknown as ProjectInfo);
@@ -224,6 +255,20 @@ function resetStore(): void {
   const operation = useStore.getState().operation;
   assert(operation?.kind === "project_sync" && operation.label === "项目已切换" && operation.projectRoot === "/new",
     "project switch records the new authoritative project");
+  resetStore();
+}
+
+{
+  resetStore();
+  useStore.getState().setFileTree("/old", []);
+  useStore.getState().setOperation({ kind: "git", status: "active", label: "旧项目操作", startedAt: 1, updatedAt: 1 });
+  dispatchServerMessage({
+    type: "info", session_id: "new-session", model: "fixture", available_models: [], project_root: "/new",
+  });
+  assert(useStore.getState().fileTreeRoot === "/new"
+    && useStore.getState().operation?.kind === "project_sync"
+    && useStore.getState().operationHistory.every((item) => item.projectRoot === "/new"),
+    "project identity changes clear stale operation state before the new snapshot arrives");
   resetStore();
 }
 
