@@ -529,6 +529,7 @@ export interface GitView {
   extra?: Record<string, unknown> & {
     hostAlignment?: { branch: string; head: string; ok: boolean; message: string };
     cursorOrigin?: boolean;
+    githubRemote?: { name: string; url: string };
     githubMissing?: boolean;
     canPublish?: boolean;
     publish?: GitPublishPreview;

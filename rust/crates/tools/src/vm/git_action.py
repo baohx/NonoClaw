@@ -196,6 +196,11 @@ def inspect_repo():
                 and url.removesuffix(".git").split("/")[-1] not in (".", "..")
                 and (not push or push.removesuffix(".git") == url.removesuffix(".git"))):
             view["extra"]["cursorOrigin"] = True
+            candidates = github_remote_candidates(view["branch"])
+            if len(candidates) == 1:
+                view["extra"]["githubRemote"] = {
+                    "name": candidates[0]["name"], "url": candidates[0]["url"]
+                }
     stamp = [os.stat(".git").st_ino, view, hashes, modes, index]
     view["version"] = hashlib.sha256(json.dumps(stamp).encode()).hexdigest()
     return view, hashes
@@ -481,8 +486,20 @@ def execute(action):
     if kind in ("create", "switch", "merge", "advance"):
         return change_branch(action, view)
     if kind == "connect":
+        target = validate_remote(action["remote"])
+        if view["remote"] == "不支持的 origin 地址":
+            candidates = github_remote_candidates(view["branch"])
+            match = [item for item in candidates if item["url"] == target]
+            require(len(match) == 1, "请先检查并选择唯一的 GitHub 远端")
+            require("cursor" not in git("remote").splitlines(),
+                    "已有 cursor 远端，请先在 VM 中核对")
+            git("remote", "rename", "origin", "cursor")
+            git("remote", "rename", match[0]["name"], "origin")
+            require(checked_origin() == target and checked_origin(push=True) == target,
+                    "GitHub origin 切换未确认")
+            return "已将 GitHub 远端设为 origin，原 Cursor 远端保留为 cursor"
         require(not view["remote"], "已有 origin，不能覆盖")
-        git("remote", "add", "origin", validate_remote(action["remote"]))
+        git("remote", "add", "origin", target)
         return "已绑定 origin"
     if kind == "push":
         if os.environ.get("NONOCLAW_GITHUB_API"):

@@ -353,3 +353,5 @@
 .vm-incoming p { font-size: 12px; }
 .vm-git fieldset > section { min-width: 0; }
 .vm-git section pre { font: 12px/1.55 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.vm-git-migration { display: grid; gap: 6px; padding: 10px 12px; border: 1px solid var(--border-strong); border-radius: 8px; background: var(--accent-soft); }
+.vm-git-migration p, .vm-git-migration small { margin: 0; }

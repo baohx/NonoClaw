@@ -453,6 +453,20 @@ case " $* " in *" read-tree -u -m "*) exit 1;; esac
         self.assertNotIn("cursorOrigin", view["extra"])
         self.assertNotIn("secret@", json.dumps(view))
 
+    def test_cursor_origin_can_promote_existing_github_remote(self):
+        self.prepare_flow()
+        cursor = "https://origin.cursor.com/org/project.git"
+        github = "https://github.com/org/project.git"
+        self.git("remote", "add", "origin", cursor)
+        self.git("remote", "add", "github", github)
+        self.git("fetch", "--no-tags", ".", "main:refs/remotes/github/main")
+        view = self.action("inspect")
+        self.assertEqual(view["extra"]["githubRemote"], {"name": "github", "url": github})
+        self.action("connect", version=view["version"], remote=github)
+        self.assertEqual(self.git("remote", "get-url", "origin"), github)
+        self.assertEqual(self.git("remote", "get-url", "cursor"), cursor)
+        self.assertNotIn("cursorOrigin", self.action("inspect")["extra"])
+
     def preview(self, ok=True, version=None):
         return self.action("publish_preview", version=version or self.action("inspect")["version"], ok=ok)
 

@@ -224,7 +224,16 @@ export default function VmGitManager({ git, native, hostImport, onAction, sdd }:
             preview={(source, quick) => run(incoming(view, source), quick)} />}
           {publishButton && <footer>{publishButton}</footer>}
           {app && <p>GitHub App · {app.repository} · {app.pushBranch ? `仅允许推送到 ${app.pushBranch}` : "只读"}</p>}
-          {cursorOrigin && <p>Cursor Origin · {!native && "支持与宿主机对齐。"}面板暂不支持获取和推送，请在已登录 Cursor 的环境中操作。</p>}
+          {cursorOrigin && view.extra?.githubRemote
+            ? <section className="vm-git-migration">
+                <strong>检测到已迁移的 GitHub 远端</strong>
+                <p>当前 origin 仍是 Cursor Origin，但 VM 已配置 <code>{view.extra.githubRemote.name}</code> · <code>{view.extra.githubRemote.url}</code>。</p>
+                <button className="primary" onClick={() => run({ kind: "connect", version: view.version, remote: view.extra!.githubRemote!.url })}>
+                  采用 GitHub 远端并启用面板同步
+                </button>
+                <small>原 Cursor 远端会保留为 <code>cursor</code>，不会删除历史。</small>
+              </section>
+            : cursorOrigin && <p>Cursor Origin · {!native && "支持与宿主机对齐。"}面板暂不支持获取和推送，请在已登录 Cursor 的环境中操作。</p>}
           <details className="vm-branches">
             <summary>分支与远端 · {view.branch}</summary>
             <div className="vm-branch-row">

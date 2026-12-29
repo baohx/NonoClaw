@@ -54,6 +54,47 @@ def checked_origin(push=False):
     return raw
 
 
+def checked_remote(name, push=False):
+    """Read one safe GitHub remote without following Git config rewrites."""
+    require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}", name)
+            and name not in (".", ".."), "远端名称无效")
+    key = f"remote.{name}.{'pushurl' if push else 'url'}"
+    raw = git("config", "--get-all", key, optional=True)
+    if push and not raw:
+        raw = git("config", "--get-all", f"remote.{name}.url", optional=True)
+    validate_remote(raw)
+    actual = git("remote", "get-url", *( ["--push"] if push else []), "--all", name)
+    if raw != actual:
+        repo = re.split(r"github\.com[:/]", raw)[1].lower()
+        require(actual == "http://127.0.0.1:39471/" + repo,
+                "VM Git 配置重写了远端地址")
+    return raw
+
+
+def github_remote_candidates(branch):
+    """Find a single non-origin GitHub remote safe to promote to origin."""
+    names = [name for name in git("remote").splitlines() if name and name != "origin"]
+    tracked = git("config", "--get", f"branch.{branch}.remote", optional=True)
+    candidates = []
+    for name in names:
+        try:
+            url = checked_remote(name)
+            push = checked_remote(name, push=True)
+        except (ValueError, IndexError):
+            continue
+        if url != push or not url.startswith(("https://github.com/", "git@github.com:")):
+            continue
+        candidates.append(dict(name=name, url=url, tracked=name == tracked,
+                               has_tracking=bool(git("rev-parse", "--verify", "--quiet",
+                                                     "refs/remotes/" + name + "/" + branch,
+                                                     optional=True))))
+    preferred = [item for item in candidates if item["tracked"]]
+    if len(preferred) == 1:
+        return preferred
+    with_tracking = [item for item in candidates if item["has_tracking"]]
+    return with_tracking if len(with_tracking) == 1 else candidates if len(candidates) == 1 else []
+
+
 def _copy_bundle(source, dest):
     if not re.fullmatch(r"/(?:root|tmp)/[^/\x00\r\n]+\.bundle", source):
         raise ValueError("请指定 VM 的 /tmp/ 或 /root/ 下的 .bundle 文件")

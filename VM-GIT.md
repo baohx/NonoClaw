@@ -44,7 +44,9 @@ VM 模式下，Git 面板、提交详情、Insight 和 Agent 上下文通过 `to
 
 在「管理」中查看上次结果。若 Git 已成功但依赖更新失败，修复 VM 网络、工具或磁盘问题后再点对齐。相同分支和提交不会重复备份。分离 HEAD、未完成的合并或变基、浅克隆、仓库地址冲突、无法核实的 origin、敏感历史路径和超过 512 MiB 的历史包会阻止相应操作。历史可能含不在敏感路径清单内的隐私数据，请只向可信的项目 VM 传输。
 
-**Cursor Origin** 仓库可用 `https://origin.cursor.com/OWNER/REPO.git` 在宿主机和 VM 之间对齐。两边已设置的地址必须指向同一平台、同一仓库。对齐不访问 Cursor，也不会向它转发 GitHub 凭据。面板暂不支持从 Cursor 获取或向其推送，请在已配置 Cursor 认证且包含目标提交的仓库中操作。
+**Cursor Origin** 仓库可用 `https://origin.cursor.com/OWNER/REPO.git` 在宿主机和 VM 之间对齐。两边已设置的地址必须指向同一平台、同一仓库。对齐不访问 Cursor，也不会向它转发 GitHub 凭据。面板不直接从 Cursor 获取或向其推送。
+
+如果仓库迁移到 GitHub 后 VM 中同时保留了 `origin`（Cursor）和 `github`（GitHub）两个远端，面板会显示「采用 GitHub 远端并启用面板同步」。确认后会把 GitHub 远端提升为 `origin`，把旧 Cursor 远端改名为 `cursor` 并保留，不删除任何历史。只有检测到唯一、无凭证且获取和推送地址一致的 GitHub 远端时才显示该按钮。
 
 **已跟踪的项目文档**。普通同步跳过 `.nonoclaw`。首次导入宿主历史时，如果 VM 中整个目录都不存在，对齐会从 Git 补回宿主机工作文件、索引与提交三者一致的 `NONOCLAW.md` 和 `artifacts/<任务目录>/{intent,plan,spec}.md`。旧 VM 已在相同分支和提交时，可手动对齐一次补回。VM 已有该目录或已暂存其中的修改时会跳过。此操作不传输宿主机的私有配置、未跟踪文件或本地记忆。
 
