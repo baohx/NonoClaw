@@ -7,8 +7,6 @@ import rehypeKatex from "rehype-katex";
 import React, { useEffect, useRef } from "react";
 import type { ComponentPropsWithoutRef, ReactNode } from "react";
 import { fixCjkFlanking, stripZwsp } from "../markdown-flanking";
-import mermaid from "mermaid";
-import * as echarts from "echarts";
 
 interface Props {
   content: string;
@@ -56,6 +54,8 @@ function MermaidBlock({ source }: { source: string }) {
 
     const render = async () => {
       try {
+        const { default: mermaid } = await import("mermaid");
+        if (disposed) return;
         mermaid.initialize({
           startOnLoad: false,
           theme: theme === "dark" ? "dark" : "neutral",
@@ -138,9 +138,11 @@ function EChartsBlock({ source }: { source: string }) {
         if (chart && el.clientWidth > 0 && el.clientHeight > 0) chart.resize();
       });
     };
-    const initialize = (isRetry: boolean) => {
+    const initialize = async () => {
       if (disposed || chart) return;
       try {
+        const { default: echarts } = await import("../echarts-runtime");
+        if (disposed || chart) return;
         const option = JSON.parse(source);
         if (!option || typeof option !== "object") throw new Error("Chart Source must be a JSON object or array");
         chart = echarts.init(el);
@@ -160,7 +162,7 @@ function EChartsBlock({ source }: { source: string }) {
     };
     setStatus("pending");
     setError("");
-    initialize(false);
+    void initialize();
     return () => {
       disposed = true;
       dispose();

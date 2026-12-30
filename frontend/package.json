@@ -51,7 +51,7 @@
     "@types/react-dom": "^18.3.1",
     "@vitejs/plugin-react": "^4.3.4",
     "electron": "45.8.0",
-    "electron-builder": "^26.18.0",
+    "electron-builder": "26.18.1",
     "rimraf": "file:desktop/temp-cleanup",
     "typescript": "~5.6.2",
     "vite": "^6.0.0"
@@ -62,17 +62,13 @@
   },
   "overrides": {
     "katex": "$katex",
-    "@electron/asar": "4.3.4",
-    "app-builder-lib": {
-      "plist@<5.0.1": "5.2.2"
-    },
-    "minimatch@>=7 <11.0.8": "11.0.13",
     "semver@>=7 <7.8.6": "7.8.6",
-    "tar": "8.1.9",
     "global-agent": "4.1.10",
     "temp@0.9.4": {
       "rimraf": "0.0.0-local"
-    }
+    },
+    "tar": "8.2.3",
+    "minimatch@>=7 <11.0.8": "11.0.31"
   },
   "engines": {
     "node": ">=22.12.0"

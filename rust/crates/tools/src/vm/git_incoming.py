@@ -292,7 +292,7 @@ def incoming_execute(action, view):
         label = "回滚 " + label
     elif source == "remote":
         require(action["remote"] == view["remote"], "远端已变化，请刷新")
-        fetch_origin(view)
+        fetch_origin(view, action)
         view, _ = inspect_repo()
         require(view["head"] == head and view["branch"] == label, "获取期间分支已变化")
         target = view["refs"].get("refs/remotes/origin/" + label)

@@ -46,9 +46,11 @@ def fetch_origin(view, action, timeout=100):
     target = via if via != remote else name
     fetch_env = None
     if via == remote and remote.startswith("https://github.com/") and git("remote", "get-url", name) != remote:
-        # A previous session's global bridge include can outlive host logout.
-        fetch_env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null")
-        require(git("remote", "get-url", name, env=fetch_env) == remote, "VM Git 配置重写了远端地址")
+        # A previous session's global bridge include can outlive the bridge.
+        # Verify the repository-local URL before ignoring that stale include.
+        fetch_env = literal_remote_env()
+        require(literal_remote(name) == remote, "VM Git 配置重写了远端地址")
+        target = remote
     git("-c", "fetch.pruneTags=false", "fetch", "--atomic", "--no-tags", "--no-prune-tags",
         "--no-recurse-submodules", "--no-write-fetch-head", "--prune", "--refmap=",
         target, "+refs/heads/*:refs/remotes/" + name + "/*", timeout=timeout, env=fetch_env,
@@ -301,7 +303,12 @@ def push(view, action, first=False):
             "远端地址不一致或启用了镜像推送，请在 VM 内检查")
     via = transport_url(remote)
     os.environ["GIT_ALLOW_PROTOCOL"] = "http" if via != remote else ("file" if remote.startswith("/") else "https:ssh")
+    push_env = None
     target = via if via != remote else name
+    if via == remote and remote.startswith("https://github.com/") and git("remote", "get-url", name) != remote:
+        # Push to the literal URL when a stale global bridge rule is present.
+        push_env = literal_remote_env()
+        target = remote
     if first:
         require(via != remote and publish_preflight(view) == remote
                 and git("ls-remote", "--get-url", via) == via,
@@ -311,9 +318,9 @@ def push(view, action, first=False):
     elif via != remote:
         prove_fast_forward(via, ref, sha)
     git("-c", "push.followTags=false", "push", "--no-force", "--recurse-submodules=no",
-        target, sha + ":" + ref, timeout=100,
+        target, sha + ":" + ref, timeout=100, env=push_env,
         error="推送未确认，请检查远端认证配置、网络及远端分支是否领先。请勿重复提交")
-    result = git("ls-remote", "--refs", target, ref, timeout=30,
+    result = git("ls-remote", "--refs", target, ref, timeout=30, env=push_env,
                  error="已执行推送，无法核实远端，请检查网络和远端历史")
     require(result == sha + "\t" + ref, "远端提交号未确认，请检查分支历史")
     if target != name:

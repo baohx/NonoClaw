@@ -106,34 +106,37 @@ def transport_url(remote):
     return f"http://127.0.0.1:{int(port)}/{repo}.git"
 
 
-def checked_origin(push=False):
-    key = "remote.origin.pushurl" if push else "remote.origin.url"
-    raw = git("config", "--get-all", key, optional=True) if push else git("config", "--get-all", key)
+def literal_remote_env():
+    """Read repository remotes without stale global URL rewrite rules."""
+    env = dict(os.environ)
+    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    return env
+
+
+def literal_remote(name, push=False):
+    key = f"remote.{name}.{'pushurl' if push else 'url'}"
+    raw = git("config", "--local", "--no-includes", "--get-all", key, optional=True,
+              env=literal_remote_env())
     if push and not raw:
-        raw = git("config", "--get-all", "remote.origin.url")
+        raw = git("config", "--local", "--no-includes", "--get-all",
+                  f"remote.{name}.url", optional=True, env=literal_remote_env())
+    return raw
+
+
+def checked_origin(push=False):
+    raw = literal_remote("origin", push=push)
     validate_remote(raw)
-    actual = git("remote", "get-url", *(["--push"] if push else []), "--all", "origin")
-    if raw != actual:
-        require(remote_provider(raw) == "github" and actual == transport_url(raw),
-                "VM Git 配置重写了远端地址")
     return raw
 
 
 def checked_remote(name, push=False):
-    """Read one safe GitHub remote without following Git config rewrites."""
+    """Read one remote from this repository without URL rewrite expansion."""
     require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}", name)
             and name not in (".", ".."), "远端名称无效")
-    key = f"remote.{name}.{'pushurl' if push else 'url'}"
-    raw = git("config", "--get-all", key, optional=True)
-    if push and not raw:
-        raw = git("config", "--get-all", f"remote.{name}.url", optional=True)
+    raw = literal_remote(name, push=push)
     validate_remote(raw)
-    actual = git("remote", "get-url", *( ["--push"] if push else []), "--all", name)
-    if raw != actual:
-        require(remote_provider(raw) == "github" and actual == transport_url(raw),
-                "VM Git 配置重写了远端地址")
     return raw
-
 
 def remote_descriptors():
     result = []

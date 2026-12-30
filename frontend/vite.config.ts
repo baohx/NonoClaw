@@ -20,6 +20,10 @@ export default defineConfig({
   build: {
     outDir: "dist",
     emptyOutDir: true,
+    // Mermaid and ECharts are intentionally lazy-loaded optional renderers.
+    // Their standalone chunks are large by design and are excluded from the
+    // initial application shell.
+    chunkSizeWarningLimit: 1200,
     target: "es2022",
     rollupOptions: {
       output: {
@@ -28,6 +32,8 @@ export default defineConfig({
           math: ["rehype-katex"],
           highlight: ["rehype-highlight"],
           markdown: ["react-markdown", "remark-gfm", "remark-math"],
+          mermaid: ["mermaid"],
+          echarts: ["echarts"],
         },
       },
     },

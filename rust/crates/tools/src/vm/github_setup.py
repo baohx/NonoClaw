@@ -1,4 +1,4 @@
-"""Configure only non-secret defaults. The include vanishes on guest reboot."""
+"""Configure only non-secret defaults and one exact repository bridge."""
 import json
 import os
 import subprocess
@@ -30,27 +30,22 @@ try:
     git("config", "--file", tmp.name, "nonoclaw.githubAuth", settings["githubAuth"])
     if settings.get("pushBranch"):
         git("config", "--file", tmp.name, "nonoclaw.pushBranch", settings["pushBranch"])
-    names = set(settings["names"])
     prefixes = ("https://github.com/", "git@github.com:")
     root = settings["root"]
     origin = None
     if os.path.isdir(root + "/.git"):
         origin = git("-C", root, "config", "--get", "remote.origin.url", optional=True)
-        for prefix in prefixes:
-            raw = origin.removeprefix(prefix).removesuffix(".git")
-            if raw.lower() == settings["repo"]:
-                names.add(raw)
-    for name in names:
-        for prefix in prefixes:
-            git("config", "--file", tmp.name, "--add",
-                "url." + settings["base"] + ".git.insteadOf", prefix + name + ".git")
-            if origin == prefix + name:
-                # Extensionless names are prefixes of unrelated repositories.
-                # Activate that rule only inside a repository with this exact origin.
-                rule = target + ".origin"
-                git("config", "--file", rule, "--replace-all",
-                    "url." + settings["base"] + ".insteadOf", origin)
-                git("config", "--file", tmp.name, "includeIf.hasconfig:remote.*.url:" + origin + ".path", rule)
+    # Never install broad github.com insteadOf rules. They can rewrite another
+    # repository and make Git report a misleading remote-mismatch error. The
+    # bridge is needed only for this project's exact literal origin.
+    normalized_origin = origin.lower() if origin else ""
+    exact_origins = tuple((prefix + settings["repo"] + ".git").lower() for prefix in prefixes) \
+        + tuple((prefix + settings["repo"]).lower() for prefix in prefixes)
+    if normalized_origin in exact_origins:
+        rule = target + ".origin"
+        git("config", "--file", rule, "--replace-all",
+            "url." + settings["base"] + ".insteadOf", origin)
+        git("config", "--file", tmp.name, "includeIf.hasconfig:remote.*.url:" + origin + ".path", rule)
     os.replace(tmp.name, target)
 finally:
     if os.path.exists(tmp.name):
