@@ -113,6 +113,13 @@ def change_branch(action, view):
             require(match is not None, "远端分支引用无效")
             branch = match[2]
         require(not branch.startswith("-") and branch != "HEAD", "不支持该分支名")
+        if kind == "track":
+            require(ref.startswith("refs/remotes/") and branch == view["branch"],
+                    "只能把当前本地分支设置为同名远端的跟踪分支")
+            remote_ref = ref.removeprefix("refs/remotes/")
+            git("branch", "--set-upstream-to=" + remote_ref, "--", branch,
+                error="设置跟踪远端失败，请检查 VM 中的分支配置")
+            return f"已将本地 {branch} 设置为跟踪 {remote_ref}"
     tree = git("rev-parse", target + "^{tree}")
     identity = []
     if kind in ("merge", "advance"):
@@ -120,7 +127,7 @@ def change_branch(action, view):
         if not behind:
             return "当前分支已包含目标提交"
         if kind == "advance":
-            require(ref == "refs/remotes/origin/" + view["branch"] and not ahead,
+            require(ref == "refs/remotes/" + view["trackingRemote"] + "/" + view["branch"] and not ahead,
                     "分支已分叉或目标不同，请检查后选择合并")
         if ahead:
             tree = git("merge-tree", "--write-tree", "--allow-unrelated-histories", old, target,
@@ -514,7 +521,7 @@ def execute(action):
         return message, {op.partition("_")[0]: extra}
     if kind == "fetch":
         return fetch_origin(view, action, 12 if action.get("background") else 100)
-    if kind in ("create", "switch", "merge", "advance"):
+    if kind in ("create", "switch", "track", "merge", "advance"):
         return change_branch(action, view)
     if kind == "connect":
         target = validate_remote(action["remote"])

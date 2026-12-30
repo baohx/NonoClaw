@@ -513,7 +513,7 @@ export type GitAction =
   | { kind: "inspect" | "align" | "alignment_status" }
   | { kind: "fetch"; version: string; remote: string; remoteName?: string; background?: boolean }
   | { kind: "incoming"; source: "remote" | "changes" | "commits" | "rollback"; remote?: string; version: string; expected: string }
-  | { kind: "switch" | "create" | "advance"; version: string; target: string }
+  | { kind: "switch" | "create" | "track" | "advance"; version: string; target: string }
   | { kind: "merge"; version: string; target: string; name: string; email: string }
   | { kind: "connect"; version: string; remote: string; name?: string; provider?: "github" | "gitlab" | "cursor" | "generic" }
   | { kind: "stage" | "unstage"; version: string; paths: string[] }

@@ -361,6 +361,7 @@
 }
 .vm-git span, .vm-git p { color: var(--muted); }
 .vm-git .vm-git-error { color: var(--rose); }
+.vm-git .inline-action { margin-left: 8px; padding: 3px 8px; border: 1px solid currentColor; border-radius: 6px; background: transparent; color: inherit; cursor: pointer; }
 .vm-git summary { cursor: pointer; }
 .vm-git input, .vm-git textarea {
   min-width: 0; width: 100%; border-radius: 8px; padding: 8px 10px; border: 1px solid var(--border);

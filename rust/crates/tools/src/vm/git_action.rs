@@ -87,6 +87,10 @@ pub enum Action {
         version: String,
         target: String,
     },
+    Track {
+        version: String,
+        target: String,
+    },
     Advance {
         version: String,
         target: String,

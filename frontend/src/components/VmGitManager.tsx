@@ -12,7 +12,7 @@ import type { GitAction, GitInfo, GitResult } from "../types";
 import { sanitizeBrowserText } from "../security";
 import { parseGitRemote, remoteProviderLabel } from "../gitRemote";
 
-const actions = { create: "新建并切换", switch: "切换", advance: "快进", merge: "合并" };
+const actions = { create: "新建并切换", switch: "切换", track: "设为跟踪", advance: "快进", merge: "合并" };
 type Plan = IncomingPlan | { kind: keyof typeof actions; target: string } | { kind: "align" } | { kind: "push" }
   | { kind: "publish"; name: string };
 const label = (ref: string) => ref.replace(/^refs\/heads\//, "本地 · ").replace(/^refs\/remotes\//, "");
@@ -58,6 +58,8 @@ export default function VmGitManager({ git, native, hostImport, onAction, sdd }:
   const selectedRemoteBranch = target.match(/^refs\/remotes\/[^/]+\/(.+)$/)?.[1];
   const conflictingLocalBranch = selectedRemoteBranch && view?.refs["refs/heads/" + selectedRemoteBranch]
     ? selectedRemoteBranch : undefined;
+  const canTrackCurrent = !!conflictingLocalBranch && conflictingLocalBranch === view?.branch
+    && target.startsWith("refs/remotes/");
   const selectedRemoteAuthBlocked = selectedDescriptor?.provider === "cursor" && selectedDescriptor.auth === "unconfigured";
   const alignment = !native && view?.extra?.hostAlignment;
   const cursorOrigin = view?.extra?.cursorOrigin
@@ -297,15 +299,24 @@ export default function VmGitManager({ git, native, hostImport, onAction, sdd }:
             <div className="vm-branch-row">
               <select aria-label="目标分支" value={target} onChange={e => setTarget(e.target.value)}>
                 <option value="">选择目标分支</option>
-                {Object.entries(view.refs).filter(([ref]) => ref !== "refs/heads/" + view.branch).map(([ref, sha]) =>
-                  <option key={ref} value={ref}>{label(ref)} · {sha.slice(0, 8)}</option>)}
+                {Object.entries(view.refs).map(([ref, sha]) =>
+                  <option key={ref} value={ref} disabled={ref === "refs/heads/" + view.branch}>
+                    {label(ref)}{ref === "refs/heads/" + view.branch ? "（当前）" : ""} · {sha.slice(0, 8)}
+                  </option>)}
               </select>
-              <button disabled={!clean || !target || !!conflictingLocalBranch}
-                onClick={() => setPlan({kind:"switch",target})}>切换</button>
+              <button disabled={!clean || !target || (!!conflictingLocalBranch && !canTrackCurrent)}
+                onClick={() => setPlan({kind: canTrackCurrent ? "track" : "switch",target})}>
+                {canTrackCurrent ? "切换跟踪" : "切换"}
+              </button>
               <button disabled={!clean || !target || view.refs[target] === view.head}
                 onClick={() => setPlan({kind:"merge",target})}>合并到当前</button>
             </div>
-            {conflictingLocalBranch && <p className="vm-git-error">远端分支 {label(target)} 对应的本地分支「{conflictingLocalBranch}」已经存在。要使用现有本地分支，请选择「本地 · {conflictingLocalBranch}」再点击切换。要把远端提交带入当前分支，请先获取远端，再点击「合并到当前」或「快进当前分支」。</p>}
+            {conflictingLocalBranch && <p className="vm-git-error">
+              远端分支 {label(target)} 对应的本地分支「{conflictingLocalBranch}」已经存在。
+              {canTrackCurrent
+                ? <>它就是当前分支，可以将当前本地分支改为跟踪该远端。<button className="inline-action" onClick={() => setPlan({kind:"track",target})}>设为跟踪 {label(target)}</button></>
+                : <>要使用现有本地分支，请选择「本地 · {conflictingLocalBranch}」再点击切换。要把远端提交带入当前分支，请先获取远端，再点击“合并到当前”或“快进当前分支”。</>}
+            </p>}
             <div className="vm-branch-row">
               <button disabled={!clean || !target} onClick={() => run({kind:"advanced",op:"flow_merge",version:view.version,args:{target}})}>预演合并</button>
               <button disabled={!clean || !target} onClick={() => run({kind:"advanced",op:"flow_rebase",version:view.version,args:{target}})}>预演变基</button>
