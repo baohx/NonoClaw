@@ -49,13 +49,16 @@ export default function VmGitManager({ git, native, hostImport, onAction, sdd }:
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(() => new Set());
   const view = result?.view;
   const selectedDescriptor = view?.remotes?.find(item => item.name === selectedRemote)
+    ?? view?.remotes?.find(item => item.name === view?.trackingRemote)
     ?? view?.remotes?.find(item => item.name === "origin");
+  const trackingRemote = view?.trackingRemote ?? "origin";
+  const trackingPrefix = "refs/remotes/" + trackingRemote + "/";
   const alignment = !native && view?.extra?.hostAlignment;
   const cursorOrigin = view?.extra?.cursorOrigin
     || view?.remotes?.some(item => item.name === "origin" && item.provider === "cursor");
   const app = cursorOrigin || view?.remote.startsWith("/") ? null : view?.extra?.githubApp;
   const github = parseGitRemote(view?.remote ?? "") === "github";
-  const knownOrigin = view?.distance != null || Object.keys(view?.refs ?? {}).some(ref => ref.startsWith("refs/remotes/origin/"));
+  const knownOrigin = view?.distance != null || Object.keys(view?.refs ?? {}).some(ref => ref.startsWith(trackingPrefix));
   const firstPublish = view?.extra?.canPublish && !app && (!view.remote || (github && (!knownOrigin || !!view.extra.githubMissing)));
   const clean = !!view?.head && view.files.length === 0;
   const staged = view?.files.filter(({ x }) => x !== " " && x !== "?") ?? [];
@@ -67,6 +70,12 @@ export default function VmGitManager({ git, native, hostImport, onAction, sdd }:
   const importKey = JSON.stringify([source, branch, remote]);
   const expected = previewKey === importKey ? result?.preview : undefined;
   const bundle = source.trim().endsWith(".bundle");
+
+  useEffect(() => {
+    if (view?.trackingRemote && view.remotes?.some(item => item.name === view.trackingRemote && item.valid)) {
+      setSelectedRemote(current => current === "origin" ? view.trackingRemote! : current);
+    }
+  }, [view?.trackingRemote, view?.remotes]);
 
   useEffect(() => {
     setSelectedPaths(current => {
@@ -84,6 +93,15 @@ export default function VmGitManager({ git, native, hostImport, onAction, sdd }:
     setPending(action.kind);
     setPartial(false);
     let next = await onAction(action);
+    if (action.kind === "inspect" && next.ok && next.view) {
+      const remoteName = next.view.trackingRemote ?? "origin";
+      const remote = next.view.remotes?.find(item => item.name === remoteName && item.valid);
+      if (remote && !(remote.provider === "cursor" && remote.auth === "unconfigured")) {
+        const fetched = await onAction({ kind: "fetch", version: next.view.version, remote: remote.url, remoteName });
+        if (fetched.ok && fetched.view) next = fetched;
+        else next = { ...next, ok: false, message: fetched.message };
+      }
+    }
     if (action.kind === "incoming" && !action.expected && !next.view && view) {
       next = { ...next, ok: false, view, message: next.ok ? "预览数据不完整，请重新检查仓库。" : next.message };
     }
@@ -225,7 +243,7 @@ export default function VmGitManager({ git, native, hostImport, onAction, sdd }:
           cancel={() => setPlan(null)}
           apply={() => run(incoming(view, plan.source, plan.preview.token))}
           merge={plan.preview.diverged && plan.source === "remote" ? () => {
-            setPlan({ kind: "merge", target: "refs/remotes/origin/" + view.branch });
+            setPlan({ kind: "merge", target: trackingPrefix + view.branch });
           } : undefined} />}
         {view && !view.extra?.flow && !plan && <>
           {native && view.head && view.branch && <IncomingActions hostImport={hostImport && github} remote={github} behind={view.distance?.[1]}
@@ -245,7 +263,7 @@ export default function VmGitManager({ git, native, hostImport, onAction, sdd }:
           <details className="vm-branches">
             <summary>分支与远端 · {view.branch}</summary>
             <div className="vm-branch-row">
-              <span>{view.distance ? `相对 origin/${view.branch}　领先 ${view.distance[0]} · 落后 ${view.distance[1]}` : "尚无同名远端记录"}</span>
+              <span>{view.distance ? `相对 ${trackingRemote}/${view.branch}　领先 ${view.distance[0]} · 落后 ${view.distance[1]}` : "尚无同名远端记录"}</span>
               <select aria-label="获取远端" value={selectedDescriptor?.name ?? ""}
                 onChange={e => setSelectedRemote(e.target.value)}>
                 {(view.remotes ?? []).filter(item => item.valid).map(item => <option key={item.name} value={item.name}>{item.name} · {remoteProviderLabel(item.provider)}</option>)}
@@ -265,7 +283,7 @@ export default function VmGitManager({ git, native, hostImport, onAction, sdd }:
                 {Object.entries(view.refs).filter(([ref]) => ref !== "refs/heads/" + view.branch).map(([ref, sha]) =>
                   <option key={ref} value={ref}>{label(ref)} · {sha.slice(0, 8)}</option>)}
               </select>
-              <button disabled={!clean || !target || !!(target.startsWith("refs/remotes/origin/") && view.refs["refs/heads/" + target.slice("refs/remotes/origin/".length)])}
+              <button disabled={!clean || !target || !!(target.startsWith(trackingPrefix) && view.refs["refs/heads/" + target.slice(trackingPrefix.length)])}
                 onClick={() => setPlan({kind:"switch",target})}>切换</button>
               <button disabled={!clean || !target || view.refs[target] === view.head}
                 onClick={() => setPlan({kind:"merge",target})}>合并到当前</button>
@@ -275,7 +293,7 @@ export default function VmGitManager({ git, native, hostImport, onAction, sdd }:
               <button disabled={!clean || !target} onClick={() => run({kind:"advanced",op:"flow_rebase",version:view.version,args:{target}})}>预演变基</button>
               {view.distance && view.distance[0] > 0 && view.distance[1] > 0 && <span>分支已分叉，请选择远端分支并合并。</span>}
               <button disabled={!clean || !view.distance || view.distance[0] > 0 || !view.distance[1]}
-                onClick={() => setPlan({kind:"advance",target:"refs/remotes/origin/" + view.branch})}>快进当前分支</button>
+                onClick={() => setPlan({kind:"advance",target:trackingPrefix + view.branch})}>快进当前分支</button>
             </div>
           </details>
           <VmGitFlow key={view.version} native={native} view={view} run={run} />

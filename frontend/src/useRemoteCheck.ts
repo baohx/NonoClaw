@@ -30,12 +30,22 @@ export function useRemoteCheck(cwd: string, ready: boolean, request: (msg: Reque
     queueMicrotask(async () => {
       if (current.current !== pending) return;
       let result = await request({ type: "git_action", cwd, action: { kind: "inspect" } });
+      if (!result.ok) {
+        await new Promise(resolve => window.setTimeout(resolve, 350));
+        if (current.current === pending) result = await request({ type: "git_action", cwd, action: { kind: "inspect" } });
+      }
       if (current.current !== pending) return;
       const view = result.view;
-      const origin = result.ok ? view?.remotes?.find(item => item.name === "origin" && item.valid) : undefined;
-      if (result.ok && view?.branch && view.head && origin && !(origin.provider === "cursor" && origin.auth === "unconfigured")) {
+      const remoteName = view?.trackingRemote ?? "origin";
+      const remote = result.ok ? view?.remotes?.find(item => item.name === remoteName && item.valid) : undefined;
+      if (result.ok && view?.branch && view.head && remote && !(remote.provider === "cursor" && remote.auth === "unconfigured")) {
         result = await request({ type: "git_action", cwd,
-          action: { kind: "fetch", version: view.version, remote: origin.url, remoteName: origin.name, background: true } });
+          action: { kind: "fetch", version: view.version, remote: remote.url, remoteName: remote.name, background: true } });
+        if (!result.ok) {
+          await new Promise(resolve => window.setTimeout(resolve, 350));
+          if (current.current === pending) result = await request({ type: "git_action", cwd,
+            action: { kind: "fetch", version: view.version, remote: remote.url, remoteName: remote.name, background: true } });
+        }
       }
       if (current.current === pending) {
         if (result.ok && result.view) observe(result, true);

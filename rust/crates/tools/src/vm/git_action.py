@@ -187,6 +187,9 @@ def inspect_repo():
         else:
             hashes[path] = fingerprint(path)
     remotes = remote_descriptors()
+    tracking_remote = git("config", "--get", "branch." + branch[11:] + ".remote", optional=True) or "origin"
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}", tracking_remote):
+        tracking_remote = "origin"
     remote = ""
     if "origin" in git("remote").splitlines():
         try:
@@ -198,9 +201,10 @@ def inspect_repo():
                 name=git("config", "--get", "user.name", optional=True),
                 email=git("config", "--get", "user.email", optional=True))
     view["refs"] = branch_info()
-    same = view["refs"].get("refs/remotes/origin/" + view["branch"])
+    same = view["refs"].get("refs/remotes/" + tracking_remote + "/" + view["branch"])
     view["distance"] = (list(map(int, git("rev-list", "--left-right", "--count",
                                          head + "..." + same).split())) if head and same else None)
+    view["trackingRemote"] = tracking_remote
     index = git("ls-files", "-v", "--stage", "-z")
     modes = {p: os.stat(p).st_mode & stat.S_IXUSR for p, h in hashes.items() if h is not None}
     view["extra"] = flow_status()
