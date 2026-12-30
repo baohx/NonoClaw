@@ -55,6 +55,9 @@ export default function VmGitManager({ git, native, hostImport, onAction, sdd }:
   const updateDescriptor = view?.remotes?.find(item => item.name === trackingRemote && item.valid)
     ?? view?.remotes?.find(item => item.name === "origin" && item.valid);
   const trackingPrefix = "refs/remotes/" + trackingRemote + "/";
+  const selectedRemoteBranch = target.match(/^refs\/remotes\/[^/]+\/(.+)$/)?.[1];
+  const conflictingLocalBranch = selectedRemoteBranch && view?.refs["refs/heads/" + selectedRemoteBranch]
+    ? selectedRemoteBranch : undefined;
   const alignment = !native && view?.extra?.hostAlignment;
   const cursorOrigin = view?.extra?.cursorOrigin
     || view?.remotes?.some(item => item.name === "origin" && item.provider === "cursor");
@@ -295,11 +298,12 @@ export default function VmGitManager({ git, native, hostImport, onAction, sdd }:
                 {Object.entries(view.refs).filter(([ref]) => ref !== "refs/heads/" + view.branch).map(([ref, sha]) =>
                   <option key={ref} value={ref}>{label(ref)} · {sha.slice(0, 8)}</option>)}
               </select>
-              <button disabled={!clean || !target || !!(target.startsWith(trackingPrefix) && view.refs["refs/heads/" + target.slice(trackingPrefix.length)])}
+              <button disabled={!clean || !target || !!conflictingLocalBranch}
                 onClick={() => setPlan({kind:"switch",target})}>切换</button>
               <button disabled={!clean || !target || view.refs[target] === view.head}
                 onClick={() => setPlan({kind:"merge",target})}>合并到当前</button>
             </div>
+            {conflictingLocalBranch && <p className="vm-git-error">远端分支 {label(target)} 对应的本地分支「{conflictingLocalBranch}」已经存在。要使用现有本地分支，请选择「本地 · {conflictingLocalBranch}」再点击切换。要把远端提交带入当前分支，请先获取远端，再点击「合并到当前」或「快进当前分支」。</p>}
             <div className="vm-branch-row">
               <button disabled={!clean || !target} onClick={() => run({kind:"advanced",op:"flow_merge",version:view.version,args:{target}})}>预演合并</button>
               <button disabled={!clean || !target} onClick={() => run({kind:"advanced",op:"flow_rebase",version:view.version,args:{target}})}>预演变基</button>

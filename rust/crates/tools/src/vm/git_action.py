@@ -140,7 +140,8 @@ def change_branch(action, view):
     elif kind == "create":
         git("switch", "--no-overwrite-ignore", "-c", branch, old)
     elif ref.startswith("refs/remotes/"):
-        require("refs/heads/" + branch not in view["refs"], "同名本地分支已存在，请先切换到本地分支")
+        require("refs/heads/" + branch not in view["refs"],
+                f"远端分支 {ref} 对应的本地分支 {branch} 已存在，请选择本地分支后切换，或合并远端更新")
         git("switch", "--no-overwrite-ignore", "-c", branch, "--track", ref)
     else:
         git("switch", "--no-overwrite-ignore", "--no-guess", "--", branch)
