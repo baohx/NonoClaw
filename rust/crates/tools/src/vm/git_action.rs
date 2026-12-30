@@ -153,6 +153,8 @@ pub enum Action {
 pub struct View {
     version: String,
     branch: String,
+    #[serde(default, rename = "trackingRemote")]
+    tracking_remote: String,
     head: String,
     remote: String,
     #[serde(default)]

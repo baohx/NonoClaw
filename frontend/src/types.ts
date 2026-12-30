@@ -540,6 +540,7 @@ export interface GitView {
   distance: [number, number] | null;
   version: string;
   branch: string;
+  trackingRemote?: string;
   head: string;
   remote: string;
   remotes?: { name: string; url: string; pushUrl: string; provider: "github" | "gitlab" | "cursor" | "generic" | "unknown"; auth?: string; valid: boolean }[];
