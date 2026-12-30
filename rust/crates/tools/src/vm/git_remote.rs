@@ -23,6 +23,8 @@ pub(crate) struct RemoteInfo {
     pub url: String,
     pub push_url: String,
     pub provider: String,
+    #[serde(default)]
+    pub auth: String,
     pub valid: bool,
 }
 

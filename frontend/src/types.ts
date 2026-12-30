@@ -511,14 +511,14 @@ export interface GitPublishPreview {
 export type GitAction =
   | { kind: "advanced"; version: string; op: string; args?: Record<string, unknown> }
   | { kind: "inspect" | "align" | "alignment_status" }
-  | { kind: "fetch"; version: string; remote: string; background?: boolean }
+  | { kind: "fetch"; version: string; remote: string; remoteName?: string; background?: boolean }
   | { kind: "incoming"; source: "remote" | "changes" | "commits" | "rollback"; remote?: string; version: string; expected: string }
   | { kind: "switch" | "create" | "advance"; version: string; target: string }
   | { kind: "merge"; version: string; target: string; name: string; email: string }
-  | { kind: "connect"; version: string; remote: string; name?: string }
+  | { kind: "connect"; version: string; remote: string; name?: string; provider?: "github" | "gitlab" | "cursor" | "generic" }
   | { kind: "stage" | "unstage"; version: string; paths: string[] }
   | { kind: "commit"; partial?: boolean; version: string; message: string; name: string; email: string }
-  | { kind: "push"; version: string; remote: string; branch: string; sha: string }
+  | { kind: "push"; version: string; remote: string; remoteName?: string; branch: string; sha: string }
   | { kind: "publish_preview"; version: string; name: string }
   | { kind: "publish"; version: string; owner: string; name: string; description: string; private: boolean;
       branch: string; sha: string; mode: GitPublishPreview["state"]; repoId: number | null }
@@ -534,6 +534,7 @@ export interface GitView {
     canPublish?: boolean;
     publish?: GitPublishPreview;
     githubApp?: { repository: string; pushBranch: string | null } | null;
+    gitlab?: { repo: string; items?: GitPullRequest[]; page: number; mr?: GitPullRequest; body?: string; files?: number; additions?: number; deletions?: number };
   };
   refs: Record<string, string>;
   distance: [number, number] | null;
@@ -541,10 +542,15 @@ export interface GitView {
   branch: string;
   head: string;
   remote: string;
-  remotes?: { name: string; url: string; pushUrl: string; provider: "github" | "gitlab" | "cursor" | "generic" | "unknown"; valid: boolean }[];
+  remotes?: { name: string; url: string; pushUrl: string; provider: "github" | "gitlab" | "cursor" | "generic" | "unknown"; auth?: string; valid: boolean }[];
   files: { path: string; x: string; y: string }[];
   name: string;
   email: string;
+}
+
+export interface GitPullRequest {
+  number: number; title: string; author: string; head: string; base: string;
+  sha: string; baseSha: string; draft: boolean; state: string; webUrl?: string;
 }
 
 export interface GitResult {

@@ -46,6 +46,10 @@ VM 模式下，Git 面板、提交详情、Insight 和 Agent 上下文通过 `to
 
 **Cursor Origin** 仓库可用 `https://origin.cursor.com/OWNER/REPO.git` 在宿主机和 VM 之间对齐。两边已设置的地址必须指向同一平台、同一仓库。对齐不访问 Cursor，也不会向它转发 GitHub 凭据。面板不直接从 Cursor 获取或向其推送。
 
+**多个远端** 现在可以在「分支与远端」中同时配置 GitHub、GitLab、Cursor Origin 和内部 Git 服务。每个远端都有独立名称，获取和推送前可分别选择目标远端。默认选择 `origin`，同名远端若地址不同不会被覆盖。GitLab 官方或内部域名可在添加远端时显式选择「GitLab」，随后可在面板读取、创建和合并 MR。
+
+**远端认证** GitHub 继续使用现有 GitHub bridge。GitLab 优先读取 VM 内的 `GITLAB_TOKEN` 或 `GITLAB_PRIVATE_TOKEN`，缺少环境变量时使用 VM 内的 Git credential helper。Cursor Origin 使用 VM 内的 SSH agent、SSH 密钥或 credential helper。认证状态只显示摘要，Token、密码和私钥不会传到宿主机或面板。
+
 如果仓库迁移到 GitHub 后 VM 中同时保留了 `origin`（Cursor）和 `github`（GitHub）两个远端，面板会显示「采用 GitHub 远端并启用面板同步」。确认后会把 GitHub 远端提升为 `origin`，把旧 Cursor 远端改名为 `cursor` 并保留，不删除任何历史。只有检测到唯一、无凭证且获取和推送地址一致的 GitHub 远端时才显示该按钮。
 
 **已跟踪的项目文档**。普通同步跳过 `.nonoclaw`。首次导入宿主历史时，如果 VM 中整个目录都不存在，对齐会从 Git 补回宿主机工作文件、索引与提交三者一致的 `NONOCLAW.md` 和 `artifacts/<任务目录>/{intent,plan,spec}.md`。旧 VM 已在相同分支和提交时，可手动对齐一次补回。VM 已有该目录或已暂存其中的修改时会跳过。此操作不传输宿主机的私有配置、未跟踪文件或本地记忆。

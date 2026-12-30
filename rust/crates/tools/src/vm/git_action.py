@@ -28,22 +28,32 @@ def branch_info():
     return refs
 
 
-def fetch_origin(view, timeout=100):
-    remote = validate_remote(view["remote"])
-    require(checked_origin() == remote, "请先核对 origin 获取和推送地址")
+def selected_remote(view, action, push=False):
+    name = action.get("remoteName") or action.get("remote_name") or "origin"
+    require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}", name), "远端名称无效")
+    descriptor = next((item for item in view.get("remotes", []) if item["name"] == name), None)
+    require(descriptor and descriptor.get("valid"), f"远端 {name} 不存在或地址无效")
+    remote = validate_remote(descriptor["pushUrl"] if push else descriptor["url"])
+    checked = checked_remote(name, push=push)
+    require(checked == remote, f"请先核对 {name} 获取和推送地址")
+    return name, remote
+
+
+def fetch_origin(view, action, timeout=100):
+    name, remote = selected_remote(view, action)
     via = transport_url(remote)
     os.environ["GIT_ALLOW_PROTOCOL"] = "http" if via != remote else ("file" if remote.startswith("/") else "https:ssh")
-    target = via if via != remote else "origin"
+    target = via if via != remote else name
     fetch_env = None
-    if via == remote and remote.startswith("https://github.com/") and git("remote", "get-url", "origin") != remote:
+    if via == remote and remote.startswith("https://github.com/") and git("remote", "get-url", name) != remote:
         # A previous session's global bridge include can outlive host logout.
         fetch_env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null")
-        require(git("remote", "get-url", "origin", env=fetch_env) == remote, "VM Git 配置重写了远端地址")
+        require(git("remote", "get-url", name, env=fetch_env) == remote, "VM Git 配置重写了远端地址")
     git("-c", "fetch.pruneTags=false", "fetch", "--atomic", "--no-tags", "--no-prune-tags",
         "--no-recurse-submodules", "--no-write-fetch-head", "--prune", "--refmap=",
-        target, "+refs/heads/*:refs/remotes/origin/*", timeout=timeout, env=fetch_env,
-        error="获取失败，请检查 GitHub 认证配置、网络和 origin 权限")
-    return "已获取 origin 最新分支，工作文件未修改"
+        target, "+refs/heads/*:refs/remotes/" + name + "/*", timeout=timeout, env=fetch_env,
+        error="获取失败，请检查远端认证配置、网络和远端权限")
+    return f"已获取 {name} 最新分支，工作文件未修改"
 
 
 def checkout_plan(old, tree):
@@ -94,7 +104,12 @@ def change_branch(action, view):
     else:
         require(ref in view["refs"], "目标分支不存在，请重新获取")
         target = view["refs"][ref]
-        branch = ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ref[len("refs/remotes/origin/"):]
+        if ref.startswith("refs/heads/"):
+            branch = ref.removeprefix("refs/heads/")
+        else:
+            match = re.fullmatch(r"refs/remotes/([A-Za-z0-9][A-Za-z0-9_.-]{0,99})/(.+)", ref)
+            require(match is not None, "远端分支引用无效")
+            branch = match[2]
         require(not branch.startswith("-") and branch != "HEAD", "不支持该分支名")
     tree = git("rev-parse", target + "^{tree}")
     identity = []
@@ -122,7 +137,7 @@ def change_branch(action, view):
         branch = view["branch"]
     elif kind == "create":
         git("switch", "--no-overwrite-ignore", "-c", branch, old)
-    elif ref.startswith("refs/remotes/origin/"):
+    elif ref.startswith("refs/remotes/"):
         require("refs/heads/" + branch not in view["refs"], "同名本地分支已存在，请先切换到本地分支")
         git("switch", "--no-overwrite-ignore", "-c", branch, "--track", ref)
     else:
@@ -273,17 +288,16 @@ def prove_fast_forward(via, ref, head):
         conn.close()
 
 
-def push(view, first=False):
+def push(view, action, first=False):
     sha = view["head"]
-    require(sha and view["remote"], "请先提交并配置 origin")
-    remote = validate_remote(view["remote"])
+    require(sha, "请先提交")
+    name, remote = selected_remote(view, action, push=True)
     ref = "refs/heads/" + view["branch"]
-    require(checked_origin() == remote
-            and git("config", "--bool", "--get", "remote.origin.mirror", optional=True) != "true",
-            "origin 地址不一致或启用了镜像推送，请在 VM 内检查")
+    require(git("config", "--bool", "--get", f"remote.{name}.mirror", optional=True) != "true",
+            "远端地址不一致或启用了镜像推送，请在 VM 内检查")
     via = transport_url(remote)
     os.environ["GIT_ALLOW_PROTOCOL"] = "http" if via != remote else ("file" if remote.startswith("/") else "https:ssh")
-    target = via if via != remote else "origin"
+    target = via if via != remote else name
     if first:
         require(via != remote and publish_preflight(view) == remote
                 and git("ls-remote", "--get-url", via) == via,
@@ -294,16 +308,16 @@ def push(view, first=False):
         prove_fast_forward(via, ref, sha)
     git("-c", "push.followTags=false", "push", "--no-force", "--recurse-submodules=no",
         target, sha + ":" + ref, timeout=100,
-        error="推送未确认，请检查 GitHub 认证配置、网络及远端分支是否领先。请勿重复提交")
+        error="推送未确认，请检查远端认证配置、网络及远端分支是否领先。请勿重复提交")
     result = git("ls-remote", "--refs", target, ref, timeout=30,
                  error="已执行推送，无法核实远端，请检查网络和远端历史")
     require(result == sha + "\t" + ref, "远端提交号未确认，请检查分支历史")
-    if target != "origin":
-        git("update-ref", "refs/remotes/origin/" + view["branch"], sha)
-    if not git("config", "--get", "branch." + view["branch"] + ".remote", optional=True):
-        git("branch", "--set-upstream-to=origin/" + view["branch"], "--", view["branch"],
+    if target != name:
+        git("update-ref", f"refs/remotes/{name}/" + view["branch"], sha)
+    if name == "origin" and not git("config", "--get", "branch." + view["branch"] + ".remote", optional=True):
+        git("branch", "--set-upstream-to=" + name + "/" + view["branch"], "--", view["branch"],
             error="远端已核实，未能设置上游，请在 VM 里检查跟踪分支")
-    return "已核实 origin/" + view["branch"] + " · " + sha
+    return f"已核实 {name}/{view['branch']} · {sha}"
 
 
 def publish_preflight(view):
@@ -482,12 +496,12 @@ def execute(action):
         op, args = action["op"], action.get("args") or {}
         require(isinstance(args, dict), "无效操作参数")
         handler = {"diff": diff_action, "repo": repo_action, "github": github_action,
-                   "flow": flow_action, "stash": stash_action}.get(op.partition("_")[0])
+                   "gitlab": gitlab_action, "flow": flow_action, "stash": stash_action}.get(op.partition("_")[0])
         require(handler, "未知操作")
         message, extra = handler(op, args, view)
         return message, {op.partition("_")[0]: extra}
     if kind == "fetch":
-        return fetch_origin(view, 12 if action.get("background") else 100)
+        return fetch_origin(view, action, 12 if action.get("background") else 100)
     if kind in ("create", "switch", "merge", "advance"):
         return change_branch(action, view)
     if kind == "connect":
@@ -510,12 +524,15 @@ def execute(action):
             require(checked_remote(name) == target, "已有同名远端且地址不同，请换一个名称")
             return f"远端 {name} 已存在，地址未变化"
         git("remote", "add", name, target)
+        provider = action.get("provider") or remote_provider(target)
+        if provider in ("github", "gitlab", "cursor", "generic"):
+            git("config", f"remote.{name}.nonoclawProvider", provider)
         return f"已添加远端 {name} · {remote_provider(target)}"
     if kind == "push":
         if os.environ.get("NONOCLAW_GITHUB_API"):
             require((action["branch"], action["sha"], action["remote"]) ==
                     (view["branch"], view["head"], view["remote"]), "请刷新后重新确认推送目标")
-        return push(view, action.get("first", False))
+        return push(view, action, action.get("first", False))
     staged = {f["path"] for f in view["files"] if f["x"] not in (" ", "?")}
     paths = sorted(staged) if kind == "commit" else action["paths"]
     require(paths and all(p in hashes for p in paths), "请选择有效的变更文件")
@@ -578,7 +595,7 @@ def main():
                 return dict(ok=False, message="检查期间仓库已变化，请重新检查", view=view)
             view["extra"]["publishScan"] = extra["publishScan"]
             return dict(ok=True, message=message, view=view)
-        for key in ("github", "repo", "diff"):
+        for key in ("github", "gitlab", "repo", "diff"):
             if key in extra:
                 view["extra"][key] = extra[key]
         view["extra"]["history"] = journal_rows()

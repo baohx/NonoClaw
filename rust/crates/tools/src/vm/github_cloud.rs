@@ -85,7 +85,9 @@ impl Cloud {
     pub fn check_action(&self, action: &super::git_action::Action) -> Result<()> {
         use super::git_action::Action;
         match action {
-            Action::Push { branch, remote, .. } if !remote.starts_with('/') => {
+            Action::Push { branch, remote, .. }
+                if !remote.starts_with('/') && super::github::repo(remote).is_some() =>
+            {
                 ensure!(
                     self.branch.as_ref() == Some(branch),
                     "GitHub App 未授权向此分支推送"
@@ -200,6 +202,7 @@ async fn cloud_github_vm() -> Result<()> {
         .check_action(&Action::Push {
             first: false,
             remote: "https://github.com/Org/Example.git".into(),
+            remote_name: "origin".into(),
             branch: "main".into(),
             sha: "1".repeat(40),
             version: String::new()
@@ -260,6 +263,7 @@ test "$(git config --get nonoclaw.pushBranch)" = bot/test"#;
     let action = Action::Fetch {
         background: false,
         remote: view["remote"].as_str().unwrap().into(),
+        remote_name: "origin".into(),
         version: view["version"].as_str().unwrap().into(),
     };
     let fetched = apply(project, action, None).await;
