@@ -38,7 +38,9 @@ def prepare(root, source, branch):
     via = transport_url(source_https)
     protocol = "http" if via != source_https else "https:ssh"
     env = dict(PATH=os.environ["PATH"], LC_ALL="C", GIT_TERMINAL_PROMPT="0",
-               GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1", GIT_ALLOW_PROTOCOL=protocol)
+               GIT_CONFIG_NOSYSTEM="1", GIT_ALLOW_PROTOCOL=protocol)
+    if via != source_https:
+        env["GIT_CONFIG_GLOBAL"] = "/dev/null"
 
     env.update({k: os.environ[k] for k in ("http_proxy", "https_proxy", "all_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY") if k in os.environ})
     with tempfile.TemporaryDirectory(dir=root.parent, prefix=".nonoclaw-clone-") as temp:

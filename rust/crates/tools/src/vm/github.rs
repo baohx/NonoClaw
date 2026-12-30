@@ -872,10 +872,8 @@ mod unix {
             _ => return Ok(None),
         };
         let Some(name) = repo(remote) else {
-            ensure!(
-                app.is_none() || remote.starts_with('/') || remote == ".nonoclaw/import.bundle",
-                "请刷新并核对 GitHub App 仓库地址"
-            );
+            // A GitHub App only governs GitHub remotes. GitLab, Cursor Origin,
+            // and internal Git hosts use their own VM-side credentials.
             return Ok(None);
         };
         if let Some(current) = binding() {

@@ -32,9 +32,10 @@ export function useRemoteCheck(cwd: string, ready: boolean, request: (msg: Reque
       let result = await request({ type: "git_action", cwd, action: { kind: "inspect" } });
       if (current.current !== pending) return;
       const view = result.view;
-      if (result.ok && view?.branch && view.head && /^(https:\/\/github\.com\/|git@github\.com:)/.test(view.remote)) {
+      const origin = result.ok ? view?.remotes?.find(item => item.name === "origin" && item.valid) : undefined;
+      if (result.ok && view?.branch && view.head && origin && !(origin.provider === "cursor" && origin.auth === "unconfigured")) {
         result = await request({ type: "git_action", cwd,
-          action: { kind: "fetch", version: view.version, remote: view.remote, background: true } });
+          action: { kind: "fetch", version: view.version, remote: origin.url, remoteName: origin.name, background: true } });
       }
       if (current.current === pending) {
         if (result.ok && result.view) observe(result, true);

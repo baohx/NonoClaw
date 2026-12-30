@@ -76,6 +76,8 @@ pub enum Action {
         version: String,
         #[serde(default)]
         remote: String,
+        #[serde(default, rename = "remoteName", alias = "remote_name")]
+        remote_name: String,
     },
     Create {
         version: String,
@@ -113,6 +115,8 @@ pub enum Action {
         remote: String,
         #[serde(default)]
         name: String,
+        #[serde(default)]
+        provider: String,
     },
     Stage {
         version: String,
@@ -136,6 +140,8 @@ pub enum Action {
         first: bool,
         #[serde(default)]
         remote: String,
+        #[serde(default, rename = "remoteName", alias = "remote_name")]
+        remote_name: String,
         #[serde(default)]
         branch: String,
         #[serde(default)]
@@ -235,6 +241,7 @@ pub(super) async fn prepare_native(
             background: false,
             version: String::new(),
             remote: format!("https://github.com/{slug}.git"),
+            remote_name: "origin".into(),
         };
         super::github::for_action(cwd, inst, &read).await?
     } else {
@@ -537,6 +544,8 @@ async fn run(
         "\n",
         include_str!("git_github.py"),
         "\n",
+        include_str!("git_gitlab.py"),
+        "\n",
         include_str!("git_proof.py"),
         "\n",
         include_str!("git_incoming.py"),
@@ -557,6 +566,7 @@ async fn run(
                 background: false,
                 version: String::new(),
                 remote: remote.clone(),
+                remote_name: "origin".into(),
             },
         )
         .await?

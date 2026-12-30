@@ -191,6 +191,7 @@ async fn finish(
             version,
             remote: remote.clone(),
             name: "origin".into(),
+            provider: "github".into(),
         };
         let connected = run(cwd, inst, &connect, None).await?;
         ensure!(connected.ok, "{}", connected.message);
@@ -217,6 +218,7 @@ async fn finish(
         first,
         version,
         remote: remote.clone(),
+        remote_name: "origin".into(),
         branch: p.branch.clone(),
         sha: p.sha.clone(),
     };

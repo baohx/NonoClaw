@@ -6,6 +6,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+from urllib.parse import urlsplit
 
 
 def remote_provider(url):
@@ -22,6 +23,30 @@ def remote_provider(url):
     if host == "origin.cursor.com":
         return "cursor"
     return "generic"
+
+
+def credential_fill(url):
+    if not url.startswith(("https://", "http://")):
+        return None
+    parsed = urlsplit(url)
+    if parsed.username or parsed.password or not parsed.hostname:
+        return None
+    payload = f"protocol={parsed.scheme}\nhost={parsed.hostname}\npath={parsed.path.lstrip('/')}\n\n".encode()
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="Never")
+    try:
+        result = subprocess.run(["git", "credential", "fill"], input=payload,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                timeout=3, env=env)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode:
+        return None
+    values = {}
+    for line in result.stdout.decode("utf-8", "ignore").splitlines():
+        key, sep, value = line.partition("=")
+        if sep and key in ("username", "password") and value:
+            values[key] = value
+    return values if values.get("password") else None
 
 
 def _validate_network_remote(url):
@@ -120,16 +145,29 @@ def remote_descriptors():
         try:
             validate_remote(fetch)
             validate_remote(push)
-            provider = remote_provider(fetch)
+            provider = git("config", "--get", f"remote.{name}.nonoclawProvider", optional=True) or remote_provider(fetch)
             valid = True
         except ValueError:
             provider = "unknown"
             valid = False
+        auth = ""
+        if valid:
+            if provider == "cursor":
+                auth = "vm_token" if os.environ.get("CURSOR_GIT_TOKEN") else (
+                    "vm_ssh_or_credential" if (fetch.startswith(("git@", "ssh://"))
+                                                or credential_fill(fetch))
+                    else "unconfigured")
+            elif provider == "gitlab":
+                auth = "vm_token" if (os.environ.get("GITLAB_TOKEN") or os.environ.get("GITLAB_PRIVATE_TOKEN")) else (
+                    "vm_credential_helper" if credential_fill(fetch) else "unconfigured")
+            else:
+                auth = "github_bridge" if provider == "github" else "vm_credential_helper"
         result.append(dict(
             name=name,
             url=fetch if valid else "（地址已隐藏）",
             pushUrl=push if valid else "（地址已隐藏）",
             provider=provider or "unknown",
+            auth=auth,
             valid=valid,
         ))
     return result
