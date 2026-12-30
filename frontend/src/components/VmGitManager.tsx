@@ -272,7 +272,7 @@ export default function VmGitManager({ git, native, hostImport, onAction, sdd }:
                 </button>
                 <small>原 Cursor 远端会保留为 <code>cursor</code>，不会删除历史。</small>
               </section>
-            : cursorOrigin && <p>Cursor Origin · {!native && "支持与宿主机对齐。"}面板暂不支持获取和推送，请在已登录 Cursor 的环境中操作。</p>}
+            : cursorOrigin && <p>Cursor Origin · {!native && "支持与宿主机对齐。"}请先在 VM 内登录 Origin CLI，或配置 SSH 密钥 / Git credential helper，再使用面板获取和推送。</p>}
           <details className="vm-branches">
             <summary>分支与远端 · {view.branch}</summary>
             <div className="vm-branch-row">
@@ -287,7 +287,7 @@ export default function VmGitManager({ git, native, hostImport, onAction, sdd }:
                 onClick={() => run({ kind: "fetch", version: view.version, remote: selectedDescriptor!.url, remoteName: selectedDescriptor!.name })}>获取 {selectedDescriptor?.name ?? "远端"}</button>
             </div>
             {selectedDescriptor && <small className="vm-git-action-target">获取 / 推送目标 · {selectedDescriptor.name} · <code>{selectedDescriptor.url}</code></small>}
-            {selectedRemoteAuthBlocked && <p className="vm-git-error">Cursor Origin 暂不可用：VM 中没有 Cursor Git 凭据。请在 VM 配置 <code>CURSOR_GIT_TOKEN</code>，或配置可用的 SSH 密钥 / Git credential helper 后重新检查仓库。</p>}
+            {selectedRemoteAuthBlocked && <p className="vm-git-error">Cursor Origin 暂不可用：VM 中没有 Cursor Git 凭据。请在 VM 内执行 <code>origin auth login</code>，或配置可用的 SSH 密钥 / Git credential helper 后重新检查仓库。宿主机的环境变量不会自动注入 VM。</p>}
             <p>获取只更新远端记录。快进使用上次获取的同名分支，不产生合并提交。</p>
             {view.files.length > 0 && <p className="vm-git-error">请先提交全部变更，或使用下方储藏保存改动。</p>}
             <div className="vm-branch-row">
