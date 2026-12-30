@@ -52,6 +52,8 @@ export default function VmGitManager({ git, native, hostImport, onAction, sdd }:
     ?? view?.remotes?.find(item => item.name === view?.trackingRemote)
     ?? view?.remotes?.find(item => item.name === "origin");
   const trackingRemote = view?.trackingRemote ?? "origin";
+  const updateDescriptor = view?.remotes?.find(item => item.name === trackingRemote && item.valid)
+    ?? view?.remotes?.find(item => item.name === "origin" && item.valid);
   const trackingPrefix = "refs/remotes/" + trackingRemote + "/";
   const alignment = !native && view?.extra?.hostAlignment;
   const cursorOrigin = view?.extra?.cursorOrigin
@@ -166,6 +168,12 @@ export default function VmGitManager({ git, native, hostImport, onAction, sdd }:
         {!setup && <button disabled={busy} onClick={() => run({ kind: "inspect" })}>{native ? "检查仓库" : "同步检查"}</button>}
         <button disabled={busy} onClick={() => dialog.current?.close()}>关闭</button>
       </header>
+      {view && updateDescriptor && <section className="vm-git-current-target" aria-label="当前 Git 远端">
+        <div><strong>分支跟踪远端</strong><span>{remoteProviderLabel(updateDescriptor.provider)}</span></div>
+        <code>{updateDescriptor.name}</code>
+        <code title={updateDescriptor.url}>{updateDescriptor.url}</code>
+        <small>分支相对状态和自动检查使用此远端。一键更新会在按钮旁显示实际目标。获取和推送使用下方“操作远端”选择。提交只在 VM 本地生成，不会自动连接远端。</small>
+      </section>}
       {sdd && <p>此处的分支创建、提交、推送、合并和 PR 操作成功后将在本机缓存中关联到 {sdd.id}，归档时写入验收记录。其他需求请从「文件与 Git」操作。</p>}
       <p role="status" className={!busy && result?.ok === false ? "vm-git-error" : ""}>
         {pending === "align" ? "正在对齐 Git 历史并检查 VM 依赖，可能需要几分钟…"
@@ -246,7 +254,8 @@ export default function VmGitManager({ git, native, hostImport, onAction, sdd }:
             setPlan({ kind: "merge", target: trackingPrefix + view.branch });
           } : undefined} />}
         {view && !view.extra?.flow && !plan && <>
-          {native && view.head && view.branch && <IncomingActions hostImport={hostImport && github} remote={github} behind={view.distance?.[1]}
+          {native && view.head && view.branch && <IncomingActions hostImport={hostImport && github} remote={!!updateDescriptor && github} remoteName={updateDescriptor?.name}
+            remoteUrl={updateDescriptor?.url} behind={view.distance?.[1]}
             preview={(source, quick) => run(incoming(view, source), quick)} />}
           {publishButton && <footer>{publishButton}</footer>}
           {app && <p>GitHub App · {app.repository} · {app.pushBranch ? `仅允许推送到 ${app.pushBranch}` : "只读"}</p>}
@@ -264,13 +273,16 @@ export default function VmGitManager({ git, native, hostImport, onAction, sdd }:
             <summary>分支与远端 · {view.branch}</summary>
             <div className="vm-branch-row">
               <span>{view.distance ? `相对 ${trackingRemote}/${view.branch}　领先 ${view.distance[0]} · 落后 ${view.distance[1]}` : "尚无同名远端记录"}</span>
-              <select aria-label="获取远端" value={selectedDescriptor?.name ?? ""}
+              <label className="vm-git-remote-picker">操作远端
+              <select aria-label="操作远端" value={selectedDescriptor?.name ?? ""}
                 onChange={e => setSelectedRemote(e.target.value)}>
                 {(view.remotes ?? []).filter(item => item.valid).map(item => <option key={item.name} value={item.name}>{item.name} · {remoteProviderLabel(item.provider)}</option>)}
               </select>
+              </label>
               <button disabled={!selectedDescriptor?.valid || (selectedDescriptor?.provider === "cursor" && selectedDescriptor.auth === "unconfigured")}
-                onClick={() => run({ kind: "fetch", version: view.version, remote: selectedDescriptor!.url, remoteName: selectedDescriptor!.name })}>获取远端</button>
+                onClick={() => run({ kind: "fetch", version: view.version, remote: selectedDescriptor!.url, remoteName: selectedDescriptor!.name })}>获取 {selectedDescriptor?.name ?? "远端"}</button>
             </div>
+            {selectedDescriptor && <small className="vm-git-action-target">获取 / 推送目标 · {selectedDescriptor.name} · <code>{selectedDescriptor.url}</code></small>}
             <p>获取只更新远端记录。快进使用上次获取的同名分支，不产生合并提交。</p>
             {view.files.length > 0 && <p className="vm-git-error">请先提交全部变更，或使用下方储藏保存改动。</p>}
             <div className="vm-branch-row">
@@ -338,7 +350,7 @@ export default function VmGitManager({ git, native, hostImport, onAction, sdd }:
               <button disabled={!view.head || !view.branch || !selectedDescriptor?.valid
                 || (selectedDescriptor.provider === "cursor" && selectedDescriptor.auth === "unconfigured")
                 || (!!app && app.pushBranch !== view.branch)}
-                onClick={() => setPlan({ kind: "push" })}>推送</button>}
+                onClick={() => setPlan({ kind: "push" })}>推送到 {selectedDescriptor?.name ?? "远端"}</button>}
           </footer>
           {!cursorOrigin && view.remote === "不支持的 origin 地址" && <span>请在 VM 内检查 origin 地址，使用不带凭据的 GitHub、GitLab、Cursor Origin 或其他 HTTPS/SSH 地址。</span>}
           <section className="vm-git-remotes">

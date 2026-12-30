@@ -413,8 +413,17 @@
 .vm-git section pre { font: 12px/1.55 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .vm-git-migration { display: grid; gap: 6px; padding: 10px 12px; border: 1px solid var(--border-strong); border-radius: 8px; background: var(--accent-soft); }
 .vm-git-migration p, .vm-git-migration small { margin: 0; }
+.vm-git-current-target { display: grid; grid-template-columns: auto auto minmax(0, 1fr); gap: 4px 10px; padding: 10px 12px; border: 1px solid var(--border-strong); border-radius: 8px; background: var(--accent-soft); }
+.vm-git-current-target div { grid-column: 1 / -1; display: flex; align-items: center; gap: 8px; }
+.vm-git-current-target div span { color: var(--muted); font-size: 12px; }
+.vm-git-current-target code:last-of-type { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vm-git-current-target small, .vm-git-action-target { grid-column: 1 / -1; color: var(--muted); }
+.vm-git-action-target { display: block; margin-top: 6px; }
+.vm-git-action-target code { font: 12px var(--font-mono); overflow-wrap: anywhere; }
 .vm-git-remotes { display: grid; gap: 6px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; }
 .vm-git-remote { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 5px 0; border-top: 1px solid var(--border); }
 .vm-git-remote code:last-of-type { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .vm-git-remote-add { display: grid; grid-template-columns: minmax(90px, .3fr) minmax(180px, 1fr) auto; gap: 8px; }
+.vm-git-remote-picker { display: flex !important; align-items: center; gap: 6px !important; min-width: 180px !important; }
+.vm-git-remote-picker select { min-width: 150px; }
 @media (max-width: 620px) { .vm-git-remote-add { grid-template-columns: 1fr; } .vm-git-remote { flex-wrap: wrap; } }

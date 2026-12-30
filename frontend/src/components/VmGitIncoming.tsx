@@ -38,14 +38,18 @@ export function IncomingReview({ plan, apply, cancel, merge }: {
   </>;
 }
 
-export function IncomingActions({ hostImport, remote, behind, preview }: {
-  hostImport: boolean; remote: boolean; behind?: number; preview: (source: Source, quick?: boolean) => void;
+export function IncomingActions({ hostImport, remote, behind, remoteName, remoteUrl, preview }: {
+  hostImport: boolean; remote: boolean; behind?: number; remoteName?: string; remoteUrl?: string;
+  preview: (source: Source, quick?: boolean) => void;
 }) {
   return <details className="vm-incoming" open>
     <summary>更新与导入{behind ? ` · 远端有 ${behind} 个新提交` : ""}</summary>
     {remote && <div>
-      <button className="primary" onClick={() => preview("remote", true)}>一键更新到最新版本</button>
+      <button className="primary" onClick={() => preview("remote", true)}>
+        一键更新到最新版本{remoteName ? ` · ${remoteName}` : ""}
+      </button>
       <button onClick={() => preview("remote")}>预览远端变更</button>
+      {remoteUrl && <small className="vm-git-action-target">更新目标 · {remoteName ?? "origin"} · <code>{remoteUrl}</code></small>}
     </div>}
     <div>
       {hostImport && <><button onClick={() => preview("commits")}>导入宿主机提交</button>
