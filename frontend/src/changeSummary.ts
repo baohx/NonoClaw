@@ -67,7 +67,9 @@ function lineDiff(oldText: string, newText: string): LineDiff {
     let j = 0;
     while (i < oldLength || j < newLength) {
       if (i < oldLength && j < newLength && oldLines[i] === newLines[j]) {
-        lines.push(`  ${oldLines[i++]}`);
+        lines.push(`  ${oldLines[i]}`);
+        i++;
+        j++;
       } else if (j < newLength && (i >= oldLength || table[i][j + 1] > table[i + 1][j])) {
         lines.push(`+ ${newLines[j++]}`);
         additions++;
