@@ -9,6 +9,7 @@ import { VmGitRepo } from "./VmGitRepo";
 import { useEffect, useRef, useState } from "react";
 import type { GitAction, GitInfo, GitResult } from "../types";
 import { sanitizeBrowserText } from "../security";
+import { parseGitRemote, remoteProviderLabel } from "../gitRemote";
 
 const actions = { create: "新建并切换", switch: "切换", advance: "快进", merge: "合并" };
 type Plan = IncomingPlan | { kind: keyof typeof actions; target: string } | { kind: "align" } | { kind: "push" }
@@ -34,6 +35,7 @@ export default function VmGitManager({ git, native, hostImport, onAction, sdd }:
   const [source, setSource] = useState("");
   const [branch, setBranch] = useState("");
   const [remote, setRemote] = useState("");
+  const [remoteName, setRemoteName] = useState("origin");
   const [name, setName] = useState<string>();
   const [email, setEmail] = useState<string>();
   const [message, setMessage] = useState(subject);
@@ -44,9 +46,10 @@ export default function VmGitManager({ git, native, hostImport, onAction, sdd }:
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(() => new Set());
   const view = result?.view;
   const alignment = !native && view?.extra?.hostAlignment;
-  const cursorOrigin = view?.extra?.cursorOrigin;
+  const cursorOrigin = view?.extra?.cursorOrigin
+    || view?.remotes?.some(item => item.name === "origin" && item.provider === "cursor");
   const app = cursorOrigin || view?.remote.startsWith("/") ? null : view?.extra?.githubApp;
-  const github = /^(https:\/\/github\.com\/|git@github\.com:)/.test(view?.remote ?? "");
+  const github = parseGitRemote(view?.remote ?? "") === "github";
   const knownOrigin = view?.distance != null || Object.keys(view?.refs ?? {}).some(ref => ref.startsWith("refs/remotes/origin/"));
   const firstPublish = view?.extra?.canPublish && !app && (!view.remote || (github && (!knownOrigin || !!view.extra.githubMissing)));
   const clean = !!view?.head && view.files.length === 0;
@@ -173,7 +176,7 @@ export default function VmGitManager({ git, native, hostImport, onAction, sdd }:
           </div>}
           {mode === "import" && <>
             <p>导入历史会保留现有工作文件。宿主机当前分支有未推送的提交时，可直接选择「与宿主机对齐」。</p>
-            <label>GitHub HTTPS / SSH 地址或 bundle 路径
+            <label>Git 远端 HTTPS / SSH 地址或 bundle 路径
               <input name="source" placeholder="https://github.com/owner/repo.git" value={source} onChange={e => setSource(e.target.value)} />
             </label>
             <details>
@@ -187,7 +190,7 @@ export default function VmGitManager({ git, native, hostImport, onAction, sdd }:
           <label>分支
             <input name="branch" placeholder={mode === "init" ? "main" : "默认分支"} value={branch} onChange={e => setBranch(e.target.value)} />
           </label>
-          {(mode === "init" || bundle) && <label>GitHub 远端地址（可选，首次提交后可直接发布）
+          {(mode === "init" || bundle) && <label>Git 远端地址（可选）
             <input name="remote" placeholder="git@github.com:owner/repo.git" value={remote} onChange={e => setRemote(e.target.value)} />
           </label>}
           {mode === "import"
@@ -238,7 +241,7 @@ export default function VmGitManager({ git, native, hostImport, onAction, sdd }:
             <summary>分支与远端 · {view.branch}</summary>
             <div className="vm-branch-row">
               <span>{view.distance ? `相对 origin/${view.branch}　领先 ${view.distance[0]} · 落后 ${view.distance[1]}` : "尚无同名远端记录"}</span>
-              <button disabled={!view.remote || view.remote === "不支持的 origin 地址"}
+              <button disabled={!view.remote || view.remote === "不支持的 origin 地址" || !!cursorOrigin}
                 onClick={() => run({ kind: "fetch", version: view.version, remote: view.remote })}>获取远端</button>
             </div>
             <p>获取只更新远端记录。快进使用上次获取的同名分支，不产生合并提交。</p>
@@ -304,14 +307,22 @@ export default function VmGitManager({ git, native, hostImport, onAction, sdd }:
             <button className="primary" disabled={!staged.length || (changed && !partial) || !message.trim() || !(name ?? view.name).trim() || !(email ?? view.email).trim()}
               onClick={() => run({ kind: "commit", partial, version: view.version, message: message.trim(), name: (name ?? view.name).trim(), email: (email ?? view.email).trim() })}>提交已暂存</button>
             {!firstPublish &&
-              <button disabled={!view.head || !view.branch || !view.remote || view.remote === "不支持的 origin 地址" || (!!app && app.pushBranch !== view.branch)}
+              <button disabled={!view.head || !view.branch || !view.remote || view.remote === "不支持的 origin 地址" || !!cursorOrigin || (!!app && app.pushBranch !== view.branch)}
                 onClick={() => setPlan({ kind: "push" })}>推送</button>}
           </footer>
-          {!cursorOrigin && view.remote === "不支持的 origin 地址" && <span>请在 VM 内检查 origin 地址，使用不带凭证的 GitHub HTTPS 或 SSH 地址。</span>}
-          {!view.remote && <div>
-            <input name="remote" aria-label="远端地址" placeholder="git@github.com:owner/repo.git" value={remote} onChange={e => setRemote(e.target.value)} />
-            <button disabled={!remote.trim()} style={{ flexShrink: 0 }} onClick={() => run({ kind: "connect", version: view.version, remote: remote.trim() })}>绑定 origin</button>
-          </div>}
+          {!cursorOrigin && view.remote === "不支持的 origin 地址" && <span>请在 VM 内检查 origin 地址，使用不带凭据的 GitHub、GitLab、Cursor Origin 或其他 HTTPS/SSH 地址。</span>}
+          <section className="vm-git-remotes">
+            <strong>远端配置 · {view.remotes?.length ?? 0}</strong>
+            {(view.remotes ?? []).map(item => <div className="vm-git-remote" key={item.name}>
+              <code>{item.name}</code><span>{remoteProviderLabel(item.provider)}</span><code>{item.url}</code>
+              {!item.valid && <b className="vm-git-error">地址无效</b>}
+            </div>)}
+            <div className="vm-git-remote-add">
+              <input name="remoteName" aria-label="远端名称" placeholder="origin" value={remoteName} onChange={e => setRemoteName(e.target.value)} />
+              <input name="remote" aria-label="远端地址" placeholder="https://gitlab.com/group/repo.git" value={remote} onChange={e => setRemote(e.target.value)} />
+              <button disabled={!remote.trim() || !parseGitRemote(remote)} style={{ flexShrink: 0 }} onClick={() => run({ kind: "connect", version: view.version, remote: remote.trim(), name: remoteName.trim() || "origin" })}>添加远端</button>
+            </div>
+          </section>
         </>}
         {view && plan?.kind === "push" && <>
           <strong>将 VM 提交推送到 origin/{view.branch}</strong>

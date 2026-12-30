@@ -8,6 +8,50 @@ import subprocess
 import tempfile
 
 
+def remote_provider(url):
+    if url.startswith("/root/"):
+        return "generic"
+    match = re.match(r"(?:https://|ssh://git@)([^/]+)/|git@([^:]+):", url)
+    if not match:
+        return None
+    host = (match.group(1) or match.group(2)).lower()
+    if host == "github.com":
+        return "github"
+    if host == "gitlab.com" or host.startswith("gitlab."):
+        return "gitlab"
+    if host == "origin.cursor.com":
+        return "cursor"
+    return "generic"
+
+
+def _validate_network_remote(url):
+    if len(url) > 4096 or any(c.isspace() or ord(c) < 32 for c in url):
+        raise ValueError("远端地址不能包含空白或控制字符")
+    if "?" in url or "#" in url:
+        raise ValueError("远端地址不能包含查询参数或片段")
+    match = re.fullmatch(r"https://([^/@:]+)(/.+)", url) or re.fullmatch(r"ssh://git@([^/@:]+)(/.+)", url)
+    if not match:
+        match = re.fullmatch(r"git@([^:]+):(.+)", url)
+    if not match:
+        raise ValueError("请使用不含凭据的 HTTPS 或 SSH Git 远端地址")
+    host, path = match.groups()
+    if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?", host) or ".." in host:
+        raise ValueError("远端主机名无效")
+    host = host.lower()
+    if ((host.startswith("github.com.") or host.endswith(".github.com")) and host != "github.com") \
+            or ((host.startswith("gitlab.com.") or host.endswith(".gitlab.com")) and host != "gitlab.com"):
+        raise ValueError("远端主机名疑似仿冒官方域名")
+    parts = path.lstrip("/").removesuffix(".git").split("/")
+    if not parts or len(parts) > 64 or any(
+        not re.fullmatch(r"[A-Za-z0-9_.~@+-]{1,200}", part) or part in (".", "..")
+        for part in parts
+    ):
+        raise ValueError("远端仓库路径无效")
+    provider = remote_provider(url)
+    if provider in ("github", "gitlab", "cursor") and len(parts) < 2:
+        raise ValueError("远端仓库路径需要包含命名空间和仓库名")
+
+
 def validate_remote(url):
     if re.fullmatch(r"/root/[A-Za-z0-9_][A-Za-z0-9_.-]*\.git", url):
         if os.path.realpath(url) == url and os.path.isdir(url):
@@ -22,12 +66,7 @@ def validate_remote(url):
             except (OSError, subprocess.TimeoutExpired):
                 pass
         raise ValueError("VM 本地远端必须是 /root 下已有的裸仓库")
-    match = re.fullmatch(
-        r"(?:https://github\.com/|git@github\.com:)"
-        r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/([A-Za-z0-9_.-]+)", url
-    )
-    if not match or match[1].removesuffix(".git") in ("", ".", ".."):
-        raise ValueError("请使用不含凭证的 GitHub HTTPS 或 SSH 仓库地址")
+    _validate_network_remote(url)
     return url
 
 
@@ -36,6 +75,8 @@ def transport_url(remote):
     if not port or remote.startswith("/"):
         return remote
     validate_remote(remote)
+    if remote_provider(remote) != "github":
+        return remote
     repo = re.split(r"github\.com[:/]", remote)[1].removesuffix(".git").lower()
     return f"http://127.0.0.1:{int(port)}/{repo}.git"
 
@@ -48,8 +89,7 @@ def checked_origin(push=False):
     validate_remote(raw)
     actual = git("remote", "get-url", *(["--push"] if push else []), "--all", "origin")
     if raw != actual:
-        repo = re.split(r"github\.com[:/]", raw)[-1].lower()
-        require(not raw.startswith("/") and actual == "http://127.0.0.1:39471/" + repo,
+        require(remote_provider(raw) == "github" and actual == transport_url(raw),
                 "VM Git 配置重写了远端地址")
     return raw
 
@@ -65,10 +105,34 @@ def checked_remote(name, push=False):
     validate_remote(raw)
     actual = git("remote", "get-url", *( ["--push"] if push else []), "--all", name)
     if raw != actual:
-        repo = re.split(r"github\.com[:/]", raw)[1].lower()
-        require(actual == "http://127.0.0.1:39471/" + repo,
+        require(remote_provider(raw) == "github" and actual == transport_url(raw),
                 "VM Git 配置重写了远端地址")
     return raw
+
+
+def remote_descriptors():
+    result = []
+    for name in git("remote").splitlines():
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}", name):
+            continue
+        fetch = git("config", "--get-all", f"remote.{name}.url", optional=True)
+        push = git("config", "--get-all", f"remote.{name}.pushurl", optional=True) or fetch
+        try:
+            validate_remote(fetch)
+            validate_remote(push)
+            provider = remote_provider(fetch)
+            valid = True
+        except ValueError:
+            provider = "unknown"
+            valid = False
+        result.append(dict(
+            name=name,
+            url=fetch if valid else "（地址已隐藏）",
+            pushUrl=push if valid else "（地址已隐藏）",
+            provider=provider or "unknown",
+            valid=valid,
+        ))
+    return result
 
 
 def github_remote_candidates(branch):
@@ -160,11 +224,11 @@ def import_repo(action):
                     _copy_bundle(source, os.path.join(temp, "history.bundle"))
                     source = "./history.bundle"
                     run("bundle", "list-heads", source, error="无效的 Git bundle 文件")
-                elif os.environ.get("NONOCLAW_GITHUB_API"):
+                elif os.environ.get("NONOCLAW_GITHUB_API") and remote_provider(source) == "github":
                     source = transport_url(source)
                     env["GIT_ALLOW_PROTOCOL"] = "http"
                 elif run("ls-remote", "--get-url", source).strip() != source.encode():
-                    if source.startswith("https://github.com/"):
+                    if remote_provider(source) == "github":
                         env["GIT_CONFIG_GLOBAL"] = "/dev/null"
                     if run("ls-remote", "--get-url", source).strip() != source.encode():
                         raise ValueError("VM Git 配置重写了远端地址，已取消迁移")

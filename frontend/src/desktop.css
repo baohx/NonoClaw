@@ -413,3 +413,8 @@
 .vm-git section pre { font: 12px/1.55 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .vm-git-migration { display: grid; gap: 6px; padding: 10px 12px; border: 1px solid var(--border-strong); border-radius: 8px; background: var(--accent-soft); }
 .vm-git-migration p, .vm-git-migration small { margin: 0; }
+.vm-git-remotes { display: grid; gap: 6px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; }
+.vm-git-remote { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 5px 0; border-top: 1px solid var(--border); }
+.vm-git-remote code:last-of-type { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vm-git-remote-add { display: grid; grid-template-columns: minmax(90px, .3fr) minmax(180px, 1fr) auto; gap: 8px; }
+@media (max-width: 620px) { .vm-git-remote-add { grid-template-columns: 1fr; } .vm-git-remote { flex-wrap: wrap; } }

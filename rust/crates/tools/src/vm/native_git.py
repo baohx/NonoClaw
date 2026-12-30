@@ -29,10 +29,14 @@ def prepare(root, source, branch):
     validate_remote(source)
     # The bridge is scoped to this repository. Without a login, public
     # repositories use anonymous HTTPS even for GitHub's SSH shorthand.
-    slug = re.split(r"github\.com[:/]", source)[1].removesuffix(".git")
-    https = "https://github.com/" + slug + ".git"
-    via = transport_url(https)
-    protocol = "http" if os.environ.get("NONOCLAW_GITHUB_API") else "https"
+    provider = remote_provider(source)
+    if provider == "github" and source.startswith("git@"):
+        slug = re.split(r"github\.com[:/]", source)[1].removesuffix(".git")
+        source_https = "https://github.com/" + slug + ".git"
+    else:
+        source_https = source
+    via = transport_url(source_https)
+    protocol = "http" if via != source_https else "https:ssh"
     env = dict(PATH=os.environ["PATH"], LC_ALL="C", GIT_TERMINAL_PROMPT="0",
                GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1", GIT_ALLOW_PROTOCOL=protocol)
 
@@ -50,7 +54,7 @@ def prepare(root, source, branch):
         options = ["--branch", branch] if branch else []
         run("clone", "--quiet", "--no-local", "--template=", "--no-recurse-submodules",
             *options, "--", via, checkout)
-        origin = https if protocol == "https" and source.startswith("git@") else source
+        origin = source_https if source.startswith("git@") and provider == "github" else source
         run("-C", checkout, "remote", "set-url", "origin", origin)
         # clone --branch also accepts a tag. Refuse detached or dangling HEAD,
         # but allow a genuinely empty upstream.

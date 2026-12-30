@@ -111,6 +111,8 @@ pub enum Action {
     Connect {
         version: String,
         remote: String,
+        #[serde(default)]
+        name: String,
     },
     Stage {
         version: String,
@@ -147,6 +149,8 @@ pub struct View {
     branch: String,
     head: String,
     remote: String,
+    #[serde(default)]
+    remotes: Vec<super::git_remote::RemoteInfo>,
     extra: serde_json::Value,
     refs: BTreeMap<String, String>,
     distance: Option<[u64; 2]>,
@@ -202,10 +206,9 @@ pub fn validate_native_source(source: &str, branch: &str) -> Result<()> {
         ensure!(branch.is_empty(), "空工作区无需指定克隆分支");
         return Ok(());
     }
-    ensure!(
-        super::github::slug(source).is_some(),
-        "请使用不含凭证的 GitHub HTTPS 或 SSH 仓库地址"
-    );
+    ensure!(!source.starts_with('/'), "原生 VM 只能从网络 Git 远端克隆");
+    super::git_remote::validate(source)
+        .map_err(|error| anyhow::anyhow!("远端地址无效：{error}"))?;
     ensure!(
         branch.is_empty()
             || (super::github_api::valid_branch(branch)
@@ -728,12 +731,15 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     #[test]
-    fn native_sources_only_accept_github_and_optional_branches() {
+    fn native_sources_accept_supported_and_self_hosted_remotes() {
         assert!(validate_native_source("", "").is_ok());
         assert!(validate_native_source("", "main").is_err());
         let source = "https://github.com/Org/Repo";
         assert!(validate_native_source(source, "").is_ok());
         assert!(validate_native_source("git@github.com:Org/Repo.git", "feature/ui").is_ok());
+        assert!(validate_native_source("https://gitlab.com/team/sub/repo.git", "").is_ok());
+        assert!(validate_native_source("https://gitlab.example.com/team/repo.git", "").is_ok());
+        assert!(validate_native_source("https://origin.cursor.com/user/repo.git", "").is_ok());
         for bad in [
             "/root/host.git",
             ".nonoclaw/import.bundle",

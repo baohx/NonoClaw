@@ -3,6 +3,7 @@ import { getBrowserAccessToken } from "../security";
 import type { ClientMsg, CreateProjectRequest, ProjectChangeRequest, ProjectChangeResult, ProjectMode, RegisteredProject, WorkspaceMigrationMsg } from "../types";
 import { Icon } from "./Icon";
 import { chooseDesktopFolder } from "../desktop";
+import { parseGitRemote, remoteProviderLabel } from "../gitRemote";
 
 interface Props {
   projects: RegisteredProject[];
@@ -20,7 +21,6 @@ const modeDescription = {
   hybrid: "在宿主机新建目录，与 VM 同步文件。工具和 Git 在 VM 内运行。",
   local: "在宿主机新建目录，文件、工具和 Git 均在本地运行。",
 };
-const github = /^(?:https:\/\/github\.com\/|git@github\.com:)[A-Za-z0-9][A-Za-z0-9-]{0,38}\/([\w.-]{1,100}?)(?:\.git)?\/?$/;
 const titles = { list: "切换项目", create: "新建项目", add: "添加已有目录", migrate: "迁移到 VM 原生", rollback: "回滚到混合模式" };
 
 export default function ProjectTree({ projects, activePath, send, changeProject, busy, onClose, onSddCreated }: Props) {
@@ -40,7 +40,8 @@ export default function ProjectTree({ projects, activePath, send, changeProject,
   const current = projects.find(project => project.path === activePath);
   const action = remote ? null : current?.mode === "hybrid" ? "migrate"
     : current?.mode === "native" && current.can_rollback ? "rollback" : null;
-  const repository = github.exec(source.trim())?.[1];
+  const provider = parseGitRemote(source);
+  const repository = source.trim().replace(/\/$/, "").split(/[/:]/).pop()?.replace(/\.git$/, "");
   const native = page === "create" && mode === "native";
   const cloning = native && !!source.trim();
   const projectName = name ?? repository ?? "";
@@ -80,8 +81,8 @@ export default function ProjectTree({ projects, activePath, send, changeProject,
     }
     let request: CreateProjectRequest;
     if (mode === "native") {
-      if (cloning && (!repository || /^\.{1,2}$/.test(repository))) {
-        return setError("请输入不含凭据的 GitHub 仓库地址，支持 HTTPS 和 git@github.com:owner/repo.git。");
+      if (cloning && (!provider || !repository || /^\.{1,2}$/.test(repository))) {
+        return setError(`请输入不含凭据的 Git 远端地址，支持 GitHub、GitLab、Cursor Origin 和其他 HTTPS/SSH 仓库。当前格式${provider ? `已识别为 ${remoteProviderLabel(provider)}` : "无效"}。`);
       }
       if (!/^[a-zA-Z0-9][\w.-]{0,99}$/.test(projectName.trim())) {
         return setError("项目名称应为 1–100 个字符，以英文字母或数字开头，可包含点、短横线和下划线。");

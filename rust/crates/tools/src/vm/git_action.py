@@ -21,7 +21,7 @@ def fingerprint(path):
 def branch_info():
     refs = {}
     for line in git("for-each-ref", "--format=%(refname)%09%(objectname)%09%(symref)",
-                    "refs/heads/", "refs/remotes/origin/").splitlines():
+                    "refs/heads/", "refs/remotes/").splitlines():
         ref, sha, sym = line.split("\t", 2)
         if not sym:
             refs[ref] = sha
@@ -171,6 +171,7 @@ def inspect_repo():
             files[-1]["gitlink"] = True
         else:
             hashes[path] = fingerprint(path)
+    remotes = remote_descriptors()
     remote = ""
     if "origin" in git("remote").splitlines():
         try:
@@ -178,6 +179,7 @@ def inspect_repo():
         except ValueError:
             remote = "不支持的 origin 地址"
     view = dict(files=files, branch=branch[11:], head=head, remote=remote,
+                remotes=remotes,
                 name=git("config", "--get", "user.name", optional=True),
                 email=git("config", "--get", "user.email", optional=True))
     view["refs"] = branch_info()
@@ -187,6 +189,9 @@ def inspect_repo():
     index = git("ls-files", "-v", "--stage", "-z")
     modes = {p: os.stat(p).st_mode & stat.S_IXUSR for p, h in hashes.items() if h is not None}
     view["extra"] = flow_status()
+    if any(item["name"] == "origin" and item["provider"] == "cursor" and item["valid"]
+           for item in remotes):
+        view["extra"]["cursorOrigin"] = True
     if remote == "不支持的 origin 地址":
         # Display-only. Never pass a Cursor URL to the GitHub transport.
         url = git("config", "--get-all", "remote.origin.url", optional=True)
@@ -487,7 +492,10 @@ def execute(action):
         return change_branch(action, view)
     if kind == "connect":
         target = validate_remote(action["remote"])
-        if view["remote"] == "不支持的 origin 地址":
+        name = action.get("name") or "origin"
+        require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}", name)
+                and name not in (".", ".."), "远端名称无效")
+        if view["remote"] == "不支持的 origin 地址" and view["extra"].get("cursorOrigin"):
             candidates = github_remote_candidates(view["branch"])
             match = [item for item in candidates if item["url"] == target]
             require(len(match) == 1, "请先检查并选择唯一的 GitHub 远端")
@@ -498,9 +506,11 @@ def execute(action):
             require(checked_origin() == target and checked_origin(push=True) == target,
                     "GitHub origin 切换未确认")
             return "已将 GitHub 远端设为 origin，原 Cursor 远端保留为 cursor"
-        require(not view["remote"], "已有 origin，不能覆盖")
-        git("remote", "add", "origin", target)
-        return "已绑定 origin"
+        if name in git("remote").splitlines():
+            require(checked_remote(name) == target, "已有同名远端且地址不同，请换一个名称")
+            return f"远端 {name} 已存在，地址未变化"
+        git("remote", "add", name, target)
+        return f"已添加远端 {name} · {remote_provider(target)}"
     if kind == "push":
         if os.environ.get("NONOCLAW_GITHUB_API"):
             require((action["branch"], action["sha"], action["remote"]) ==

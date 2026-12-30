@@ -44,20 +44,23 @@ pub(super) struct Status {
 // Local alignment never contacts the remote. Keep provider identity separate
 // from github::repo, which also authorizes the GitHub credential bridge.
 fn alignment_repo(url: &str) -> Option<String> {
-    if let Some(slug) = github::repo(url) {
-        return Some(format!("github.com/{slug}"));
-    }
-    let slug = url.strip_prefix("https://origin.cursor.com/")?;
-    let slug = slug.strip_suffix(".git").unwrap_or(slug);
-    if !regex::Regex::new(r"\A[A-Za-z0-9][A-Za-z0-9_-]{0,99}/[A-Za-z0-9_.-]{1,100}\z")
-        .unwrap()
-        .is_match(slug)
-        || slug.ends_with("/.")
-        || slug.ends_with("/..")
-    {
-        return None;
-    }
-    Some(format!("origin.cursor.com/{slug}"))
+    let provider = super::git_remote::validate(url).ok()?;
+    let host_path = if let Some(rest) = url.strip_prefix("https://") {
+        rest.to_owned()
+    } else if let Some(rest) = url.strip_prefix("ssh://git@") {
+        rest.to_owned()
+    } else {
+        url.strip_prefix("git@")?.replace(':', "/")
+    };
+    let host_path = host_path.strip_suffix(".git").unwrap_or(&host_path);
+    let (actual_host, path) = host_path.split_once('/')?;
+    let actual_host = actual_host.to_ascii_lowercase();
+    let host = match provider {
+        super::git_remote::Provider::Github => "github.com".to_owned(),
+        super::git_remote::Provider::Cursor => "origin.cursor.com".to_owned(),
+        super::git_remote::Provider::Gitlab | super::git_remote::Provider::Generic => actual_host,
+    };
+    Some(format!("{host}/{path}"))
 }
 
 pub(super) fn host_origin(repo: &Repository, cwd: &Path) -> Result<Option<String>> {
@@ -75,7 +78,7 @@ pub(super) fn host_origin(repo: &Repository, cwd: &Path) -> Result<Option<String
         let value = entry.value().context("宿主机 origin 无效")?;
         ensure!(
             entry.include_depth() == 0 && slot.is_none() && alignment_repo(value).is_some(),
-            "请为宿主机 origin 配置唯一、不含凭据的 GitHub 或 Cursor Origin 地址"
+            "请为宿主机 origin 配置唯一、不含凭据的 GitHub、GitLab、Cursor Origin 或其他 HTTPS/SSH Git 地址"
         );
         *slot = Some(value.to_owned());
     }
@@ -629,7 +632,7 @@ mod tests {
         assert!(host(dir.path()).unwrap().unwrap().origin.is_none());
         for url in [
             "https://user:secret@github.com/org/repo.git",
-            "https://gitlab.com/org/repo.git",
+            "https://user:secret@gitlab.com/org/repo.git",
         ] {
             repo.remote("origin", url).unwrap();
             assert!(host(dir.path()).is_err());

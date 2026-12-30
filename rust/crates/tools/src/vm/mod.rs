@@ -21,6 +21,7 @@ pub mod desktop;
 pub mod firecracker;
 pub mod git;
 pub mod git_action;
+pub(crate) mod git_remote;
 mod github;
 mod github_api;
 #[cfg(unix)]

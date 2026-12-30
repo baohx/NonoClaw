@@ -9,7 +9,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
-    "test": "npm run test:breath && npm run test:transitions && npm run test:websocket && npm run test:security && npm run test:governance && npm run test:ledger && npm run test:thinking && npm run test:export && npm run test:format && npm run test:markdown && npm run test:changes && npm run test:cleanup",
+    "test": "npm run test:breath && npm run test:transitions && npm run test:websocket && npm run test:security && npm run test:governance && npm run test:ledger && npm run test:thinking && npm run test:export && npm run test:format && npm run test:markdown && npm run test:changes && npm run test:git-remote && npm run test:cleanup",
     "test:breath": "node --experimental-strip-types src/breath.test.ts",
     "test:transitions": "node --experimental-strip-types --loader ./src/ts-extension-loader.mjs src/store/transitions.test.ts",
     "test:websocket": "node --experimental-strip-types --loader ./src/ts-extension-loader.mjs src/websocket.test.ts",
@@ -22,6 +22,7 @@
     "test:markdown": "node --experimental-strip-types --loader ./src/ts-extension-loader.mjs src/markdown-flanking.test.ts",
     "test:changes": "node --experimental-strip-types src/changeSummary.test.ts",
     "test:cleanup": "node --test desktop/temp-cleanup/cleanup.test.cjs",
+    "test:git-remote": "node --experimental-strip-types src/gitRemote.test.ts",
     "preview": "vite preview",
     "desktop": "electron .",
     "desktop:pack": "npm run build && electron-builder --dir",

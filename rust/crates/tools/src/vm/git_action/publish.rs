@@ -190,6 +190,7 @@ async fn finish(
         let connect = Action::Connect {
             version,
             remote: remote.clone(),
+            name: "origin".into(),
         };
         let connected = run(cwd, inst, &connect, None).await?;
         ensure!(connected.ok, "{}", connected.message);

@@ -515,7 +515,7 @@ export type GitAction =
   | { kind: "incoming"; source: "remote" | "changes" | "commits" | "rollback"; remote?: string; version: string; expected: string }
   | { kind: "switch" | "create" | "advance"; version: string; target: string }
   | { kind: "merge"; version: string; target: string; name: string; email: string }
-  | { kind: "connect"; version: string; remote: string }
+  | { kind: "connect"; version: string; remote: string; name?: string }
   | { kind: "stage" | "unstage"; version: string; paths: string[] }
   | { kind: "commit"; partial?: boolean; version: string; message: string; name: string; email: string }
   | { kind: "push"; version: string; remote: string; branch: string; sha: string }
@@ -541,6 +541,7 @@ export interface GitView {
   branch: string;
   head: string;
   remote: string;
+  remotes?: { name: string; url: string; pushUrl: string; provider: "github" | "gitlab" | "cursor" | "generic" | "unknown"; valid: boolean }[];
   files: { path: string; x: string; y: string }[];
   name: string;
   email: string;
