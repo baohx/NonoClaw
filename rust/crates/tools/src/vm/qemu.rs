@@ -69,6 +69,10 @@ impl VmSupervisor for QemuBackend {
             "-machine", "q35",
             "-m", &inst.mem_mb.to_string(),
             "-smp", &inst.cpus.to_string(),
+            // Origin CLI and other modern guest workloads require the CPU
+            // feature set exposed by the host, including SSE4.2. KVM can
+            // safely pass these features through without changing the disk.
+            "-cpu", "host",
         ])
         .args(["-accel", accelerator(), "-display", "none"])
         .args([
