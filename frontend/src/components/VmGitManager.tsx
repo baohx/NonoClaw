@@ -58,6 +58,7 @@ export default function VmGitManager({ git, native, hostImport, onAction, sdd }:
   const selectedRemoteBranch = target.match(/^refs\/remotes\/[^/]+\/(.+)$/)?.[1];
   const conflictingLocalBranch = selectedRemoteBranch && view?.refs["refs/heads/" + selectedRemoteBranch]
     ? selectedRemoteBranch : undefined;
+  const selectedRemoteAuthBlocked = selectedDescriptor?.provider === "cursor" && selectedDescriptor.auth === "unconfigured";
   const alignment = !native && view?.extra?.hostAlignment;
   const cursorOrigin = view?.extra?.cursorOrigin
     || view?.remotes?.some(item => item.name === "origin" && item.provider === "cursor");
@@ -286,6 +287,7 @@ export default function VmGitManager({ git, native, hostImport, onAction, sdd }:
                 onClick={() => run({ kind: "fetch", version: view.version, remote: selectedDescriptor!.url, remoteName: selectedDescriptor!.name })}>获取 {selectedDescriptor?.name ?? "远端"}</button>
             </div>
             {selectedDescriptor && <small className="vm-git-action-target">获取 / 推送目标 · {selectedDescriptor.name} · <code>{selectedDescriptor.url}</code></small>}
+            {selectedRemoteAuthBlocked && <p className="vm-git-error">Cursor Origin 暂不可用：VM 中没有 Cursor Git 凭据。请在 VM 配置 <code>CURSOR_GIT_TOKEN</code>，或配置可用的 SSH 密钥 / Git credential helper 后重新检查仓库。</p>}
             <p>获取只更新远端记录。快进使用上次获取的同名分支，不产生合并提交。</p>
             {view.files.length > 0 && <p className="vm-git-error">请先提交全部变更，或使用下方储藏保存改动。</p>}
             <div className="vm-branch-row">
@@ -352,7 +354,7 @@ export default function VmGitManager({ git, native, hostImport, onAction, sdd }:
               onClick={() => run({ kind: "commit", partial, version: view.version, message: message.trim(), name: (name ?? view.name).trim(), email: (email ?? view.email).trim() })}>提交已暂存</button>
             {!firstPublish &&
               <button disabled={!view.head || !view.branch || !selectedDescriptor?.valid
-                || (selectedDescriptor.provider === "cursor" && selectedDescriptor.auth === "unconfigured")
+                || selectedRemoteAuthBlocked
                 || (!!app && app.pushBranch !== view.branch)}
                 onClick={() => setPlan({ kind: "push" })}>推送到 {selectedDescriptor?.name ?? "远端"}</button>}
           </footer>
