@@ -16,7 +16,7 @@
     "test:security": "node --experimental-strip-types src/security.test.ts",
     "test:governance": "node --experimental-strip-types --loader ./src/ts-extension-loader.mjs src/governance/governance.test.ts",
     "test:ledger": "node --experimental-strip-types --loader ./src/ts-extension-loader.mjs src/ledger/ledger.test.ts",
-    "test:thinking": "node --experimental-strip-types --loader ./src/ts-extension-loader.mjs src/store/thinking.test.ts",
+    "test:thinking": "node --experimental-strip-types --loader ./src/ts-extension-loader.mjs src/store/thinking.test.ts && node --experimental-strip-types --loader ./src/ts-extension-loader.mjs src/thinkingStream.test.ts",
     "test:export": "node --experimental-strip-types src/export.test.ts",
     "test:format": "node --experimental-strip-types src/format.test.ts",
     "test:markdown": "node --experimental-strip-types --loader ./src/ts-extension-loader.mjs src/markdown-flanking.test.ts",
