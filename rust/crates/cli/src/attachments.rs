@@ -81,30 +81,26 @@ pub async fn process_file(
 
     tracing::info!(%mime, "processing attachment (filename omitted)");
 
+    let document = |extracted_text, image_count, images_base64, error| ExtractedDoc {
+        id: upload_id.into(),
+        filename: original_name.into(),
+        extracted_text,
+        image_count,
+        images_base64,
+        error,
+    };
+    let text_only = |text| document(text, 0, vec![], None);
+    let failed = |error| document(String::new(), 0, vec![], Some(error));
+
     // TXT / MD: direct read — no model needed.
-    if mime == "text/plain" || mime == "text/markdown" || mime == "text/x-markdown" {
-        match std::fs::read_to_string(file_path) {
-            Ok(text) => {
-                return ExtractedDoc {
-                    id: upload_id.into(),
-                    filename: original_name.into(),
-                    extracted_text: text,
-                    image_count: 0,
-                    images_base64: vec![],
-                    error: None,
-                };
-            }
-            Err(e) => {
-                return ExtractedDoc {
-                    id: upload_id.into(),
-                    filename: original_name.into(),
-                    extracted_text: String::new(),
-                    image_count: 0,
-                    images_base64: vec![],
-                    error: Some(format!("failed to read file: {e}")),
-                };
-            }
-        }
+    if matches!(
+        mime.as_str(),
+        "text/plain" | "text/markdown" | "text/x-markdown"
+    ) {
+        return match std::fs::read_to_string(file_path) {
+            Ok(text) => text_only(text),
+            Err(e) => failed(format!("failed to read file: {e}")),
+        };
     }
 
     // ── PDF: pdf-inspector (pure Rust, fast local extraction) ───────────
@@ -119,14 +115,7 @@ pub async fn process_file(
                     chars = markdown.len(),
                     "pdf-inspector extraction successful (text-based PDF)"
                 );
-                return ExtractedDoc {
-                    id: upload_id.into(),
-                    filename: original_name.into(),
-                    extracted_text: markdown,
-                    image_count: 0,
-                    images_base64: vec![],
-                    error: None,
-                };
+                return text_only(markdown);
             }
             Ok(Some(_sparse)) => {
                 tracing::info!(
@@ -159,14 +148,7 @@ pub async fn process_file(
                 match process_with_markitdown(md_path, file_path).await {
                     Ok(text) if non_whitespace_chars(&text) >= MIN_NON_WHITESPACE_CHARS => {
                         tracing::info!(chars = text.len(), "MarkItDown extraction successful");
-                        return ExtractedDoc {
-                            id: upload_id.into(),
-                            filename: original_name.into(),
-                            extracted_text: text,
-                            image_count: 0,
-                            images_base64: vec![],
-                            error: None,
-                        };
+                        return text_only(text);
                     }
                     Ok(sparse) => {
                         let nws = non_whitespace_chars(&sparse);
@@ -198,7 +180,7 @@ pub async fn process_file(
     // ── PDF: try direct text extraction first ──────────────────────────
     if mime == "application/pdf" {
         match extract_pdf_text(file_path) {
-            Ok(text) if text.chars().filter(|c| !c.is_whitespace()).count() > 50 => {
+            Ok(text) if non_whitespace_chars(&text) > 50 => {
                 let images = extract_pdf_images(file_path);
                 let image_count = images.len();
                 // OCR the embedded images so text-only models can see them too.
@@ -208,14 +190,7 @@ pub async fn process_file(
                     images = image_count,
                     "PDF text + images extracted"
                 );
-                return ExtractedDoc {
-                    id: upload_id.into(),
-                    filename: original_name.into(),
-                    extracted_text: enriched,
-                    image_count,
-                    images_base64: images,
-                    error: None,
-                };
+                return document(enriched, image_count, images, None);
             }
             Ok(_) => {
                 tracing::info!("PDF has sparse text — falling back to OCR");
@@ -230,7 +205,7 @@ pub async fn process_file(
     // ── DOCX: try direct text extraction first ─────────────────────────
     if mime.contains("officedocument") || mime == "application/msword" {
         match extract_docx_text(file_path) {
-            Ok(text) if text.chars().filter(|c| !c.is_whitespace()).count() > 50 => {
+            Ok(text) if non_whitespace_chars(&text) > 50 => {
                 let images = extract_docx_images(file_path);
                 let image_count = images.len();
                 let enriched = ocr_embedded_images(config, http, &images, &text).await;
@@ -239,14 +214,7 @@ pub async fn process_file(
                     images = image_count,
                     "DOCX text + images extracted"
                 );
-                return ExtractedDoc {
-                    id: upload_id.into(),
-                    filename: original_name.into(),
-                    extracted_text: enriched,
-                    image_count,
-                    images_base64: images,
-                    error: None,
-                };
+                return document(enriched, image_count, images, None);
             }
             Ok(_) => {
                 tracing::info!("DOCX has sparse text — falling back to conversion + OCR");
@@ -269,14 +237,7 @@ pub async fn process_file(
                 pdf_path.as_ref().unwrap()
             }
             Err(e) => {
-                return ExtractedDoc {
-                    id: upload_id.into(),
-                    filename: original_name.into(),
-                    extracted_text: String::new(),
-                    image_count: 0,
-                    images_base64: vec![],
-                    error: Some(e),
-                };
+                return failed(e);
             }
         }
     } else {
@@ -323,23 +284,9 @@ pub async fn process_file(
                     }
                 }
             }
-            ExtractedDoc {
-                id: upload_id.into(),
-                filename: original_name.into(),
-                extracted_text: text,
-                image_count,
-                images_base64: images,
-                error: None,
-            }
+            document(text, image_count, images, None)
         }
-        Err(e) => ExtractedDoc {
-            id: upload_id.into(),
-            filename: original_name.into(),
-            extracted_text: String::new(),
-            image_count: 0,
-            images_base64: vec![],
-            error: Some(e),
-        },
+        Err(e) => failed(e),
     }
 }
 

@@ -95,10 +95,18 @@ impl ProjectContextStore {
 
     pub(crate) fn prepare(&self, cwd: PathBuf) -> std::io::Result<Arc<ProjectContext>> {
         let current = self.snapshot();
+        // Configuration resolution gives process env precedence. Remove only
+        // values injected from the previous project's settings before loading
+        // the replacement, otherwise credentials leak across project switches.
+        let previous_env = nonoclaw_engine::clear_applied_settings_env();
         let config = Arc::new(current.config().reload_for_cwd(&cwd));
         let skills_manager = Arc::new(RwLock::new(SkillsManager::new(&cwd)));
         let upload_dir = upload_dir_for(&cwd);
-        std::fs::create_dir_all(&upload_dir)?;
+        if let Err(error) = std::fs::create_dir_all(&upload_dir) {
+            nonoclaw_engine::restore_applied_settings_env(&previous_env);
+            return Err(error);
+        }
+        nonoclaw_engine::apply_settings_env(config.settings());
         Ok(Arc::new(ProjectContext::new(
             current.generation().saturating_add(1),
             cwd,

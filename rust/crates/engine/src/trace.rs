@@ -72,13 +72,13 @@ fn is_replay_event(event: &RunEvent) -> bool {
         RunEvent::ThinkingState { active: true, .. } => false,
         // Nested wrappers are never valid. For a scoped child retain all
         // bounded technical/tool/lifecycle facts, but not content deltas.
-        RunEvent::SubagentEvent { event, .. } => match event.as_ref() {
+        RunEvent::SubagentEvent { event, .. } => !matches!(
+            event.as_ref(),
             RunEvent::TextDelta { .. }
-            | RunEvent::ThinkingDelta { .. }
-            | RunEvent::ThinkingState { active: true, .. }
-            | RunEvent::SubagentEvent { .. } => false,
-            _ => true,
-        },
+                | RunEvent::ThinkingDelta { .. }
+                | RunEvent::ThinkingState { active: true, .. }
+                | RunEvent::SubagentEvent { .. }
+        ),
         _ => true,
     }
 }

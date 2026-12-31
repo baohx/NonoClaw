@@ -135,6 +135,9 @@ pub struct SessionSnapshot {
     pub started: Option<String>,
     pub summary: String,
     pub messages: Vec<Message>,
+    /// Original transcript for display-only consumers. This never replaces
+    /// `messages` for model execution.
+    pub display_messages: Vec<Message>,
     pub title: Option<String>,
     pub tag: Option<String>,
     pub mode: Option<String>,
@@ -204,6 +207,135 @@ pub enum SessionError {
 pub type SessionResult<T> = std::result::Result<T, SessionError>;
 
 type Reply<T> = oneshot::Sender<SessionResult<T>>;
+
+/// Cross-process exclusion for one JSONL transcript. The in-process writer
+/// registry prevents duplicate writers inside one process, while this lock
+/// keeps a second server process from appending concurrently and interleaving
+/// JSONL records. The PID marker permits recovery after an ungraceful exit.
+struct SessionFileLock {
+    path: PathBuf,
+    token: String,
+}
+
+impl SessionFileLock {
+    fn acquire(session_path: &Path) -> std::io::Result<Self> {
+        let lock_path = session_lock_path(session_path);
+        let token = uuid::Uuid::new_v4().to_string();
+        let own_writer_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        ensure_session_dirs(&lock_path)?;
+        loop {
+            let mut options = std::fs::OpenOptions::new();
+            options.create_new(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(&lock_path) {
+                Ok(mut file) => {
+                    let started = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|duration| duration.as_secs())
+                        .unwrap_or(0);
+                    let result = (|| {
+                        writeln!(file, "{} {} {}", std::process::id(), started, token)?;
+                        file.sync_all()
+                    })();
+                    if let Err(error) = result {
+                        let _ = std::fs::remove_file(&lock_path);
+                        return Err(error);
+                    }
+                    return Ok(Self {
+                        path: lock_path,
+                        token,
+                    });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // A just-dropped handle in this process may leave its
+                    // writer thread a few scheduler ticks away from releasing
+                    // the lock. Wait briefly for that graceful shutdown before
+                    // reporting contention. A live writer with a retained
+                    // handle is returned by the in-process registry earlier.
+                    if lock_owner_pid(&lock_path) == Some(std::process::id())
+                        && std::time::Instant::now() < own_writer_deadline
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        continue;
+                    }
+                    if lock_is_stale(&lock_path) {
+                        match std::fs::remove_file(&lock_path) {
+                            Ok(()) => continue,
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        format!(
+                            "session {} is already open by another process",
+                            session_path.display()
+                        ),
+                    ));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+impl Drop for SessionFileLock {
+    fn drop(&mut self) {
+        let owned = std::fs::read_to_string(&self.path)
+            .ok()
+            .and_then(|contents| contents.split_whitespace().nth(2).map(str::to_owned))
+            .is_some_and(|token| token == self.token);
+        if owned {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn session_lock_path(session_path: &Path) -> PathBuf {
+    let mut lock = session_path.as_os_str().to_os_string();
+    lock.push(".lock");
+    PathBuf::from(lock)
+}
+
+fn lock_owner_pid(path: &Path) -> Option<u32> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|contents| parse_lock_pid(&contents))
+}
+
+fn parse_lock_pid(contents: &str) -> Option<u32> {
+    let first = contents.split_whitespace().next()?;
+    first.strip_prefix("pid=").unwrap_or(first).parse().ok()
+}
+
+fn lock_is_stale(path: &Path) -> bool {
+    const MAX_LOCK_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+    let Ok(contents) = std::fs::read_to_string(path) else {
+        return std::fs::metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .and_then(|modified| modified.elapsed().map_err(std::io::Error::other))
+            .map(|age| age > MAX_LOCK_AGE)
+            .unwrap_or(true);
+    };
+    let pid = parse_lock_pid(&contents);
+    #[cfg(target_os = "linux")]
+    if let Some(pid) = pid {
+        if !Path::new("/proc").join(pid.to_string()).exists() {
+            return true;
+        }
+        return false;
+    }
+    let _ = pid;
+    std::fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .and_then(|modified| modified.elapsed().map_err(std::io::Error::other))
+        .map(|age| age > MAX_LOCK_AGE)
+        .unwrap_or(true)
+}
 
 enum SessionCommand {
     AppendMessage(Message, Reply<u64>),
@@ -552,6 +684,23 @@ impl SessionService {
             .into());
         }
 
+        // Session transcripts contain prompts, tool output, and potentially
+        // sensitive project data. Keep both the directory and existing file
+        // private before the writer thread starts. New files are created with
+        // the same mode in `append_value` / `rewrite`.
+        ensure_session_dirs(&path)?;
+        let file_lock = SessionFileLock::acquire(&path)?;
+        if must_exist && !path.exists() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("session {} not found", path.display()),
+            )
+            .into());
+        }
+        if path.exists() {
+            ensure_private_file(&path)?;
+        }
+
         let state = if path.exists() {
             SessionState::load(&path, fallback_header)?
         } else {
@@ -568,7 +717,7 @@ impl SessionService {
         registry.insert(path.clone(), Arc::downgrade(&inner));
         std::thread::Builder::new()
             .name(format!("session-writer-{}", inner.id))
-            .spawn(move || writer_loop(path, state, rx))?;
+            .spawn(move || writer_loop(path, state, rx, file_lock))?;
         Ok(Session { inner })
     }
 
@@ -815,7 +964,7 @@ pub fn failure_category(status: &str, finish_detail: &str) -> &'static str {
         return "error";
     }
     let d = finish_detail.to_lowercase();
-    let category = if d.contains("mid-thinking") {
+    if d.contains("mid-thinking") {
         "truncation_mid_thinking"
     } else if d.contains("mid tool-call") {
         "truncation_mid_toolcall"
@@ -831,8 +980,7 @@ pub fn failure_category(status: &str, finish_detail: &str) -> &'static str {
         "cancelled"
     } else {
         "completed"
-    };
-    category
+    }
 }
 
 struct SessionState {
@@ -903,6 +1051,7 @@ impl SessionState {
         let mut revision = 0;
         let mut superseded = 0;
         let mut traces = Vec::new();
+        let mut needs_rewrite = false;
 
         for (index, raw) in text.lines().enumerate() {
             let line_number = index + 1;
@@ -913,6 +1062,7 @@ impl SessionState {
             let value: serde_json::Value = match serde_json::from_str(line) {
                 Ok(value) => value,
                 Err(error) => {
+                    needs_rewrite = true;
                     repairs.push(SessionRepair {
                         line: Some(line_number),
                         kind: SessionRepairKind::CorruptLine,
@@ -945,6 +1095,7 @@ impl SessionState {
             let parsed: SessionEntry = match serde_json::from_value(value.clone()) {
                 Ok(entry) => entry,
                 Err(error) => {
+                    needs_rewrite = true;
                     repairs.push(SessionRepair {
                         line: Some(line_number),
                         kind: SessionRepairKind::InvalidEntry,
@@ -1117,7 +1268,7 @@ impl SessionState {
             cumulative_usage,
             traces,
             repairs,
-            needs_rewrite: missing_header || tool_pairing_repaired,
+            needs_rewrite: needs_rewrite || missing_header || tool_pairing_repaired,
         })
     }
 
@@ -1127,12 +1278,52 @@ impl SessionState {
             started: self.started.clone(),
             summary: self.summary.clone(),
             messages: self.messages.clone(),
+            display_messages: self.display_messages(),
             title: self.title(),
             tag: self.tag.clone(),
             mode: self.mode.clone(),
             cumulative_usage: self.cumulative_usage.clone(),
             traces: self.traces.clone(),
             repairs: self.repairs.clone(),
+        }
+    }
+
+    fn display_messages(&self) -> Vec<Message> {
+        const SUMMARY_TAG: &str = "<conversation_history_summary>";
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+
+        // `preserved` is the append-only JSONL history. It contains the
+        // original messages, compaction boundaries, and the replacement tail
+        // appended by each compaction. Replaying every message and de-duping
+        // by its serialized value restores the readable transcript without
+        // exposing the internal summary message. This list is sent only to
+        // the browser and is never fed back into the engine prompt.
+        for value in &self.preserved {
+            if value.get("kind").and_then(|kind| kind.as_str()) != Some("message") {
+                continue;
+            }
+            if let Ok(message) = serde_json::from_value::<Message>(value.clone()) {
+                if !matches!(&message.content, nonoclaw_core::MessageContent::Text(text) if text.contains(SUMMARY_TAG))
+                    && seen.insert(value.to_string())
+                {
+                    out.push(message);
+                }
+            }
+        }
+
+        // Legacy or not-yet-persisted sessions may have no preserved lines.
+        // Still filter the internal marker from the fallback transcript.
+        if out.is_empty() {
+            self.messages
+                .iter()
+                .filter(|message| {
+                    !matches!(&message.content, nonoclaw_core::MessageContent::Text(text) if text.contains(SUMMARY_TAG))
+                })
+                .cloned()
+                .collect()
+        } else {
+            out
         }
     }
 
@@ -1189,10 +1380,14 @@ impl SessionState {
             SessionEntry::CompactionBoundary { .. } => {}
         }
     }
-
 }
 
-fn writer_loop(path: PathBuf, mut state: SessionState, rx: mpsc::Receiver<SessionCommand>) {
+fn writer_loop(
+    path: PathBuf,
+    mut state: SessionState,
+    rx: mpsc::Receiver<SessionCommand>,
+    _file_lock: SessionFileLock,
+) {
     while let Ok(command) = rx.recv() {
         match command {
             SessionCommand::Snapshot(reply) => {
@@ -1248,26 +1443,27 @@ fn writer_loop(path: PathBuf, mut state: SessionState, rx: mpsc::Receiver<Sessio
                             revision: state.revision,
                         })?;
                         let mut pushed = 0usize;
-                        let outcome = (|| -> SessionResult<()> {
-                            state.preserved.push(boundary);
-                            pushed += 1;
-                            for message in &messages {
-                                state.preserved.push(serde_json::to_value(
-                                    SessionEntry::Message(message.clone()),
-                                )?);
+                        let outcome =
+                            (|| -> SessionResult<()> {
+                                state.preserved.push(boundary);
                                 pushed += 1;
-                            }
-                            if state.needs_rewrite || !path.exists() {
-                                rewrite(&path, &state)?;
-                                state.needs_rewrite = false;
-                            } else {
-                                let start = state.preserved.len() - pushed;
-                                for value in &state.preserved[start..] {
-                                    append_value(&path, value)?;
+                                for message in &messages {
+                                    state.preserved.push(serde_json::to_value(
+                                        SessionEntry::Message(message.clone()),
+                                    )?);
+                                    pushed += 1;
                                 }
-                            }
-                            Ok(())
-                        })();
+                                if state.needs_rewrite || !path.exists() {
+                                    rewrite(&path, &state)?;
+                                    state.needs_rewrite = false;
+                                } else {
+                                    let start = state.preserved.len() - pushed;
+                                    for value in &state.preserved[start..] {
+                                        append_value(&path, value)?;
+                                    }
+                                }
+                                Ok(())
+                            })();
                         if let Err(error) = outcome {
                             for _ in 0..pushed {
                                 state.preserved.pop();
@@ -1347,7 +1543,7 @@ impl SessionReader for Session {
 fn read_tool_result(path: &Path, tool_use_id: &str) -> Option<RecoveredToolResult> {
     use std::io::BufRead;
     let file = std::fs::File::open(path).ok()?;
-    let found = std::io::BufReader::new(file)
+    std::io::BufReader::new(file)
         .lines()
         .map_while(Result::ok)
         .filter_map(|line| serde_json::from_str::<SessionEntry>(&line).ok())
@@ -1379,30 +1575,41 @@ fn read_tool_result(path: &Path, tool_use_id: &str) -> Option<RecoveredToolResul
             }),
             _ => None,
         })
-        .last();
-    found
+        .last()
 }
 
 fn append_value(path: &Path, value: &serde_json::Value) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+    ensure_session_dirs(path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true).read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
+    let mut file = options.open(path)?;
+    ensure_private_file(path)?;
     serde_json::to_writer(&mut file, value)?;
     file.write_all(b"\n")?;
-    file.flush()
+    file.flush()?;
+    // A successful append is an acknowledged session mutation. Make it
+    // durable before reporting success so a crash cannot silently discard
+    // the latest prompt, tool result, or permission metadata.
+    file.sync_all()
 }
 
 fn rewrite(path: &Path, state: &SessionState) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    ensure_session_dirs(path)?;
     let temp = path.with_extension(format!("jsonl.tmp-{}", uuid::Uuid::new_v4()));
     let result = (|| {
-        let mut file = std::fs::File::create(&temp)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.create_new(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp)?;
         serde_json::to_writer(&mut file, &state.header)?;
         file.write_all(b"\n")?;
         for value in &state.preserved {
@@ -1411,12 +1618,68 @@ fn rewrite(path: &Path, state: &SessionState) -> std::io::Result<()> {
         }
         file.flush()?;
         file.sync_all()?;
-        std::fs::rename(&temp, path)
+        std::fs::rename(&temp, path)?;
+        ensure_private_file(path)?;
+        #[cfg(unix)]
+        if let Some(parent) = path.parent() {
+            // Persist the rename itself, not only the temporary file's bytes.
+            std::fs::File::open(parent)?.sync_all()?;
+        }
+        Ok(())
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(temp);
     }
     result
+}
+
+fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(path)?.permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(path, permissions)?;
+    }
+    Ok(())
+}
+
+fn ensure_session_dirs(path: &Path) -> std::io::Result<()> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    ensure_private_dir(parent)?;
+    // `sessions` is the canonical leaf under a project directory. Protect the
+    // project directory too so opaque project IDs and transcript names cannot
+    // be enumerated by another local user. Arbitrary `open_path` parents are
+    // left alone beyond their immediate directory.
+    if parent.file_name().and_then(|name| name.to_str()) == Some("sessions") {
+        if let Some(project) = parent.parent() {
+            ensure_private_dir(project)?;
+            if project
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("v2-"))
+            {
+                if let Some(projects) = project.parent() {
+                    ensure_private_dir(projects)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ensure_private_file(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(path)?.permissions();
+        permissions.set_mode(0o600);
+        std::fs::set_permissions(path, permissions)?;
+    }
+    Ok(())
 }
 
 fn absolute_path(path: PathBuf) -> std::io::Result<PathBuf> {
@@ -1435,7 +1698,7 @@ pub fn home_root() -> Option<PathBuf> {
 /// The per-project directory holding that cwd's sessions.
 pub fn project_dir(cwd: &Path) -> Option<PathBuf> {
     let root = home_root()?;
-    Some(root.join("projects").join(sanitize_cwd(cwd)))
+    Some(nonoclaw_tools::project_storage_dir(&root, cwd))
 }
 
 /// The path of a specific session's JSONL file.
@@ -1459,12 +1722,6 @@ fn truncate_chars(text: &str, max: usize) -> String {
     let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
     out.push('…');
     out
-}
-
-fn sanitize_cwd(cwd: &Path) -> String {
-    cwd.to_string_lossy()
-        .trim_start_matches(['/', '\\'])
-        .replace(['/', '\\', ':'], "-")
 }
 
 pub fn new_session_id() -> String {
@@ -1491,11 +1748,74 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_handles_absolute_paths() {
-        assert_eq!(
-            sanitize_cwd(Path::new("/home/baohx/NonoClaw")),
-            "home-baohx-NonoClaw"
+    fn project_id_handles_absolute_paths() {
+        let path = Path::new("/home/baohx/NonoClaw");
+        assert!(nonoclaw_tools::project_id(path).starts_with("v2-"));
+    }
+
+    #[test]
+    fn project_storage_ids_do_not_collide_after_path_sanitization() {
+        assert_ne!(
+            nonoclaw_tools::project_id(Path::new("/a/b")),
+            nonoclaw_tools::project_id(Path::new("/a-b"))
         );
+    }
+
+    #[test]
+    fn session_lock_rejects_a_live_owner_and_releases_on_drop() {
+        let root = tempdir();
+        let path = root.join("session.jsonl");
+        let first = SessionFileLock::acquire(&path).unwrap();
+        let error = match SessionFileLock::acquire(&path) {
+            Ok(_) => panic!("a second writer acquired the session lock"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        drop(first);
+        SessionFileLock::acquire(&path).unwrap();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn session_lock_recovers_an_orphaned_pid_marker() {
+        let root = tempdir();
+        let path = root.join("session.jsonl");
+        std::fs::write(session_lock_path(&path), "4294967294 0\n").unwrap();
+        let _lock = SessionFileLock::acquire(&path).unwrap();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_storage_is_private_by_default() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (path, session) = open_temp().await;
+        session.write_mode("private").await.unwrap();
+        let file_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        let parent_mode = std::fs::metadata(path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600);
+        assert_eq!(parent_mode, 0o700);
+
+        let tree = tempdir().join("projects/v2-test/sessions");
+        let nested_path = tree.join("nested.jsonl");
+        ensure_session_dirs(&nested_path).unwrap();
+        let project_mode = std::fs::metadata(tree.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let projects_mode = std::fs::metadata(tree.parent().unwrap().parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(project_mode, 0o700);
+        assert_eq!(projects_mode, 0o700);
     }
 
     /// `RecoverToolResult` backing store: the persisted tool result for an id
@@ -2071,7 +2391,9 @@ mod tests {
             .append(Message::user(MessageContent::from_text("old-2")))
             .await
             .unwrap();
-        let replacement = vec![Message::user(MessageContent::from_text("summary"))];
+        let replacement = vec![Message::user(MessageContent::from_text(
+            "<conversation_history_summary>\nsummary\n</conversation_history_summary>",
+        ))];
         assert_eq!(
             session.replace_after_compact(replacement, 2).await.unwrap(),
             3
@@ -2087,12 +2409,22 @@ mod tests {
         assert_eq!(snapshot.messages.len(), 2);
         assert!(matches!(
             &snapshot.messages[0].content,
-            MessageContent::Text(text) if text == "summary"
+            MessageContent::Text(text) if text.contains("<conversation_history_summary>")
         ));
         assert!(matches!(
             &snapshot.messages[1].content,
             MessageContent::Text(text) if text == "new-1"
         ));
+        assert_eq!(snapshot.display_messages.len(), 3);
+        let display_texts: Vec<_> = snapshot
+            .display_messages
+            .iter()
+            .filter_map(|message| match &message.content {
+                MessageContent::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(display_texts, vec!["old-1", "old-2", "new-1"]);
 
         // Disk keeps everything: header, old messages, boundary, replacement,
         // post-compaction append — in file order.
@@ -2107,7 +2439,10 @@ mod tests {
         assert_eq!(lines[2]["content"], "old-2");
         assert_eq!(lines[3]["kind"], "compaction_boundary");
         assert_eq!(lines[3]["revision"], 2);
-        assert_eq!(lines[4]["content"], "summary");
+        assert!(lines[4]["content"]
+            .as_str()
+            .unwrap()
+            .contains("<conversation_history_summary>"));
         assert_eq!(lines[5]["content"], "new-1");
 
         // Reopen: load() must replay the same split — live messages restart
@@ -2121,12 +2456,13 @@ mod tests {
         assert_eq!(resnap.messages.len(), 2);
         assert!(matches!(
             &resnap.messages[0].content,
-            MessageContent::Text(text) if text == "summary"
+            MessageContent::Text(text) if text.contains("<conversation_history_summary>")
         ));
         assert!(matches!(
             &resnap.messages[1].content,
             MessageContent::Text(text) if text == "new-1"
         ));
+        assert_eq!(resnap.display_messages.len(), 3);
         assert_eq!(
             reopened
                 .append(Message::user(MessageContent::from_text("new-2")))
@@ -2139,7 +2475,9 @@ mod tests {
         // history still on disk, live view restarts again. (Reloaded revision
         // replays every persisted line: 2 old messages + boundary + summary +
         // new-1 = 5, then new-2 = 6.)
-        let replacement2 = vec![Message::user(MessageContent::from_text("summary-2"))];
+        let replacement2 = vec![Message::user(MessageContent::from_text(
+            "<conversation_history_summary>\nsummary-2\n</conversation_history_summary>",
+        ))];
         assert_eq!(
             reopened
                 .replace_after_compact(replacement2, 6)
@@ -2151,8 +2489,9 @@ mod tests {
         assert_eq!(re2.messages.len(), 1);
         assert!(matches!(
             &re2.messages[0].content,
-            MessageContent::Text(text) if text == "summary-2"
+            MessageContent::Text(text) if text.contains("summary-2")
         ));
+        assert_eq!(re2.display_messages.len(), 4);
         let lines2: Vec<serde_json::Value> = std::fs::read_to_string(&path)
             .unwrap()
             .lines()
@@ -2163,7 +2502,7 @@ mod tests {
         assert_eq!(lines2[6]["content"], "new-2");
         assert_eq!(lines2[7]["kind"], "compaction_boundary");
         assert_eq!(lines2[7]["revision"], 6);
-        assert_eq!(lines2[8]["content"], "summary-2");
+        assert!(lines2[8]["content"].as_str().unwrap().contains("summary-2"));
 
         // A repair-driven rewrite after compaction must not lose history:
         // reopen with a dangling tool_use (no result) triggers
@@ -2211,9 +2550,7 @@ mod tests {
             .collect();
         assert!(repaired_lines.len() >= 4);
         assert!(
-            repaired_lines
-                .iter()
-                .any(|line| line.contains("keep-me")),
+            repaired_lines.iter().any(|line| line.contains("keep-me")),
             "pre-boundary history must survive the repair rewrite"
         );
         assert!(

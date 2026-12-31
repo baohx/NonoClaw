@@ -27,7 +27,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.82.0
         with:
           components: rustfmt, clippy
 
@@ -43,42 +43,37 @@ jobs:
         with:
           workspaces: rust
 
-      # Note: `cargo fmt --all --check` is intentionally omitted: the repo has
-      # pre-existing formatting drift (e.g. api/src/client.rs, kiro_wire.rs);
-      # re-enabling it requires a formatting-only commit first.
+      - name: Format
+        run: cargo fmt --all -- --check
+
       - name: Clippy
-        run: |
-          set +e
-          # Human format (not --message-format=short) so rustc's multi-line
-          # linker diagnostics ("= note: ...", "collect2: ...") are preserved.
-          cargo clippy --workspace --all-targets --color=never > /tmp/clippy.log 2>&1
-          status=$?
-          if [ "$status" -ne 0 ]; then
-            grep -vE 'Downloaded|Compiling|Checking' /tmp/clippy.log | grep -vE '^\s*$' | tail -60 | sed 's|^|::error::|' || true
-            exit "$status"
-          fi
+        run: cargo clippy --workspace --all-targets --locked --color=never -- -D warnings
 
       - name: Build
-        run: cargo build --workspace
+        run: cargo build --workspace --locked
 
       - name: Test
-        run: |
-          set +e
-          cargo test --workspace --color=never > /tmp/test.log 2>&1
-          status=$?
-          if [ "$status" -ne 0 ]; then
-            # Two pre-existing failures tracked outside CI (see
-            # skills.rs:2053, toolchain.rs:877); tolerate only these so new
-            # regressions still fail the build. Match the per-test line
-            # (ends in "... FAILED"), not the "test result: FAILED." summary.
-            KNOWN="skills::tests::dynamic_discovery_from_subdir|toolchain::tests::probes_classify_output_limit_and_only_explicit_mismatch_blocks"
-            new_failures=$(grep -E '^test .* \.\.\. FAILED$' /tmp/test.log | grep -Ev "$KNOWN" || true)
-            if [ -n "$new_failures" ]; then
-              echo "$new_failures" | head -10 | sed 's|^|::error::|'
-              exit 1
-            fi
-            echo "::warning::known pre-existing failure(s) present; no new failures"
-          fi
+        run: cargo test --workspace --locked --color=never
+
+  frontend:
+    name: Frontend
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.12.0'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Test
+        run: npm test
+      - name: Build
+        run: npm run build
 
   cache-audit:
     name: Cache Audit Regression

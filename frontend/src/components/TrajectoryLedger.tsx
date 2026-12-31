@@ -107,7 +107,6 @@ export default function TrajectoryLedger() {
   const [focusedRecordIds, setFocusedRecordIds] = useState<Set<string> | null>(null);
   const [followTail, setFollowTail] = useState(true);
   const [scrollTop, setScrollTop] = useState(0);
-  const [viewportH, setViewportH] = useState(480);
   const [collapsedTurns, setCollapsedTurns] = useState<Set<string>>(new Set());
   const [dragRange, setDragRange] = useState<{ start: number; end: number } | null>(null);
   // Overview zoom/pan: `zoom` is a magnification factor (1 = whole domain fits,
@@ -176,9 +175,10 @@ export default function TrajectoryLedger() {
     return null;
   }, [selectedId, layout]);
 
+  // Render 60px beyond the 420px scroll area.
   const window_ = useMemo(
-    () => visibleLedgerRows(projection, scrollTop, viewportH),
-    [projection, scrollTop, viewportH],
+    () => visibleLedgerRows(projection, scrollTop, 480),
+    [projection, scrollTop],
   );
 
   // Follow-tail: keep pinned to bottom while enabled.
@@ -409,7 +409,7 @@ export default function TrajectoryLedger() {
           className="ledger-table__body"
           ref={viewportRef}
           onScroll={onScroll}
-          style={{ height: Math.min(420, Math.max(220, viewportH)) }}
+          style={{ height: 420 }}
         >
           <div style={{ height: projection.totalHeight, position: "relative" }}>
             <div style={{ transform: `translateY(${window_.offsetY}px)` }}>

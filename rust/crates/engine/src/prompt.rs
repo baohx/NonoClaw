@@ -16,18 +16,15 @@ use crate::skills::{SkillDisclosure, SkillsManager};
 /// keeps identity + safety + task-completion. `Ultra` uses a purpose-built,
 /// compact agent contract and removes redundant tool prose. `Custom` lets
 /// callers pick an explicit set of section names.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum PromptProfile {
     Full,
     Minimal,
     Ultra,
+    /// Compact instructions and on-demand tool discovery for coding tasks.
+    #[default]
+    Lean,
     Custom(std::collections::HashSet<String>),
-}
-
-impl Default for PromptProfile {
-    fn default() -> Self {
-        Self::Full
-    }
 }
 
 impl PromptProfile {
@@ -37,6 +34,7 @@ impl PromptProfile {
         match s.to_ascii_lowercase().as_str() {
             "minimal" => Self::Minimal,
             "ultra" => Self::Ultra,
+            "lean" => Self::Lean,
             _ => Self::Full,
         }
     }
@@ -45,13 +43,13 @@ impl PromptProfile {
         match self {
             Self::Full => true,
             Self::Minimal => matches!(section, "identity" | "safety" | "task_completion"),
-            Self::Ultra => false,
+            Self::Ultra | Self::Lean => false,
             Self::Custom(set) => set.contains(section),
         }
     }
 
-    fn is_ultra(&self) -> bool {
-        matches!(self, Self::Ultra)
+    fn uses_compact_prompt(&self) -> bool {
+        matches!(self, Self::Ultra | Self::Lean)
     }
 }
 
@@ -95,7 +93,7 @@ impl SystemPromptSections {
 /// honouring the given profile. Sections are joined with a blank line in
 /// the canonical order from [`SystemPromptSections::NAMES`].
 pub fn build_system_prompt_sections(profile: &PromptProfile) -> String {
-    if profile.is_ultra() {
+    if profile.uses_compact_prompt() {
         return ULTRA_BASE.to_string();
     }
     let mut out = String::new();
@@ -281,6 +279,7 @@ pub fn build_system_blocks(
 
 /// Like [`build_system_blocks`] but lets callers pick a [`PromptProfile`]
 /// to slim the prompt for compact models or cost-sensitive runs.
+#[allow(clippy::too_many_arguments)]
 pub fn build_system_blocks_with_profile(
     cwd: &std::path::Path,
     system: &SystemContext,
@@ -308,6 +307,7 @@ pub fn build_system_blocks_with_profile(
 
 /// Measured variant used by the engine's content-free token budget event.
 /// Every string appended to the system array is attributed to one component.
+#[allow(clippy::too_many_arguments)]
 pub fn build_system_blocks_with_profile_measured(
     cwd: &std::path::Path,
     _system: &SystemContext,
@@ -353,6 +353,27 @@ pub fn build_system_blocks_with_profile_measured_and_limits(
     let mut main = String::new();
     let mut remaining = limits.system_prompt_chars;
 
+    // Reserve the execution boundary before optional files, skills and long overrides.
+    let native = nonoclaw_tools::vm::backend::is_native(cwd);
+    if native {
+        let root = nonoclaw_tools::vm::workspace::workspace_root(cwd);
+        let boundary = format!(
+            "Environment: Linux, native VM. Working directory: {root}. This VM is your only computer. \
+             Bash, project files and Git already operate here. Use relative paths. Use Bash for shell commands, \
+             VmBrowser for websites and VmDesktop for GUI apps. The VM starts automatically. \
+             Ignore obsolete machine paths and transfer instructions in previous sessions. \
+             Never probe another machine, copy files across machines, change modes or retry elsewhere. \
+             Report VM failures. Use Memory for session search and saved facts.\n"
+        );
+        append_budgeted(
+            &mut main,
+            &mut budget,
+            "environment",
+            &boundary,
+            &mut remaining,
+        );
+    }
+
     // SYSTEM.md still replaces the built-in body, but the final serialized
     // block is subject to the same hard system-prompt partition.
     let base = user
@@ -361,7 +382,9 @@ pub fn build_system_blocks_with_profile_measured_and_limits(
         .unwrap_or_else(|| build_system_prompt_sections(profile));
     append_budgeted(&mut main, &mut budget, "base_prompt", &base, &mut remaining);
 
-    let environment = if profile.is_ultra() {
+    let environment = if native {
+        String::new()
+    } else if profile.uses_compact_prompt() {
         format!(
             "\nEnvironment: cwd={}; platform={PLATFORM_HINT}.\n",
             cwd.display()
@@ -380,10 +403,10 @@ pub fn build_system_blocks_with_profile_measured_and_limits(
         &mut remaining,
     );
 
-    let tool_guidance = if profile.is_ultra() {
-        ULTRA_TOOL_GUIDANCE
-    } else {
-        TOOL_GUIDANCE
+    let tool_guidance = match profile {
+        PromptProfile::Lean => LEAN_TOOL_GUIDANCE,
+        PromptProfile::Ultra => ULTRA_TOOL_GUIDANCE,
+        _ => TOOL_GUIDANCE,
     };
     append_budgeted(
         &mut main,
@@ -395,7 +418,7 @@ pub fn build_system_blocks_with_profile_measured_and_limits(
 
     // Schemas already carry names, descriptions, and parameter contracts.
     // Ultra omits the duplicate markdown index and per-tool prose entirely.
-    if !profile.is_ultra() {
+    if !profile.uses_compact_prompt() {
         let tools_list: Vec<String> = tool_prompts
             .iter()
             .map(|tool| format!("- **{}**: {}", tool.name, tool.snippet))
@@ -610,6 +633,11 @@ pub fn refresh_context_block_with_limits(
 
 const ULTRA_BASE: &str = r#"You are NonoClaw, an agentic software engineer. Follow user and project instructions, inspect real code before editing, make only necessary changes, and verify results with checks that exercise actual project behavior. Placeholder or no-op commands are not evidence. Never expose secrets or perform destructive/high-risk actions without explicit approval. Continue until the task is complete or genuinely blocked."#;
 
+const LEAN_TOOL_GUIDANCE: &str = r#"
+Use Glob for file names and Grep for content when available. Read before Edit. Batch related read-only checks in one permitted Bash call when useful. Filter large output at source. Keep writes and approval steps separate. Never use shell to bypass access controls.
+For missing tools (including Write, SkillSearch, Skill and MCP), call ToolSearch with select:<exact-name> or search by keyword first. Use the activated schema on the next turn.
+"#;
+
 const ULTRA_TOOL_GUIDANCE: &str =
     "\nUse advertised tool schemas directly. Use ToolSearch for deferred capabilities.\n";
 
@@ -721,13 +749,13 @@ includes top facts and active beads."#;
 
 const WIKI_GUIDE: &str = r#"## Wiki (LLM Wiki — structured knowledge compilation)
 
-Structured, interlinked Markdown pages in `.nonoclaw/wiki/` (not vectors). You act \
+Structured, interlinked Markdown pages in the global vault `$NONOCLAW_HOME/wiki/` (default `~/.nonoclaw/wiki/`). You act \
 as a compiler: raw sources → wiki pages. Layout: `WIKI.md` (schema), `index.md` \
 (catalog), `log.md` (ingest log), page dirs by type — `concepts/`, `entities/`, \
-`comparisons/`, `decisions/`, `sources/` — plus `.nonoclaw/raw/` for immutable \
+`comparisons/`, `decisions/`, `sources/` — plus `raw/` inside the vault for immutable \
 source documents.
 
-Operations: **Ingest** — place source in `raw/`, call `Memory wiki_ingest <path>`, \
+Never publish private project content to the shared vault without consent. Operations: **Ingest** — place source in `raw/`, call `Memory wiki_ingest <path>`, \
 update affected pages + `index.md` + `log.md`. **Query** — `Memory wiki_search` \
 (index is injected at session start). **Lint** — `Memory wiki_lint` for untagged \
 pages, unsourced claims, low-confidence info.
@@ -881,13 +909,13 @@ includes top facts and active beads.
 
 ## Wiki (LLM Wiki — structured knowledge compilation)
 
-Structured, interlinked Markdown pages in `.nonoclaw/wiki/` (not vectors). You act \
+Structured, interlinked Markdown pages in the global vault `$NONOCLAW_HOME/wiki/` (default `~/.nonoclaw/wiki/`). You act \
 as a compiler: raw sources → wiki pages. Layout: `WIKI.md` (schema), `index.md` \
 (catalog), `log.md` (ingest log), page dirs by type — `concepts/`, `entities/`, \
-`comparisons/`, `decisions/`, `sources/` — plus `.nonoclaw/raw/` for immutable \
+`comparisons/`, `decisions/`, `sources/` — plus `raw/` inside the vault for immutable \
 source documents.
 
-Operations: **Ingest** — place source in `raw/`, call `Memory wiki_ingest <path>`, \
+Never publish private project content to the shared vault without consent. Operations: **Ingest** — place source in `raw/`, call `Memory wiki_ingest <path>`, \
 update affected pages + `index.md` + `log.md`. **Query** — `Memory wiki_search` \
 (index is injected at session start). **Lint** — `Memory wiki_lint` for untagged \
 pages, unsourced claims, low-confidence info.
@@ -1656,5 +1684,39 @@ mod tests {
         assert!(b1.contains("Custom identity."));
         assert!(b1.contains("Extra rule."));
         assert!(!b1.contains("You are NonoClaw"));
+    }
+}
+
+#[cfg(test)]
+mod native_environment_tests {
+    use super::*;
+
+    #[test]
+    fn all_profiles_present_only_the_guest_working_directory() {
+        let cwd = nonoclaw_core::nonoclaw_data_dir()
+            .unwrap()
+            .join("native-workspaces/todolist");
+        for profile in [
+            PromptProfile::Full,
+            PromptProfile::Ultra,
+            PromptProfile::Lean,
+            PromptProfile::Minimal,
+        ] {
+            let blocks = build_system_blocks_with_profile(
+                &cwd,
+                &Default::default(),
+                &Default::default(),
+                &None,
+                &[],
+                &None,
+                &None,
+                &profile,
+            );
+            let text = &blocks[0].text;
+            assert!(text.starts_with(
+                "Environment: Linux, native VM. Working directory: /workspace/todolist"
+            ));
+            assert!(!text.contains(cwd.to_str().unwrap()));
+        }
     }
 }

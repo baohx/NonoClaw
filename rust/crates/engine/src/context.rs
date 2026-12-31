@@ -44,42 +44,49 @@ pub async fn get_system_context_with_limit(cwd: &Path, max_chars: usize) -> Syst
     if max_chars == 0 {
         return SystemContext::default();
     }
-    let (branch, status, log, user) = tokio::join!(
-        git_out(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]),
-        git_out(cwd, &["status"]),
-        git_out(cwd, &["log", "--oneline", "-5"]),
-        git_out(cwd, &["config", "user.name"]),
-    );
-
-    let mut summary = String::new();
-    if !branch.is_empty() {
-        summary.push_str(&format!("Current branch: {branch}\n"));
-    }
-    if !user.is_empty() {
-        summary.push_str(&format!("Git user: {user}\n"));
-    }
-    if !status.is_empty() {
-        let status = truncate_chars(status.trim(), GIT_STATUS_MAX.min(max_chars));
-        summary.push_str(&format!("Git status:\n{status}\n"));
-    }
-    if !log.is_empty() {
-        summary.push_str("Recent commits:\n");
-        summary.push_str(log.trim());
-        summary.push('\n');
+    use nonoclaw_tools::vm::git::{self, State};
+    let git = git::snapshot(cwd).await;
+    let mut summary = format!("Git source: {}\n", git.source);
+    match git.state {
+        State::Unavailable => summary.push_str(
+            "Git status unavailable. Do not infer a clean tree or use another repository.",
+        ),
+        State::NoRepo => summary.push_str("No Git repository in this workspace."),
+        State::Ready => {
+            if let Some(branch) = git.branch {
+                summary.push_str(&format!("Current branch: {branch}\n"));
+            }
+            summary.push_str(&format!(
+                "HEAD: {}\n",
+                git.head.as_deref().unwrap_or("(no commits)")
+            ));
+            if let Some(upstream) = git.upstream {
+                summary.push_str(&format!(
+                    "Upstream: {upstream} (+{} -{})\n",
+                    git.ahead, git.behind
+                ));
+            }
+            if let Some(user) = git.user {
+                summary.push_str(&format!("Git user: {user}\n"));
+            }
+            if git.changes.is_empty() {
+                summary.push_str("Git status: clean\n");
+            } else {
+                summary.push_str(&format!(
+                    "Git status (index/worktree):\n{}\n",
+                    truncate_chars(git.changes.trim_end(), GIT_STATUS_MAX.min(max_chars))
+                ));
+            }
+            if !git.recent_commits.is_empty() {
+                summary.push_str("Recent commits:\n");
+            }
+            for c in git.recent_commits.iter().take(5) {
+                summary.push_str(&format!("{} {}\n", &c.sha[..8], c.subject));
+            }
+        }
     }
     SystemContext {
         git_summary: hard_limit_chars(&summary, max_chars),
-    }
-}
-
-async fn git_out(cwd: &Path, args: &[&str]) -> String {
-    let mut cmd = tokio::process::Command::new("git");
-    cmd.arg("-C").arg(cwd).args(args);
-    cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::null());
-    match cmd.output().await {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
-        _ => String::new(),
     }
 }
 
@@ -103,6 +110,70 @@ pub fn get_user_context_with_limit(
         project_max_chars,
         nonoclaw_core::nonoclaw_data_dir(),
     )
+}
+
+fn append_global_rules(
+    cwd: &Path,
+    data_dir: Option<&Path>,
+    nonoclaw_md: &mut String,
+    project_max_chars: usize,
+    native: bool,
+) {
+    if let Some(home) = data_dir {
+        let user_md = home.join("NONOCLAW.md");
+        if user_md != cwd.join(".nonoclaw/NONOCLAW.md") {
+            if let Some(content) = read_optional(&user_md) {
+                append_md_bounded(
+                    nonoclaw_md,
+                    "~/.nonoclaw/NONOCLAW.md",
+                    if native {
+                        nonoclaw_tools::vm::usage::native_notes(&content)
+                    } else {
+                        content
+                    },
+                    project_max_chars,
+                );
+            }
+        }
+        let user_rules = home.join("rules");
+        if user_rules != cwd.join(".nonoclaw/rules") {
+            load_rules(&user_rules, nonoclaw_md, project_max_chars);
+        }
+    }
+}
+
+pub(crate) async fn native_user_context(
+    cwd: &Path,
+    limit: usize,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> UserContext {
+    let home = nonoclaw_core::nonoclaw_data_dir();
+    let mut instructions = String::new();
+    let mut files = nonoclaw_tools::vm::workspace::native_instructions(cwd, limit, cancel)
+        .await
+        .unwrap_or_else(|err| {
+            tracing::warn!("VM project instructions unavailable: {err}");
+            Default::default()
+        });
+    let mut system = |name: &str| {
+        files
+            .remove(name)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| home.as_ref().and_then(|dir| read_optional(&dir.join(name))))
+    };
+    let system_md_override = system("SYSTEM.md");
+    let append_system_md = system("APPEND_SYSTEM.md");
+    for (name, text) in files {
+        append_md_bounded(&mut instructions, &format!(".nonoclaw/{name}"), text, limit);
+    }
+    append_global_rules(cwd, home.as_deref(), &mut instructions, limit, true);
+    close_project_context(&mut instructions);
+    UserContext {
+        nonoclaw_md: instructions,
+        date: chrono::Local::now().format("%Y/%m/%d").to_string(),
+        system_md_override,
+        append_system_md,
+    }
 }
 
 fn user_context_with_home(
@@ -178,24 +249,13 @@ fn user_context_with_home(
         }
     }
 
-    if let Some(home) = data_dir.as_ref() {
-        let user_md = home.join("NONOCLAW.md");
-        if user_md != cwd.join(".nonoclaw/NONOCLAW.md") {
-            if let Some(content) = read_optional(&user_md) {
-                append_md_bounded(
-                    &mut nonoclaw_md,
-                    "~/.nonoclaw/NONOCLAW.md",
-                    content,
-                    project_max_chars,
-                );
-            }
-        }
-        let user_rules = home.join("rules");
-        if user_rules != cwd.join(".nonoclaw/rules") {
-            load_rules(&user_rules, &mut nonoclaw_md, project_max_chars);
-        }
-    }
-
+    append_global_rules(
+        cwd,
+        data_dir.as_deref(),
+        &mut nonoclaw_md,
+        project_max_chars,
+        false,
+    );
     let date = chrono::Local::now().format("%Y/%m/%d").to_string();
     close_project_context(&mut nonoclaw_md);
 
@@ -316,9 +376,6 @@ pub fn load_memory_prompt_with_partitions(
         return None;
     }
     let mem_dir = cwd.join(".nonoclaw/memory");
-    if !mem_dir.is_dir() {
-        return None;
-    }
 
     let mut buf = String::new();
     let beads = nonoclaw_tools::memory::load_beads(cwd);
@@ -349,12 +406,17 @@ pub fn load_memory_prompt_with_partitions(
         }
     }
 
-    if buf.chars().count() < total_chars && wiki_chars > 0 {
+    // Include framing in this partition so even tiny budgets preserve the
+    // space reserved for the project's own MEMORY.md.
+    const HEADER: &str = "## Knowledge Base (Wiki Index)\n\n";
+    const FOOTER: &str = "\n\n---\n\n";
+    let preview_limit = wiki_chars.saturating_sub(HEADER.len() + FOOTER.len());
+    if buf.chars().count() < total_chars && preview_limit > 0 {
         if let Some(wiki_index) = nonoclaw_tools::memory::load_wiki_index(cwd) {
-            let preview = truncate_chars(&wiki_index, wiki_chars);
-            buf.push_str("## Knowledge Base (Wiki Index)\n\n");
+            let preview = truncate_chars(&wiki_index, preview_limit);
+            buf.push_str(HEADER);
             buf.push_str(&preview);
-            buf.push_str("\n\n---\n\n");
+            buf.push_str(FOOTER);
         }
     }
 
@@ -716,7 +778,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("nc_test_empty_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
-        let uc = get_user_context(&tmp, &[]);
+        let uc = user_context_with_home(&tmp, &[], usize::MAX, None);
         assert!(
             uc.nonoclaw_md.is_empty(),
             "no NONOCLAW.md → empty string, got\n{}",
@@ -774,7 +836,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("nc_test_nofiles_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
-        let uc = get_user_context(&tmp, &[]);
+        let uc = user_context_with_home(&tmp, &[], usize::MAX, None);
         assert!(uc.system_md_override.is_none());
         assert!(uc.append_system_md.is_none());
         let _ = std::fs::remove_dir_all(&tmp);
@@ -782,10 +844,7 @@ mod tests {
 
     #[test]
     fn user_nonoclaw_md_loads_from_data_dir_root() {
-        let root = std::env::temp_dir().join(format!(
-            "nonoclaw-user-md-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let root = std::env::temp_dir().join(format!("nonoclaw-user-md-{}", uuid::Uuid::new_v4()));
         let data = root.join("data");
         let project = root.join("project");
         std::fs::create_dir_all(data.join(".nonoclaw/rules")).unwrap();

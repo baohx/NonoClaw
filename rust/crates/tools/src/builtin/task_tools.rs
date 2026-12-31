@@ -321,6 +321,7 @@ mod tests {
             std::env::temp_dir().join(format!("nonoclaw-task-tools-{}", uuid::Uuid::new_v4())),
         ));
         let options = ToolOptions {
+            video_models: Default::default(),
             model: "test".into(),
             permission_mode: nonoclaw_core::PermissionMode::Default,
             is_non_interactive: true,

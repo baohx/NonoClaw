@@ -83,7 +83,7 @@ impl Tool for WebFetchTool {
             message: format!("invalid url: {e}"),
         })?;
 
-        let client = reqwest::Client::builder()
+        let client = nonoclaw_api::network::builder()
             .timeout(Duration::from_secs(30))
             .user_agent("nonoclaw-webfetch/0.1 (+https://claude.com/claude-code)")
             // Redirects are followed manually so every hop re-passes the SSRF
@@ -149,9 +149,13 @@ impl Tool for WebFetchTool {
             message: format!("read failed: {e}"),
         })?;
         if bytes.len() > MAX_BYTES {
-            // MAX_BYTES may not align on a UTF-8 char boundary.
-            // floor_char_boundary returns the nearest boundary ≤ MAX_BYTES.
-            let boundary = bytes.floor_char_boundary(MAX_BYTES);
+            // MAX_BYTES may not align on a UTF-8 char boundary. Walk back to
+            // the nearest boundary instead of using newer std APIs so the
+            // crate remains compatible with the declared Rust 1.82 MSRV.
+            let mut boundary = MAX_BYTES;
+            while boundary > 0 && !bytes.is_char_boundary(boundary) {
+                boundary -= 1;
+            }
             bytes.truncate(boundary);
         }
 
@@ -486,6 +490,7 @@ mod tests {
         use crate::tool::{Tool, ToolCtx, ToolOptions};
         let tool = WebFetchTool;
         let opts = ToolOptions {
+            video_models: Default::default(),
             model: "x".into(),
             permission_mode: nonoclaw_core::PermissionMode::Default,
             is_non_interactive: true,

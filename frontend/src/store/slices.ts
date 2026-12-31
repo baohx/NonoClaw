@@ -5,8 +5,13 @@ import type {
   ClientMsg,
   FileEntry,
   ImageRef,
+  HarnessMode,
+  InfoMsg,
   ModelHealthEntry,
   ModelInfo,
+  OperationInput,
+  OperationWire,
+  OperationState,
   PermissionMode,
   PermissionRequired,
   ProjectInfo,
@@ -20,6 +25,7 @@ import type {
   TraceBatchWire,
 } from "../types";
 import { sanitizeBrowserText, sanitizeBrowserValue, sanitizeMediaAttachment, sanitizeProjectInfo } from "../security";
+import { clearOperationHistory, isTerminalOperation, loadOperationHistory, persistOperationHistory, MAX_OPERATION_HISTORY } from "../operationHistory";
 import {
   appendTraceEntry,
   appendTrajectoryTraceEntry,
@@ -48,6 +54,7 @@ import {
   type ConnectionState,
   type QueuedClientMessage,
   type SessionOrderingState,
+  type UsageState,
 } from "./transitions";
 
 export type ConnectionStatus = "connecting" | "connected" | "disconnected";
@@ -81,18 +88,23 @@ export interface SessionSlice {
   availableModels: ModelInfo[];
   /** Reasoning effort selected in the picker; `undefined` = model default. */
   reasoningEffort: string | undefined;
+  harnessDefault?: InfoMsg["harness_mode"];
+  harnessMode?: HarnessMode;
+  harnessKey?: string;
+  setHarnessMode: (mode?: HarnessMode) => void;
   addMessage: (message: ChatMessage) => void;
   ensureStreaming: () => void;
   appendStreaming: (text: string) => void;
   appendThinking: (text: string) => void;
   finishStreaming: () => void;
-  setInfo: (model: string, sessionId: string, hasMobileAccessToken?: boolean, availableModels?: ModelInfo[]) => void;
+  setInfo: (info: InfoMsg, hasMobileAccessToken?: boolean) => void;
   setModel: (model: string) => void;
   setReasoningEffort: (effort: string | undefined) => void;
   setSessions: (sessions: SessionInfoWire[]) => void;
   acceptSnapshot: (sessionId: string, revision: number) => boolean;
   acceptLegacySnapshot: () => boolean;
-  prepareSessionSwitch: (sessionId?: string) => void;
+  requestResume: (id: string, send: (message: ClientMsg) => void) => void;
+  prepareNewSession: () => void;
   loadMessages: (messages: unknown[], total?: number) => void;
   /** Replace traceEntries from persisted per-run batches (session replay). */
   loadPersistedTraces: (batches: TraceBatchWire[] | undefined) => void;
@@ -130,6 +142,10 @@ export interface RunSlice {
   cacheReadTokens: number;
   cacheWriteTokens: number;
   multiRun: MultiRunState | null;
+  operation: OperationState | null;
+  operationHistory: OperationState[];
+  operationHistoryNextCursor: string | null;
+  nextOperationId: number;
   acceptRunMessage: (meta: {
     runId: string;
     sessionId: string;
@@ -146,11 +162,15 @@ export interface RunSlice {
   addTaskChange: (change: TaskChange) => void;
   addTraceEntry: (entry: TraceEntry) => void;
   clearTrace: () => void;
-  addUsage: (run: { input: number; output: number; cacheRead: number; cacheWrite: number }) => void;
-  /** Overwrite all four token totals (engine sends cumulative `total` in
-   * UsageUpdated every turn — additive would double-count). */
+  runUsageBase: UsageState | null;
+  setRunUsage: (run: { input: number; output: number; cacheRead: number; cacheWrite: number }, phase: "live" | "final") => void;
   setUsageTotal: (t: { input: number; output: number; cacheRead: number; cacheWrite: number }) => void;
+  setOperation: (operation: OperationInput | null) => void;
+  clearOperationHistory: () => void;
+  replaceOperationHistory: (operations: OperationWire[], nextCursor?: string) => void;
+  mergeOperationHistory: (operations: OperationWire[], nextCursor?: string) => void;
 }
+
 
 export interface ToolSlice {
   toolCards: Record<string, true>;
@@ -177,13 +197,20 @@ export interface ProjectSlice {
   modelsHealth: Record<string, ModelHealthEntry>;
   /** Probe sweep in flight — drives the button spin/disabled state. */
   modelsHealthChecking: boolean;
+  /** Explicit provider balance lookup in flight. */
+  providerBalancesChecking: boolean;
+  providerBalancesFetchedAt: number | null;
   /** Server-side project registry, refreshed by `projects_list` frames. */
   projects: RegisteredProject[];
   setFileTree: (root: string, entries: FileEntry[]) => void;
+  mergeFileTree: (root: string, entries: FileEntry[]) => void;
   setProjectInfo: (info: ProjectInfo) => void;
+  setToolSchema: (name: string, schema: Record<string, unknown>) => void;
   beginInsightRefresh: () => void;
   beginModelsHealthCheck: () => void;
   setModelsHealth: (results: ModelHealthEntry[]) => void;
+  beginProviderBalanceCheck: () => void;
+  setProviderBalances: (balances: ProjectInfo["provider_balances"], fetchedAt: number) => void;
   setSessionPrompts: (sessionId: string, prompts: SessionRunPrompt[]) => void;
   setProjects: (projects: RegisteredProject[]) => void;
 }
@@ -249,6 +276,8 @@ export interface UiSlice {
   showApiLog: boolean;
   /** Whether the VM screen viewer drawer is open. */
   showVmScreen: boolean;
+  /** Last VM desktop open error, kept visible inside the screen viewer. */
+  vmScreenError: string | null;
   /** Whether the trajectory governance tab is open. */
   showGovernance: boolean;
   /** Whether the video generation studio dialog is open. */
@@ -261,6 +290,7 @@ export interface UiSlice {
   toggleInsight: () => void;
   setShowApiLog: (show: boolean) => void;
   setShowVmScreen: (show: boolean) => void;
+  setVmScreenError: (error: string | null) => void;
   setShowGovernance: (show: boolean) => void;
   setPermissionMode: (mode: PermissionMode) => void;
   setLocatedMessage: (id: string | null) => void;
@@ -294,6 +324,7 @@ function orderingState(state: AppState): SessionOrderingState {
 function boundaryCleanup(state: AppState, sessionId: string): Partial<AppState> {
   return {
     ...prepareSessionBoundary(orderingState(state), sessionId),
+    locatedMessageId: null,
     messages: [],
     historyRawMessages: [],
     streamingIdx: null,
@@ -309,6 +340,8 @@ function boundaryCleanup(state: AppState, sessionId: string): Partial<AppState> 
     taskChanges: [],
     traceEntries: [],
     trajectoryTraceEntries: [],
+    xrayBudget: null,
+    runUsageBase: null,
     inputTokens: 0,
     outputTokens: 0,
     cacheReadTokens: 0,
@@ -323,10 +356,13 @@ function boundaryCleanup(state: AppState, sessionId: string): Partial<AppState> 
     resolvedQuestionIds: [],
     attachments: [],
     outboundQueue: [],
+    operation: null,
+    operationHistory: [],
+    operationHistoryNextCursor: null,
   };
 }
 
-export const createConnectionSlice: Slice<ConnectionSlice> = (set, get) => ({
+export const createConnectionSlice: Slice<ConnectionSlice> = (set) => ({
   connectionStatus: "disconnected",
   connectionGeneration: 0,
   outboundQueue: [],
@@ -337,7 +373,7 @@ export const createConnectionSlice: Slice<ConnectionSlice> = (set, get) => ({
     set((state) => {
       const next = transitionConnection(connectionState(state), { type: "begin" });
       generation = next.connectionGeneration;
-      return next;
+      return { ...next, pendingCommit: null, projectInfo: null };
     });
     return generation;
   },
@@ -374,6 +410,18 @@ export const createConnectionSlice: Slice<ConnectionSlice> = (set, get) => ({
   cleanupConnection: () => set((state) => transitionConnection(connectionState(state), { type: "cleanup" })),
 });
 
+function harnessSelection(info: InfoMsg) {
+  const harnessDefault = info.harness_mode;
+  const harnessKey = info.project_root && harnessDefault
+    ? `nonoclaw:harness:${info.project_root}` : undefined;
+  let harnessMode: HarnessMode | undefined;
+  try {
+    const saved = harnessKey && localStorage.getItem(harnessKey);
+    if (saved === "lean" || saved === "ultra" || saved === "full") harnessMode = saved;
+  } catch {}
+  return { harnessKey, harnessMode, harnessDefault };
+}
+
 export const createSessionSlice: Slice<SessionSlice> = (set, get) => ({
   messages: [],
   historyRawMessages: [],
@@ -398,14 +446,36 @@ export const createSessionSlice: Slice<SessionSlice> = (set, get) => ({
   appendStreaming: (text) => set((state) => appendStreamingTransition(state, text)),
   appendThinking: (text) => set((state) => appendThinkingTransition(state, text)),
   finishStreaming: () => set((state) => finishStreamingTransition(state)),
-  setInfo: (model, sessionId, hasMobileAccessToken = false, availableModels = []) => set((state) => ({
-    ...(state.sessionId && state.sessionId !== sessionId ? boundaryCleanup(state, sessionId) : {}),
-    model,
-    sessionId,
+  setInfo: (info, hasMobileAccessToken = false) => set((state) => ({
+    ...harnessSelection(info),
+    ...(info.project_root && info.project_root !== state.fileTreeRoot
+      ? {
+        fileTreeRoot: info.project_root,
+        fileTree: [],
+        projectInfo: null,
+        pendingCommit: null,
+        operation: null,
+        operationHistory: [],
+        operationHistoryNextCursor: null,
+      }
+      : {}),
+    ...(state.sessionId && state.sessionId !== info.session_id ? boundaryCleanup(state, info.session_id) : {}),
+    model: info.model,
+    sessionId: info.session_id,
     hasMobileAccessToken,
-    availableModels,
+    availableModels: info.available_models,
   })),
   setModel: (model) => set({ model }),
+  setHarnessMode: (harnessMode) => {
+    const key = get().harnessKey;
+    if (key) {
+      try {
+        if (harnessMode) localStorage.setItem(key, harnessMode);
+        else localStorage.removeItem(key);
+      } catch {}
+    }
+    set({ harnessMode });
+  },
   setReasoningEffort: (reasoningEffort) => set({ reasoningEffort }),
   setSessions: (sessions) => set({ sessions }),
   acceptSnapshot: (sessionId, revision) => {
@@ -438,10 +508,16 @@ export const createSessionSlice: Slice<SessionSlice> = (set, get) => ({
     });
     return accepted;
   },
-  prepareSessionSwitch: (sessionId) => set((state) => boundaryCleanup(state, sessionId ?? state.sessionId)),
+  requestResume: (id, send) => {
+    // Only the server's successful snapshot commits a resume. On failure the
+    // existing transcript and its event ordering remain valid.
+    if (id !== get().sessionId) send({ type: "resume_session", id });
+  },
+  prepareNewSession: () => set((state) => boundaryCleanup(state, "")),
   loadPersistedTraces: (batches) => {
     const entries: TraceEntry[] = [];
     const rootEntries: TraceEntry[] = [];
+    const budgets = new Map<string, import("../types").EngineEvent>();
     const scopedEvents: ScopedSubagentEvent[] = [];
 
     for (const batch of batches ?? []) {
@@ -458,7 +534,10 @@ export const createSessionSlice: Slice<SessionSlice> = (set, get) => ({
         });
         if (entry) {
           entries.push(entry);
-          if (envelopeRunId === batch.run_id) rootEntries.push(entry);
+          if (envelopeRunId === batch.run_id) {
+            rootEntries.push(entry);
+            if (envelope.event.kind === "token_budget_breakdown") budgets.set(entry.id, envelope.event);
+          }
         }
         if (envelope.event.kind === "subagent_event") {
           scopedEvents.push(envelope.event as ScopedSubagentEvent);
@@ -492,7 +571,10 @@ export const createSessionSlice: Slice<SessionSlice> = (set, get) => ({
       ).state;
     }
 
+    const lastBudget = rootEntries.slice().reverse().find(entry =>
+      entry.kind === "run_started" || budgets.has(entry.id));
     set({
+      xrayBudget: lastBudget ? budgets.get(lastBudget.id) ?? null : null,
       traceEntries: trimTraceEntries(entries),
       trajectoryTraceEntries: selectTrajectoryTraceEntries(rootEntries),
       ...childState,
@@ -571,6 +653,7 @@ export const createSessionSlice: Slice<SessionSlice> = (set, get) => ({
     childIdsByParentToolId: {},
     traceEntries: [],
     trajectoryTraceEntries: [],
+    xrayBudget: null,
     historyOlderRemaining: 0,
     historyTotal: 0,
     historyLoading: false,
@@ -585,7 +668,9 @@ export const createSessionSlice: Slice<SessionSlice> = (set, get) => ({
   })),
 });
 
-export const createRunSlice: Slice<RunSlice> = (set, get) => ({
+const initialOperationHistory = loadOperationHistory();
+
+export const createRunSlice: Slice<RunSlice> = (set) => ({
   runSequences: {},
   terminalRuns: {},
   runOrder: [],
@@ -601,6 +686,10 @@ export const createRunSlice: Slice<RunSlice> = (set, get) => ({
   cacheReadTokens: 0,
   cacheWriteTokens: 0,
   multiRun: null,
+  operation: initialOperationHistory[0] ?? null,
+  operationHistory: initialOperationHistory,
+  operationHistoryNextCursor: null,
+  nextOperationId: 1,
   acceptRunMessage: (meta, terminal) => {
     let accepted = false;
     set((state) => {
@@ -638,17 +727,93 @@ export const createRunSlice: Slice<RunSlice> = (set, get) => ({
     traceEntries: appendTraceEntry(state.traceEntries, entry),
     trajectoryTraceEntries: appendTrajectoryTraceEntry(state.trajectoryTraceEntries, entry),
   })),
-  clearTrace: () => set({ traceEntries: [], trajectoryTraceEntries: [] }),
-  addUsage: (run) => set((state) => accumulateUsage(state, run)),
+  clearTrace: () => set({ xrayBudget: null, traceEntries: [], trajectoryTraceEntries: [] }),
+  runUsageBase: null,
+  setRunUsage: (run, phase) => set((state) => {
+    // Live updates and done both report the whole run, including earlier turns.
+    const { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens } = state;
+    const base = state.runUsageBase ?? { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens };
+    return { ...accumulateUsage(base, run), runUsageBase: phase === "live" ? base : null };
+  }),
   setUsageTotal: (t) => set({
+    runUsageBase: null,
     inputTokens: t.input,
     outputTokens: t.output,
     cacheReadTokens: t.cacheRead,
     cacheWriteTokens: t.cacheWrite,
   }),
+  setOperation: (input) => set((state) => {
+    if (!input) return { operation: null };
+    const previous = state.operation;
+    const terminal = isTerminalOperation;
+    const startsNew = !previous
+      || !!input.id
+      || input.kind !== previous.kind
+      || input.startedAt !== previous.startedAt
+      || (terminal(previous.status) && input.status === "active");
+    const id = input.id ?? (startsNew
+      ? `${input.kind}-${globalThis.crypto?.randomUUID?.() ?? `${input.startedAt}-${state.nextOperationId}`}`
+      : previous.id);
+    const next = {
+      ...input,
+      id,
+      projectRoot: input.projectRoot ?? previous?.projectRoot ?? (state.fileTreeRoot || undefined),
+      sessionId: input.sessionId ?? previous?.sessionId ?? (state.sessionId || undefined),
+    };
+    const without = state.operationHistory.filter((entry) => entry.id !== id);
+    const history = [next, ...without].slice(0, MAX_OPERATION_HISTORY);
+    persistOperationHistory(history);
+    return { operation: next, operationHistory: history, nextOperationId: startsNew && !input.id ? state.nextOperationId + 1 : state.nextOperationId };
+  }),
+  clearOperationHistory: () => set((state) => {
+    const current = state.operation;
+    const active = current && !isTerminalOperation(current.status) ? current : null;
+    const history = active ? [active] : [];
+    if (history.length === 0) clearOperationHistory();
+    else persistOperationHistory(history);
+    return { operation: active, operationHistory: history, operationHistoryNextCursor: null };
+  }),
+  replaceOperationHistory: (operations, nextCursor) => set((state) => {
+    const history = operations.map((item) => ({
+      id: item.id,
+      kind: item.kind,
+      status: item.status,
+      label: item.label,
+      detail: item.detail,
+      projectRoot: item.project_root,
+      sessionId: item.session_id,
+      startedAt: item.started_at_ms,
+      updatedAt: item.updated_at_ms,
+    } satisfies OperationState));
+    persistOperationHistory(history);
+    return { operation: history[0] ?? null, operationHistory: history, operationHistoryNextCursor: nextCursor ?? null };
+  }),
+  mergeOperationHistory: (operations, nextCursor) => set((state) => {
+    const byId = new Map(state.operationHistory.map((item) => [item.id, item]));
+    for (const item of operations) {
+      byId.set(item.id, {
+        id: item.id,
+        kind: item.kind,
+        status: item.status,
+        label: item.label,
+        detail: item.detail,
+        projectRoot: item.project_root,
+        sessionId: item.session_id,
+        startedAt: item.started_at_ms,
+        updatedAt: item.updated_at_ms,
+      });
+    }
+    const history = [...byId.values()].sort((left, right) => right.updatedAt - left.updatedAt).slice(0, MAX_OPERATION_HISTORY);
+    persistOperationHistory(history);
+    return {
+      operation: history[0] ?? state.operation,
+      operationHistory: history,
+      operationHistoryNextCursor: nextCursor ?? null,
+    };
+  }),
 });
 
-export const createToolSlice: Slice<ToolSlice> = (set, get) => ({
+export const createToolSlice: Slice<ToolSlice> = (set) => ({
   toolCards: {},
   addToolCard: (toolId, name, input, timestampMs) => {
     const id = `tool-${toolId}`;
@@ -690,20 +855,76 @@ export const createProjectSlice: Slice<ProjectSlice> = (set) => ({
   sessionPrompts: {},
   modelsHealth: {},
   modelsHealthChecking: false,
+  providerBalancesChecking: false,
+  providerBalancesFetchedAt: null,
   projects: [],
-  setFileTree: (fileTreeRoot, fileTree) => set({ fileTreeRoot, fileTree }),
+  setFileTree: (fileTreeRoot, fileTree) => set((state) => ({
+    fileTreeRoot, fileTree,
+    ...(fileTreeRoot !== state.fileTreeRoot
+      ? {
+        projectInfo: null,
+        pendingCommit: null,
+        providerBalancesChecking: false,
+        providerBalancesFetchedAt: null,
+      }
+      : {}),
+  })),
+  mergeFileTree: (root, entries) => set((state) => {
+    if (state.fileTreeRoot !== root) return state;
+    const byPath = new Map(state.fileTree.map((entry) => [entry.path, entry]));
+    for (const entry of entries) byPath.set(entry.path, entry);
+    return { fileTree: [...byPath.values()] };
+  }),
   beginInsightRefresh: () => set({ insightRefreshing: true }),
-  setProjectInfo: (projectInfo) => set({ projectInfo: sanitizeProjectInfo(projectInfo), insightRefreshing: false }),
+  setProjectInfo: (projectInfo) => set((state) => {
+    if (state.fileTreeRoot && state.fileTreeRoot !== projectInfo.cwd) return state;
+    const sanitized = sanitizeProjectInfo(projectInfo);
+    const balances = Array.isArray((sanitized as ProjectInfo).provider_balances)
+      ? (sanitized as ProjectInfo).provider_balances
+      : [];
+    return {
+      projectInfo: sanitized,
+      insightRefreshing: false,
+      ...(balances.length === 0
+        ? { providerBalancesChecking: false, providerBalancesFetchedAt: null }
+        : {}),
+      ...(projectInfo.git?.state !== "ready" || projectInfo.git.source !== state.projectInfo?.git?.source
+        ? { pendingCommit: null } : {}),
+    };
+  }),
+  setToolSchema: (name, schema) => set((state) => state.projectInfo
+    ? { projectInfo: {
+      ...state.projectInfo,
+      tools: state.projectInfo.tools.map((tool) => tool.name === name
+        ? { ...tool, input_schema: schema, schema_loaded: true }
+        : tool),
+    } }
+    : {}),
   beginModelsHealthCheck: () => set({ modelsHealthChecking: true, modelsHealth: {} }),
   setModelsHealth: (results) => set(() => {
     const modelsHealth: Record<string, ModelHealthEntry> = {};
     for (const r of results) modelsHealth[r.name] = r;
     return { modelsHealth, modelsHealthChecking: false };
   }),
+  beginProviderBalanceCheck: () => set({ providerBalancesChecking: true }),
+  setProviderBalances: (balances, fetchedAt) => set((state) => state.projectInfo
+    ? {
+      projectInfo: { ...state.projectInfo, provider_balances: balances },
+      providerBalancesChecking: false,
+      providerBalancesFetchedAt: fetchedAt,
+    }
+    : { providerBalancesChecking: false, providerBalancesFetchedAt: fetchedAt }),
   setSessionPrompts: (sessionId, prompts) => set((state) => ({
     sessionPrompts: { ...state.sessionPrompts, [sessionId]: prompts },
   })),
-  setProjects: (projects) => set({ projects }),
+  setProjects: (projects) => set(state => {
+    // A migration keeps the path but replaces the disk behind the file tree and Git pane.
+    const current = (p: RegisteredProject) => p.path === state.fileTreeRoot;
+    const mode = state.projects.find(current)?.mode;
+    return mode && mode !== projects.find(current)?.mode
+      ? { projects, fileTree: [], projectInfo: null, pendingCommit: null }
+      : { projects };
+  }),
 });
 
 export const createDialogSlice: Slice<DialogSlice> = (set) => ({
@@ -790,20 +1011,22 @@ export const createBreathSlice: Slice<BreathSlice> = (set) => ({
 });
 
 export const createUiSlice: Slice<UiSlice> = (set) => ({
-  leftRailCollapsed: false,
-  insightCollapsed: false,
+  leftRailCollapsed: typeof window !== "undefined" && window.innerWidth <= 760,
+  insightCollapsed: true,
   permissionMode: "auto",
   locatedMessageId: null,
   xrayBudget: null,
-  toolsHidden: false,
+  toolsHidden: true,
   showApiLog: false,
   showVmScreen: false,
+  vmScreenError: null,
   showGovernance: false,
   showVideoStudio: false,
   setXrayBudget: (event) => set({ xrayBudget: event }),
   setToolsHidden: (toolsHidden) => set({ toolsHidden }),
   setShowApiLog: (showApiLog) => set({ showApiLog }),
   setShowVmScreen: (showVmScreen) => set({ showVmScreen }),
+  setVmScreenError: (vmScreenError) => set({ vmScreenError }),
   setShowGovernance: (showGovernance) => set({ showGovernance }),
   setShowVideoStudio: (showVideoStudio) => set({ showVideoStudio }),
   setLeftRailCollapsed: (leftRailCollapsed) => set({ leftRailCollapsed }),

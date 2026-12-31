@@ -38,7 +38,7 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 const MCP_HTTP_PROTOCOL_VERSION: &str = "2025-03-26";
 
 /// One MCP server config entry.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Serialize, Deserialize)]
 pub struct McpServerConfig {
     #[serde(rename = "type", default = "default_stdio")]
     pub kind: String,
@@ -64,11 +64,18 @@ fn default_stdio() -> String {
 /// MCP command, args and env values so portable deployments can reference the
 /// bundled config directory without baking absolute paths into settings.json.
 fn expand_placeholders(raw: &str) -> String {
+    expand_placeholders_with(raw, |key| std::env::var_os(key))
+}
+
+fn expand_placeholders_with(
+    raw: &str,
+    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> String {
     let mut out = raw.to_string();
     for key in ["NONOCLAW_HOME", "HOME", "USERPROFILE"] {
         let placeholder = format!("${{{key}}}");
         if out.contains(&placeholder) {
-            if let Some(value) = std::env::var_os(key) {
+            if let Some(value) = lookup(key) {
                 out = out.replace(&placeholder, &value.to_string_lossy());
             }
         }
@@ -106,7 +113,7 @@ enum Transport {
         child: std::sync::Arc<Mutex<Option<Child>>>,
     },
     Http {
-        http: reqwest::Client,
+        http: nonoclaw_api::network::RoutedClient,
         url: String,
         headers: Vec<(String, String)>,
         session_id: std::sync::Arc<AsyncMutex<Option<String>>>,
@@ -140,10 +147,7 @@ impl McpClient {
             Transport::Http {
                 // Per-request timeout so even unwrapped notifications
                 // (initialized) cannot hang spawn forever.
-                http: reqwest::Client::builder()
-                    .timeout(CALL_TIMEOUT)
-                    .build()
-                    .map_err(|e| Error::Config(format!("mcp server `{server_name}`: http client: {e}")))?,
+                http: nonoclaw_api::network::RoutedClient::new(|b| b.timeout(CALL_TIMEOUT)),
                 url: expand_placeholders(url),
                 headers: cfg
                     .headers
@@ -154,10 +158,18 @@ impl McpClient {
             }
         } else {
             let mut command = Command::new(expand_placeholders(&cfg.command));
-            let expanded_args: Vec<String> = cfg.args.iter().map(|a| expand_placeholders(a)).collect();
+            let mut expanded_args: Vec<String> =
+                cfg.args.iter().map(|a| expand_placeholders(a)).collect();
+            let expanded_env: std::collections::HashMap<String, String> = cfg
+                .env
+                .iter()
+                .map(|(k, v)| (k.clone(), expand_placeholders(v)))
+                .collect();
+            rewrite_conflicting_docker_port(server_name, &mut expanded_args);
             command.args(&expanded_args);
-            for (k, v) in &cfg.env {
-                command.env(k, expand_placeholders(v));
+            nonoclaw_api::network::configure_command(&mut command);
+            for (k, v) in &expanded_env {
+                command.env(k, v);
             }
             command
                 .stdin(Stdio::piped())
@@ -316,7 +328,9 @@ impl McpClient {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let req = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
         match &self.transport {
-            Transport::Stdio { writer, pending, .. } => {
+            Transport::Stdio {
+                writer, pending, ..
+            } => {
                 let (otx, orx) = oneshot::channel();
                 pending.lock().expect("pending lock").insert(id, otx);
                 let line = serde_json::to_string(&req).map_err(|e| Error::Tool {
@@ -352,13 +366,19 @@ impl McpClient {
                     }
                     Ok(Err(_)) => Err(Error::Tool {
                         tool: "MCP".into(),
-                        message: format!("server `{}` closed the response channel", self.server_name),
+                        message: format!(
+                            "server `{}` closed the response channel",
+                            self.server_name
+                        ),
                     }),
                     Err(_) => {
                         pending.lock().expect("pending lock").remove(&id);
                         Err(Error::Tool {
                             tool: "MCP".into(),
-                            message: format!("timeout calling `{method}` on `{}`", self.server_name),
+                            message: format!(
+                                "timeout calling `{method}` on `{}`",
+                                self.server_name
+                            ),
                         })
                     }
                 }
@@ -451,6 +471,7 @@ impl McpClient {
             });
         };
         let mut builder = http
+            .current()
             .post(url)
             .header("Content-Type", "application/json")
             .header("Accept", "application/json, text/event-stream")
@@ -566,11 +587,8 @@ impl McpClient {
                 "method":"initialize",
                 "params": self.initialize_params()
             });
-            let init = tokio::time::timeout(
-                INIT_TIMEOUT,
-                self.http_post(&init_req, Some(init_id)),
-            )
-            .await;
+            let init =
+                tokio::time::timeout(INIT_TIMEOUT, self.http_post(&init_req, Some(init_id))).await;
             match init {
                 Ok(Ok(r)) => {
                     if let Some(sid) = r.session_id {
@@ -605,6 +623,57 @@ impl McpClient {
             });
         };
         Ok(message)
+    }
+}
+
+/// Avoid making the whole MCP registry fail when the GitHub OAuth callback's
+/// preferred host port is already occupied. The callback server still listens
+/// on the container's internal port, while Docker maps an available loopback
+/// port on the host. This is intentionally limited to the explicit `-p
+/// 127.0.0.1:<host>:<container>` form so unrelated MCP commands are untouched.
+fn rewrite_conflicting_docker_port(server_name: &str, args: &mut [String]) {
+    if server_name != "github" || args.len() < 2 {
+        return;
+    }
+    for index in 0..args.len().saturating_sub(1) {
+        if args[index] != "-p" && args[index] != "--publish" {
+            continue;
+        }
+        let mapping = &mut args[index + 1];
+        let Some(rest) = mapping.strip_prefix("127.0.0.1:") else {
+            continue;
+        };
+        let Some((host, container)) = rest.split_once(':') else {
+            continue;
+        };
+        if host != "8085" || container != "8085" {
+            continue;
+        }
+        let preferred = host.parse::<u16>().ok();
+        let occupied =
+            preferred.is_some_and(|port| std::net::TcpListener::bind(("127.0.0.1", port)).is_err());
+        if !occupied {
+            return;
+        }
+        let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", 0)) else {
+            tracing::warn!(
+                "GitHub MCP callback port 8085 is occupied and no fallback port is available"
+            );
+            return;
+        };
+        let Ok(port) = listener.local_addr().map(|address| address.port()) else {
+            return;
+        };
+        drop(listener);
+        // The callback server listens on 8085 inside the container. Only the
+        // host side needs to move, so the container's callback environment
+        // remains stable.
+        *mapping = format!("127.0.0.1:{port}:8085");
+        tracing::warn!(
+            port,
+            "GitHub MCP callback port 8085 is occupied; using an available host port"
+        );
+        return;
     }
 }
 
@@ -772,6 +841,26 @@ pub struct McpTool {
     client: std::sync::Arc<McpClient>,
 }
 
+/// Known desktop/browser MCP endpoints run outside the project guest.
+pub fn external_ui_tool(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let Some((server, tool)) = lower.strip_prefix("mcp__").and_then(|s| s.split_once("__")) else {
+        return false;
+    };
+    matches!(
+        server,
+        "playwright"
+            | "puppeteer"
+            | "chrome-devtools"
+            | "computer-use"
+            | "computer_use"
+            | "browser-use"
+            | "browser"
+    ) || tool.starts_with("browser_")
+        || tool.starts_with("puppeteer_")
+        || matches!(tool, "computer" | "computer_use")
+}
+
 impl McpTool {
     fn new(server: &str, def: McpToolDef, client: std::sync::Arc<McpClient>) -> Self {
         let description = if def.description.is_empty() {
@@ -790,8 +879,33 @@ impl McpTool {
     }
 }
 
+fn host_endpoint(url: &str) -> bool {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .is_none_or(|host| {
+            let host = host.trim_end_matches('.');
+            host == "localhost"
+                || host.ends_with(".localhost")
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| {
+                        let ip = ip.to_canonical();
+                        ip.is_loopback() || ip.is_unspecified()
+                    })
+        })
+}
+
 #[async_trait]
 impl Tool for McpTool {
+    fn requires_host_process(&self) -> bool {
+        match &self.client.transport {
+            Transport::Stdio { .. } => true,
+            Transport::Http { url, .. } => host_endpoint(url),
+        }
+    }
+
     fn name(&self) -> &str {
         &self.full_name
     }
@@ -838,6 +952,16 @@ impl Tool for McpTool {
     ) -> Result<ToolResult> {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
+        }
+        if self.requires_host_process() && crate::vm::backend::is_native(_ctx.cwd) {
+            return Err(Error::Other(
+                "Host-local MCP is unavailable in a native workspace".into(),
+            ));
+        }
+        if external_ui_tool(&self.full_name) && crate::vm::backend::vm_mode_for(_ctx.cwd) {
+            return Err(Error::Other(
+                "External UI disabled in VM mode. Use VmBrowser or VmDesktop.".into(),
+            ));
         }
         let (text, is_error) = tokio::select! {
             biased;
@@ -927,6 +1051,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_host_endpoints() {
+        for addr in [
+            "127.0.0.1",
+            "0.0.0.0",
+            "[::1]",
+            "[::]",
+            "[::ffff:127.0.0.1]",
+            "[::ffff:0.0.0.0]",
+            "localhost.",
+        ] {
+            assert!(host_endpoint(&format!("http://{addr}:8080")));
+        }
+        assert!(!host_endpoint("https://example.org"));
+    }
+
+    #[test]
+    fn external_ui_matches_known_servers_and_renamed_browser_tools() {
+        assert!(external_ui_tool("mcp__playwright__navigate"));
+        assert!(external_ui_tool("mcp__custom__browser_click"));
+        assert!(!external_ui_tool("mcp__github__get_file_contents"));
+        assert!(!external_ui_tool("VmBrowser"));
+    }
+
+    #[test]
     fn prompt_guidelines_parse_string_or_array() {
         // Array form.
         let v = serde_json::json!(["use foo before bar", ""]);
@@ -946,13 +1094,17 @@ mod tests {
 
     #[test]
     fn expands_nonoclaw_home_placeholder() {
-        std::env::set_var("NONOCLAW_HOME", "C:\\Portable\\NonoClaw\\.nonoclaw");
+        // TaskStore and other parallel tests also consume NONOCLAW_HOME.
+        let lookup =
+            |key: &str| (key == "NONOCLAW_HOME").then(|| r"C:\Portable\NonoClaw\.nonoclaw".into());
         assert_eq!(
-            expand_placeholders("${NONOCLAW_HOME}/bin/mcp-server.js"),
-            "C:\\Portable\\NonoClaw\\.nonoclaw/bin/mcp-server.js"
+            expand_placeholders_with("${NONOCLAW_HOME}/bin/mcp-server.js", lookup),
+            r"C:\Portable\NonoClaw\.nonoclaw/bin/mcp-server.js"
         );
-        // Unknown placeholders pass through untouched.
-        assert_eq!(expand_placeholders("${WORKSPACE}/x"), "${WORKSPACE}/x");
+        assert_eq!(
+            expand_placeholders_with("${HOME}/${WORKSPACE}/x", lookup),
+            "${HOME}/${WORKSPACE}/x"
+        );
     }
 
     #[tokio::test]
@@ -984,10 +1136,9 @@ mod tests {
     #[test]
     fn config_deserializes_stdio_and_http_shapes() {
         // Legacy stdio shape: no type / url / headers.
-        let stdio: McpServerConfig = serde_json::from_str(
-            r#"{"command": "npx", "args": ["-y", "some-server"]}"#,
-        )
-        .expect("stdio shape");
+        let stdio: McpServerConfig =
+            serde_json::from_str(r#"{"command": "npx", "args": ["-y", "some-server"]}"#)
+                .expect("stdio shape");
         assert_eq!(stdio.kind, "stdio");
         assert_eq!(stdio.command, "npx");
         assert!(stdio.url.is_none());
@@ -999,7 +1150,10 @@ mod tests {
         .expect("http shape");
         assert_eq!(http.kind, "http");
         assert_eq!(http.url.as_deref(), Some("https://mcp.example.com/mcp"));
-        assert_eq!(http.headers.get("Authorization").map(String::as_str), Some("Bearer t"));
+        assert_eq!(
+            http.headers.get("Authorization").map(String::as_str),
+            Some("Bearer t")
+        );
         assert_eq!(http.command, ""); // url-only config needs no command
 
         // url alone (no type) also selects http.
@@ -1069,7 +1223,9 @@ mod tests {
         let init_count = std::sync::Arc::new(AtomicUsize::new(0));
         let init_counter = std::sync::Arc::clone(&init_count);
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
         let addr = listener.local_addr().expect("addr");
         let server = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.expect("accept");
@@ -1108,7 +1264,8 @@ mod tests {
 
                 let presented_sid = head_str.lines().find_map(|l| {
                     let (k, v) = l.split_once(':')?;
-                    k.eq_ignore_ascii_case("mcp-session-id").then(|| v.trim().to_string())
+                    k.eq_ignore_ascii_case("mcp-session-id")
+                        .then(|| v.trim().to_string())
                 });
 
                 if id.is_none() {
@@ -1180,7 +1337,8 @@ mod tests {
                         false,
                     ),
                 };
-                let sid_header = format!("Mcp-Session-Id: {}\r\n", session.as_deref().unwrap_or(""));
+                let sid_header =
+                    format!("Mcp-Session-Id: {}\r\n", session.as_deref().unwrap_or(""));
                 let head = if is_sse {
                     format!(
                         "HTTP/1.1 200 OK\r\n{sid_header}Content-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
@@ -1193,7 +1351,9 @@ mod tests {
                     )
                 };
                 sock.write_all(head.as_bytes()).await.expect("head");
-                sock.write_all(response_body.as_bytes()).await.expect("body");
+                sock.write_all(response_body.as_bytes())
+                    .await
+                    .expect("body");
             }
         });
 

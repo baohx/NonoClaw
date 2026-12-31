@@ -68,6 +68,58 @@ check(assistantCell !== undefined && assistantCell.assistantMetrics !== undefine
 check(assistantCell!.assistantMetrics!.firstTokenTime === now + 900, "TTFT anchor uses first streaming event");
 check(assistantCell!.timeSeconds !== null, "assistant duration measured from step start to completion");
 
+// A bounded live trace can retain the request start while evicting its close
+// event. The persisted assistant message still records a trustworthy commit
+// timestamp, so it should close the visible row without inventing a start.
+const startOnlyEntries: TraceEntry[] = [
+  { id: "so1", runId: "start-only", sessionId: "s", sequence: 1, timestampMs: now + 100, kind: "model_request_started", summary: "req", details: { turn: 1, provider: "anthropic" }, category: "model", status: "active" },
+  { id: "so2", runId: "start-only", sessionId: "s", sequence: 2, timestampMs: now + 200, kind: "model_resolved", summary: "model", details: { requested_model: "alias", actual_model: "resolved-model", provider: "anthropic", turn: 1 }, category: "model", status: "success" },
+];
+const startOnlyLayout = buildLedgerLayout({
+  messages: [
+    { id: "sou", role: "user", content: "prompt", timestamp: now },
+    { id: "soa", role: "assistant", content: "answer", timestamp: now + 1_100, streaming: false },
+  ],
+  traceEntries: startOnlyEntries,
+  subagentRunsById: {},
+});
+const startOnlyAssistant = startOnlyLayout.turns[0].cells.find((cell) => cell.kind === "assistant");
+check(startOnlyAssistant?.startedAt === now + 100, "start-only trace preserves the request start");
+check(startOnlyAssistant?.endedAt === now + 1_100, "persisted assistant timestamp closes a start-only trace window");
+check(startOnlyAssistant?.timeSeconds === 1, "start-only trace duration uses the observed message commit time");
+check(startOnlyLayout.turns[0].request?.model === "resolved-model", "model provenance uses actual_model from the trace event");
+
+const terminalOnlyLayout = buildLedgerLayout({
+  messages: [
+    { id: "tou", role: "user", content: "prompt", timestamp: now },
+    { id: "toa", role: "assistant", content: "answer", timestamp: now + 900, streaming: false },
+  ],
+  traceEntries: [
+    { id: "to1", runId: "terminal-only", sessionId: "s", sequence: 1, timestampMs: now + 100, kind: "model_request_started", summary: "req", details: { turn: 1 }, category: "model", status: "active" },
+    { id: "to2", runId: "terminal-only", sessionId: "s", sequence: 2, timestampMs: now + 1_000, kind: "done", summary: "done", details: {}, category: "lifecycle", status: "success" },
+  ],
+  subagentRunsById: {},
+});
+const terminalOnlyAssistant = terminalOnlyLayout.turns[0].cells.find((cell) => cell.kind === "assistant");
+check(terminalOnlyAssistant?.endedAt === now + 1_000, "done closes a model window when stream completion is absent");
+check(terminalOnlyAssistant?.timeSeconds === 0.9, "done-derived duration uses its terminal timestamp");
+
+const toolBoundaryLayout = buildLedgerLayout({
+  messages: [
+    { id: "tbu", role: "user", content: "run tool", timestamp: now },
+    { id: "tba", role: "assistant", content: "", timestamp: now + 100, streaming: false },
+    { id: "tool-tb", role: "tool", toolName: "Read", toolOk: true, content: "ok", timestamp: now + 2_000 },
+  ],
+  traceEntries: [
+    { id: "tb1", runId: "tool-boundary", sessionId: "s", sequence: 1, timestampMs: now + 1_000, kind: "tool_execution_started", summary: "start", details: { tool_use_id: "tb", tool_name: "Read" }, category: "tool", status: "active" },
+    { id: "tb2", runId: "tool-boundary", sessionId: "s", sequence: 2, timestampMs: now + 2_500, kind: "tool_execution_finished", summary: "finish", details: { tool_use_id: "tb", tool_name: "Read", status: "succeeded", elapsed_ms: 1_000 }, category: "tool", status: "success" },
+  ],
+  subagentRunsById: {},
+});
+const boundaryTool = toolBoundaryLayout.turns[0].cells.find((cell) => cell.kind === "tool");
+check(boundaryTool?.startedAt === now + 1_000 && boundaryTool?.endedAt === now + 2_500, "tool row keeps both execution event endpoints");
+check(boundaryTool?.timeSeconds === 1.5, "tool duration agrees with its displayed event interval");
+
 // ── multi-engine-turn ledger turn: assistant→tool→assistant in ONE turn ──
 // Regression: pairing by ledger-turn index mapped every assistant message to
 // trace turn n+1, so the second step of a turn got the first step's timing

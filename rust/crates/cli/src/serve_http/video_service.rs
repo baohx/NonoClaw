@@ -19,6 +19,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::Mutex;
+use tokio::io::AsyncWriteExt;
 
 use super::connection::AppState;
 use super::http_error::json_response;
@@ -30,8 +31,7 @@ const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_TASK_IMAGES: usize = 30;
 const ARK_TIMEOUT: Duration = Duration::from_secs(20);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
-/// Account-level Ark concurrency (console: 并发数 3).
-pub(super) const MAX_CONCURRENT_TASKS: usize = 3;
+const MAX_VIDEO_BYTES: u64 = 512 * 1024 * 1024;
 /// Account-level Ark rate limit (console: RPM 180).
 const RPM_LIMIT: u64 = 180;
 
@@ -151,6 +151,38 @@ fn append_ledger(cwd: &std::path::Path, task: &VideoTask) -> std::io::Result<()>
     writeln!(file, "{line}")
 }
 
+/// Permanently remove a task from the local ledger.
+///
+/// Deletion is intentionally a compact rewrite instead of a cancelled
+/// tombstone. This keeps removed tasks out of future listings and releases
+/// their embedded image data as well as their local video file.
+fn remove_ledger_task(cwd: &std::path::Path, task_id: &str) -> std::io::Result<bool> {
+    let path = ledger_path(cwd);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Ok(false);
+    };
+    let mut kept = Vec::new();
+    let mut removed = false;
+    for line in text.lines() {
+        match serde_json::from_str::<VideoTask>(line) {
+            Ok(task) if task.id == task_id => removed = true,
+            _ => kept.push(line),
+        }
+    }
+    if !removed {
+        return Ok(false);
+    }
+    let tmp = path.with_extension("jsonl.tmp");
+    let body = if kept.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", kept.join("\n"))
+    };
+    std::fs::write(&tmp, body)?;
+    std::fs::rename(tmp, path)?;
+    Ok(true)
+}
+
 /// Read the ledger, collapsing to the latest entry per local id.
 fn read_ledger(cwd: &std::path::Path) -> Vec<VideoTask> {
     let Ok(text) = std::fs::read_to_string(ledger_path(cwd)) else {
@@ -194,7 +226,7 @@ pub(super) async fn models_handler(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if !state.authorized_with_headers(&headers, params.get("token").map(String::as_str)) {
+    if !state.control_authorized(&headers, params.get("token").map(String::as_str)) {
         return video_error(StatusCode::UNAUTHORIZED, "invalid or missing auth token");
     }
     let profiles = state.project().config().video_models();
@@ -253,7 +285,7 @@ pub(super) async fn create_handler(
     Query(params): Query<HashMap<String, String>>,
     mut multipart: Multipart,
 ) -> Response {
-    if !state.authorized_with_headers(&headers, params.get("token").map(String::as_str)) {
+    if !state.control_authorized(&headers, params.get("token").map(String::as_str)) {
         return video_error(StatusCode::UNAUTHORIZED, "invalid or missing auth token");
     }
     let project = state.project();
@@ -539,7 +571,7 @@ async fn run_task(state: Arc<AppState>, mut task: VideoTask) {
     );
     loop {
         tokio::time::sleep(Duration::from_secs(5)).await;
-        let response = client
+        let response = reqwest_client()
             .get(&query_url)
             .header("Authorization", format!("Bearer {}", profile.api_key))
             .timeout(ARK_TIMEOUT)
@@ -574,7 +606,7 @@ async fn run_task(state: Arc<AppState>, mut task: VideoTask) {
                     .and_then(|u| u.as_str())
                     .map(str::to_string);
                 if let Some(url) = url {
-                    task.file = persist_mp4(&state, &cwd, &task.id, &url, &client).await;
+                    task.file = persist_mp4(&state, &cwd, &task.id, &url, &reqwest_client()).await;
                 }
                 let _ = append_ledger(&cwd, &task);
                 return;
@@ -627,6 +659,7 @@ async fn persist_mp4(
     url: &str,
     client: &reqwest::Client,
 ) -> Option<String> {
+    let parsed = validate_video_download_url(url).await.ok()?;
     let dir = video_dir(cwd);
     if std::fs::create_dir_all(&dir).is_err() {
         return None;
@@ -634,7 +667,12 @@ async fn persist_mp4(
     let file_name = format!("{local_id}.mp4");
     let target = dir.join(&file_name);
     for _ in 0..3 {
-        let Ok(response) = client.get(url).timeout(DOWNLOAD_TIMEOUT).send().await else {
+        let Ok(mut response) = client
+            .get(parsed.clone())
+            .timeout(DOWNLOAD_TIMEOUT)
+            .send()
+            .await
+        else {
             tokio::time::sleep(Duration::from_secs(3)).await;
             continue;
         };
@@ -642,20 +680,106 @@ async fn persist_mp4(
             tokio::time::sleep(Duration::from_secs(3)).await;
             continue;
         }
-        let Ok(bytes) = response.bytes().await else {
+        if response
+            .content_length()
+            .is_some_and(|size| size > MAX_VIDEO_BYTES)
+        {
+            return None;
+        }
+        let Ok(mut file) = tokio::fs::File::create(&target).await else {
+            return None;
+        };
+        let mut total = 0_u64;
+        let mut failed = false;
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    total = total.saturating_add(chunk.len() as u64);
+                    if total > MAX_VIDEO_BYTES || file.write_all(&chunk).await.is_err() {
+                        failed = true;
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    failed = true;
+                    break;
+                }
+            }
+        }
+        if failed || file.flush().await.is_err() {
+            let _ = tokio::fs::remove_file(&target).await;
             tokio::time::sleep(Duration::from_secs(3)).await;
             continue;
-        };
-        if std::fs::write(&target, &bytes).is_ok() {
-            let _ = state; // reserved for future quota notifications
-            return Some(file_name);
         }
+        let _ = state; // reserved for future quota notifications
+        return Some(file_name);
     }
     None
 }
 
-fn reqwest_client() -> reqwest::Client {
-    reqwest::Client::builder().build().unwrap_or_default()
+/// Provider responses are untrusted input. Only HTTPS URLs on the provider's
+/// object-storage domains are accepted, redirects are disabled on the download
+/// client, and private IP literals or DNS targets are rejected before any
+/// connection.
+async fn validate_video_download_url(raw: &str) -> Result<reqwest::Url, &'static str> {
+    let url = reqwest::Url::parse(raw).map_err(|_| "invalid video URL")?;
+    if url.scheme() != "https" {
+        return Err("video URL must use HTTPS");
+    }
+    let host = url.host_str().ok_or("video URL has no host")?;
+    let host_lower = host.to_ascii_lowercase();
+    let approved = ["volces.com", "volcengine.com", "byteplus.com"]
+        .iter()
+        .any(|suffix| host_lower == *suffix || host_lower.ends_with(&format!(".{suffix}")));
+    if !approved {
+        return Err("video URL host is not an approved provider domain");
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if is_private_download_ip(ip) {
+            return Err("video URL points to a private address");
+        }
+    } else {
+        let port = url.port_or_known_default().ok_or("video URL has no port")?;
+        let addresses = tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|_| "video URL DNS lookup failed")?;
+        let mut found = false;
+        for address in addresses {
+            found = true;
+            if is_private_download_ip(address.ip()) {
+                return Err("video URL resolves to a private address");
+            }
+        }
+        if !found {
+            return Err("video URL DNS lookup returned no addresses");
+        }
+    }
+    Ok(url)
+}
+
+fn is_private_download_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) => {
+            ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified()
+        }
+        std::net::IpAddr::V6(ip) => {
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || (ip.segments()[0] & 0xfe00) == 0xfc00
+                || (ip.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn reqwest_client() -> Arc<reqwest::Client> {
+    static HTTP: std::sync::LazyLock<nonoclaw_api::network::RoutedClient> =
+        std::sync::LazyLock::new(|| {
+            nonoclaw_api::network::RoutedClient::new(|b| {
+                b.redirect(reqwest::redirect::Policy::none())
+            })
+        });
+    HTTP.current()
 }
 
 /// GET /api/video/tasks — ledger view; refreshes in-flight remote statuses.
@@ -664,7 +788,7 @@ pub(super) async fn list_handler(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    if !state.authorized_with_headers(&headers, params.get("token").map(String::as_str)) {
+    if !state.control_authorized(&headers, params.get("token").map(String::as_str)) {
         return video_error(StatusCode::UNAUTHORIZED, "invalid or missing auth token");
     }
     let cwd = state.project().cwd().to_path_buf();
@@ -691,7 +815,7 @@ pub(super) async fn get_handler(
     Query(params): Query<HashMap<String, String>>,
     Path(task_id): Path<String>,
 ) -> Response {
-    if !state.authorized_with_headers(&headers, params.get("token").map(String::as_str)) {
+    if !state.control_authorized(&headers, params.get("token").map(String::as_str)) {
         return video_error(StatusCode::UNAUTHORIZED, "invalid or missing auth token");
     }
     let cwd = state.project().cwd().to_path_buf();
@@ -774,37 +898,38 @@ async fn refresh_remote(state: &Arc<AppState>, cwd: &std::path::Path, task: &mut
     }
 }
 
-/// DELETE /api/video/tasks/:id — queued tasks are dequeued (real cancel);
-/// terminal tasks delete ledger tail entry + local file. Running remote
-/// tasks cannot be cancelled (Ark rejects); we keep the local record.
+/// DELETE /api/video/tasks/:id — permanently removes queued and terminal
+/// tasks from the local ledger and deletes their local file. Running remote
+/// tasks cannot be cancelled (Ark rejects), so those remain protected.
 pub(super) async fn delete_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
     Path(task_id): Path<String>,
 ) -> Response {
-    if !state.authorized_with_headers(&headers, params.get("token").map(String::as_str)) {
+    if !state.control_authorized(&headers, params.get("token").map(String::as_str)) {
         return video_error(StatusCode::UNAUTHORIZED, "invalid or missing auth token");
     }
     let cwd = state.project().cwd().to_path_buf();
-    let Some(mut task) = read_ledger(&cwd)
+    let Some(task) = read_ledger(&cwd)
         .into_iter()
         .find(|task| task.id == task_id)
     else {
         return video_error(StatusCode::NOT_FOUND, "unknown task");
     };
-    if task.status == "queued" || task.remote_id.is_none() {
-        if state.video_queue.dequeue(&task_id) || task.status == "queued" {
-            task.status = "cancelled".into();
-            task.updated_at = now_secs();
-            if let Err(error) = append_ledger(&cwd, &task) {
-                return video_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("ledger write failed: {error}"),
-                );
-            }
-            return json_response(StatusCode::OK, &json!({ "cancelled": task_id }));
+    if (task.status == "queued" || task.remote_id.is_none())
+        && (state.video_queue.dequeue(&task_id) || task.status == "queued")
+    {
+        if let Err(error) = remove_ledger_task(&cwd, &task_id) {
+            return video_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("ledger delete failed: {error}"),
+            );
         }
+        if let Some(file) = task.file {
+            let _ = std::fs::remove_file(video_dir(&cwd).join(file));
+        }
+        return json_response(StatusCode::OK, &json!({ "deleted": task_id }));
     }
     if task.status == "succeeded" || task.status == "failed" || task.status == "cancelled" {
         if let Some(file) = task.file.clone() {
@@ -826,14 +951,10 @@ pub(super) async fn delete_handler(
                     .await;
             }
         }
-        // Tombstone: keep the id known so duplicate deletes 404 cleanly.
-        task.status = "cancelled".into();
-        task.file = None;
-        task.updated_at = now_secs();
-        if let Err(error) = append_ledger(&cwd, &task) {
+        if let Err(error) = remove_ledger_task(&cwd, &task_id) {
             return video_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("ledger write failed: {error}"),
+                &format!("ledger delete failed: {error}"),
             );
         }
         return json_response(StatusCode::OK, &json!({ "deleted": task_id }));
@@ -933,7 +1054,7 @@ pub(super) async fn enhance_handler(
     Query(params): Query<HashMap<String, String>>,
     Json(body): Json<EnhanceParams>,
 ) -> Response {
-    if !state.authorized_with_headers(&headers, params.get("token").map(String::as_str)) {
+    if !state.control_authorized(&headers, params.get("token").map(String::as_str)) {
         return video_error(StatusCode::UNAUTHORIZED, "invalid or missing auth token");
     }
     let action = body.action.as_deref().unwrap_or("enhance");

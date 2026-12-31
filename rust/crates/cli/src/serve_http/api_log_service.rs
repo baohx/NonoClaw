@@ -88,12 +88,7 @@ pub struct ContentQuery {
 
 struct OpenLogDirectory {
     display_path: PathBuf,
-    access_path: PathBuf,
-    /// On Linux, `access_path` is the `/proc/self/fd/N` alias for `handle`
-    /// and is kept only for the fail-closed readability probe at open time.
-    /// On macOS there is no fd alias path, so listing is enumerated through
-    /// `fdopendir` into `entry_names` at open time instead. Either way the
-    /// retained descriptor anchors every per-file open via `openat`.
+    /// Retain the directory descriptor for subsequent openat calls.
     #[cfg(unix)]
     handle: std::fs::File,
     /// Restricted listing snapshot taken at open time (see
@@ -112,10 +107,9 @@ fn parse_log_file_name(file: &str) -> Option<(u64, String, &'static str)> {
         (stem, "request")
     } else if let Some(stem) = file.strip_suffix(".summary.json") {
         (stem, "summary")
-    } else if let Some(stem) = file.strip_suffix(".resp.sse") {
-        (stem, "resp")
     } else {
-        return None;
+        let stem = file.strip_suffix(".resp.sse")?;
+        (stem, "resp")
     };
     let (timestamp, trace) = stem.split_once('-')?;
     if timestamp.is_empty()
@@ -233,7 +227,6 @@ fn open_log_directory_sync(project_root: &FsPath) -> io::Result<OpenLogDirectory
         cap_entry_names(&mut entry_names);
         Ok(OpenLogDirectory {
             display_path: canonical_root.join(".nonoclaw/logs/api"),
-            access_path,
             entry_names,
             handle,
         })
@@ -248,7 +241,6 @@ fn open_log_directory_sync(project_root: &FsPath) -> io::Result<OpenLogDirectory
         cap_entry_names(&mut entry_names);
         let display_path = canonical_root.join(".nonoclaw/logs/api");
         Ok(OpenLogDirectory {
-            access_path: display_path.clone(),
             display_path,
             entry_names,
             handle,
@@ -356,7 +348,7 @@ async fn open_log_file(
         })
         .await
         .map_err(|error| io::Error::other(format!("raw-log open task failed: {error}")))??;
-        return Ok(tokio::fs::File::from_std(file));
+        Ok(tokio::fs::File::from_std(file))
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -669,6 +661,7 @@ mod tests {
         addr
     }
 
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn disabled_is_empty_then_enabled_lists_and_serves_known_logs() {
         let _lock = ENV_LOCK
@@ -745,6 +738,7 @@ mod tests {
         assert!(content["content"].as_str().unwrap().contains("hello"));
     }
 
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn rejects_path_traversal_symlinks_and_missing_files() {
         let _lock = ENV_LOCK

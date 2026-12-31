@@ -126,13 +126,7 @@ fn write_plan_artifact(
     md.push_str(&format!("# Plan: graph `{}`\n\n", def.name));
     md.push_str("## Objective\n\nDeclared nodes of this run.\n\n## Steps\n\n");
     for id in def.nodes.keys() {
-        let mark = if completed.contains(id) {
-            "[x]"
-        } else if aborted {
-            "[ ]"
-        } else {
-            "[ ]"
-        };
+        let mark = if completed.contains(id) { "[x]" } else { "[ ]" };
         md.push_str(&format!("- {mark} {id}\n"));
     }
     md.push_str("\n## Execution History\n\n");
@@ -278,7 +272,7 @@ pub async fn run_graph(
         }
         let results = futures::future::join_all(batch_results).await;
 
-        for (node_id, result) in frontier.iter().zip(results.into_iter()) {
+        for (node_id, result) in frontier.iter().zip(results) {
             let node = &def.nodes[node_id];
             let (output, next_nodes, node_aborted) = result?;
             steps += 1;
@@ -471,8 +465,8 @@ async fn execute_node(
                 let (text, _) = score_with_jev(&prompt, &[], state, node_id, def, opts).await?;
                 return Ok((text, node.next.ids(), false));
             }
-            let (output, chosen) = score_with_jev(&prompt, &branches, state, node_id, def, opts)
-                .await?;
+            let (output, chosen) =
+                score_with_jev(&prompt, &branches, state, node_id, def, opts).await?;
             Ok((output, vec![chosen], false))
         }
     }
@@ -593,7 +587,10 @@ async fn score_with_jev(
         // Annotation mode: no candidates to pick between — the judge's free
         // text IS the verdict.
         let answer = run_node_subagent(node, rendered_prompt, node_id, opts).await?;
-        return Ok((format!("judge-scored: {answer} (jev unavailable)"), String::new()));
+        return Ok((
+            format!("judge-scored: {answer} (jev unavailable)"),
+            String::new(),
+        ));
     }
     let mut decision_prompt = format!(
         "{rendered_prompt}\n\nYou are the scoring judge. Below are candidate outputs; \
@@ -607,23 +604,31 @@ async fn score_with_jev(
                 other => other.to_string(),
             })
             .unwrap_or_default();
-        decision_prompt.push_str(&format!("\n--- candidate {id} ---\n{}\n", truncate(&text, 2000)));
+        decision_prompt.push_str(&format!(
+            "\n--- candidate {id} ---\n{}\n",
+            truncate(&text, 2000)
+        ));
     }
     let answer = run_node_subagent(node, &decision_prompt, node_id, opts).await?;
     let chosen = normalize_branch(
-        answer.lines().rev().find_map(|l| {
-            let t = l.trim();
-            (!t.is_empty()).then_some(t)
-        }).unwrap_or_default(),
+        answer
+            .lines()
+            .rev()
+            .find_map(|l| {
+                let t = l.trim();
+                (!t.is_empty()).then_some(t)
+            })
+            .unwrap_or_default(),
         branches,
     )
     .ok_or_else(|| Error::Tool {
         tool: "graph".into(),
-        message: format!(
-            "score node '{node_id}': judge reply did not name any candidate id"
-        ),
+        message: format!("score node '{node_id}': judge reply did not name any candidate id"),
     })?;
-    Ok((format!("judge-scored: winner={chosen} (jev unavailable)"), chosen))
+    Ok((
+        format!("judge-scored: winner={chosen} (jev unavailable)"),
+        chosen,
+    ))
 }
 
 /// Render `{var}` references from shared state (inputs + completed outputs).
@@ -647,7 +652,7 @@ fn truncate(s: &str, max: usize) -> String {
         s.to_string()
     } else {
         let mut out: String = s.chars().take(max).collect();
-        out.push_str("…");
+        out.push('…');
         out
     }
 }
@@ -902,7 +907,8 @@ nodes:
         fn run_subagent<'a>(
             &'a self,
             request: SubagentRequest,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + 'a>> {
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + 'a>>
+        {
             Box::pin(async move {
                 // Agent nodes echo; the score node's judge reply names the pick.
                 if request.description.starts_with("graph:") {

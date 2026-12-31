@@ -726,6 +726,7 @@ mod tests {
     // Verifies the `docker exec` command construction and output capture using
     // a fake `docker` executable in PATH — no real container or daemon needed.
     #[cfg(unix)]
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn docker_environment_constructs_exec_command() {
         let _guard = PATH_LOCK.lock().unwrap();
@@ -791,6 +792,7 @@ mod tests {
     // Verifies `run_argv` (used by Grep/Glob) passes the argv vector straight
     // into `docker exec -w <workdir> <container> ...` with no shell mangling.
     #[cfg(unix)]
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn docker_run_argv_constructs_exec_command() {
         let _guard = PATH_LOCK.lock().unwrap();
@@ -816,7 +818,7 @@ mod tests {
             .unwrap();
 
         let old_path = std::env::var("PATH").unwrap_or_default();
-        std::env::set_var("PATH", &format!("{}:{}", dir.display(), old_path));
+        std::env::set_var("PATH", format!("{}:{}", dir.display(), old_path));
 
         let env = DockerEnvironment::new("test-container").with_workdir("/testbed");
         let out = env

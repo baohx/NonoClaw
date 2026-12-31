@@ -43,8 +43,8 @@ use super::protocol::history_page;
 #[cfg(test)]
 use super::protocol::WS_PROTOCOL_VERSION;
 use super::protocol::{
-    event_message, messages_loaded, safe_error, send_msg, send_msg_ok, synthetic_event_message,
-    terminal_fields, ClientMsg, ModelInfo, ServerMsg, SessionInfoWire,
+    event_message, messages_loaded, safe_error, send_msg, synthetic_event_message, terminal_fields,
+    ClientMsg, ModelInfo, ServerMsg, SessionInfoWire,
 };
 use crate::attachments;
 #[cfg(test)]
@@ -89,6 +89,7 @@ pub(super) enum WebSocketAuthKind {
 }
 
 pub(super) struct AppState {
+    pub(super) vm_lifecycle: super::vm_lifecycle::VmLifecycle,
     pub(super) registry: Arc<ToolRegistry>,
     pub(super) todos: Arc<TodoStore>,
     /// Atomically published cwd/config/skills/upload snapshot. Every operation
@@ -111,6 +112,11 @@ pub(super) struct AppState {
     pub(super) project_registry: ProjectRegistry,
     /// Session peer registration and revisioned broadcast owner.
     pub(super) session_hub: SessionHub,
+    /// Server-authoritative operation lifecycle records. The registry is
+    /// persisted under the NonoClaw data directory so reconnects and server
+    /// restarts can recover redacted history while project filters prevent
+    /// cross-project leakage.
+    pub(super) operation_registry: super::operation_registry::OperationRegistry,
     pub(super) pending_permissions: Arc<PermissionMap>,
     pub(super) pending_questions: Arc<QuestionMap>,
     /// Metadata for pending permission requests (for REST API inspection).
@@ -134,6 +140,11 @@ pub(super) struct AppState {
 }
 
 impl AppState {
+    #[cfg(test)]
+    pub(super) fn require_auth_for_test(&mut self) {
+        self.require_auth = true;
+    }
+
     pub(super) fn project(&self) -> Arc<super::project_context::ProjectContext> {
         self.projects.snapshot()
     }
@@ -161,10 +172,6 @@ impl AppState {
                 .is_some_and(|token| constant_time_token_eq(&self.auth_token, token))
             || cookie_token(headers, LOCAL_AUTH_COOKIE)
                 .is_some_and(|token| constant_time_token_eq(&self.local_ws_ticket, token))
-    }
-
-    pub(super) fn download_authorized(&self, supplied_token: Option<&str>) -> bool {
-        supplied_token.is_some_and(|token| constant_time_token_eq(&self.auth_token, token))
     }
 
     /// Authenticate a state-changing REST control endpoint. Unlike legacy
@@ -399,6 +406,7 @@ pub(super) fn upload_exploration_state(
     ));
     let project_service = Arc::new(ProjectService::new(Arc::clone(&registry), None));
     Arc::new(AppState {
+        vm_lifecycle: Default::default(),
         registry,
         todos,
         projects,
@@ -410,6 +418,7 @@ pub(super) fn upload_exploration_state(
         session_service: SessionService::new(),
         project_registry: ProjectRegistry::load_or_ephemeral(),
         session_hub: SessionHub::new(),
+        operation_registry: super::operation_registry::OperationRegistry::new(),
         pending_permissions: Arc::new(Mutex::new(HashMap::new())),
         pending_questions: Arc::new(Mutex::new(HashMap::new())),
         permission_meta: Arc::new(Mutex::new(HashMap::new())),
@@ -754,7 +763,13 @@ pub async fn serve(
 
     let auth_token = Uuid::new_v4().to_string().replace('-', "");
     let local_ws_ticket = Uuid::new_v4().to_string().replace('-', "");
-    let require_auth = listener_requires_auth(addr, tunnel, public_url.as_deref());
+    // Desktop may publish this listener after startup. Protect legacy REST
+    // routes from the first request, even while the tunnel is still closed.
+    let desktop_probe = std::env::var("NONOCLAW_DESKTOP_PROBE")
+        .ok()
+        .filter(|id| Uuid::parse_str(id).is_ok());
+    let require_auth =
+        desktop_probe.is_some() || listener_requires_auth(addr, tunnel, public_url.as_deref());
     if open_browser {
         if let Ok(local) = listener.local_addr() {
             let url = browser_url(local, require_auth, &auth_token);
@@ -791,6 +806,7 @@ pub async fn serve(
         public_url.clone(),
     ));
     let state = Arc::new(AppState {
+        vm_lifecycle: Default::default(),
         active_model: Arc::new(Mutex::new(active_model)),
         registry,
         todos,
@@ -802,6 +818,7 @@ pub async fn serve(
         session_service: SessionService::new(),
         project_registry: ProjectRegistry::load_or_ephemeral(),
         session_hub: SessionHub::new(),
+        operation_registry: super::operation_registry::OperationRegistry::new(),
         pending_permissions: Arc::new(Mutex::new(HashMap::new())),
         pending_questions: Arc::new(Mutex::new(HashMap::new())),
         permission_meta: Arc::new(Mutex::new(HashMap::new())),
@@ -820,23 +837,17 @@ pub async fn serve(
     // Load persisted pending permissions (survives server restarts).
     state.load_pending_permissions().await;
 
+    // Start VM prewarming before the remaining server setup and index work.
+    // The previous placement was just before `axum::serve`, which made the
+    // first WebSocket handshake race a cold VM boot.
+    let stop = tokio_util::sync::CancellationToken::new();
+    let watcher = tokio::spawn(super::vm_lifecycle::VmLifecycle::watch(
+        Arc::clone(&state),
+        stop.clone(),
+    ));
+
     // AutoDream: consolidate memory while the user is idle.
     super::dream::spawn_dream_scheduler(Arc::clone(&state), Arc::clone(&state.last_activity));
-
-    // Spawn one watcher that follows atomically published project contexts.
-    crate::skill_watcher::spawn_project_skill_watcher(state.projects.clone());
-
-    // Prewarm the microVM so the first VM-bound tool call doesn't pay the
-    // cold-boot latency. No-op unless vm.defaultExecution is "vm" (the
-    // default); idempotent and non-fatal (a failed prewarm just means the
-    // first real call cold-boots). Runs detached so serve startup is not
-    // blocked by the ~7s boot.
-    {
-        let cwd = cwd.clone();
-        tokio::spawn(async move {
-            nonoclaw_tools::vm::prewarm_default(&cwd).await;
-        });
-    }
 
     // Build vector indexes in the background so the first Memory search of a
     // session is already warm: facts index + full-transcript session index.
@@ -973,10 +984,33 @@ pub async fn serve(
         )
         .route("/manifest.json", get(super::static_service::serve_manifest))
         .route("/sw.js", get(super::static_service::serve_sw))
-        .with_state(state);
+        .with_state(Arc::clone(&state));
+
+    // A separate handshake checks WebSocket forwarding without a credential
+    // or opening a chat session. This identifier grants no access.
+    let app = if let Some(id) = desktop_probe {
+        app.route(
+            "/api/mobile/probe",
+            get(move |ws: WebSocketUpgrade| async move {
+                ws.max_message_size(128)
+                    .on_upgrade(move |mut socket| async move {
+                        // Let the client close first so proxies finish delivering the frame.
+                        if socket.send(WsMessage::Text(id)).await.is_ok() {
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_secs(10),
+                                socket.recv(),
+                            )
+                            .await;
+                        }
+                    })
+            }),
+        )
+    } else {
+        app
+    };
 
     // Optionally serve the built frontend from frontend/dist/.
-    let app = if let Some(fe_dir) = super::static_service::frontend_dir(&cwd) {
+    let app = if let Some(fe_dir) = super::static_service::frontend_dir() {
         let index_path = fe_dir.join("index.html");
         app.route(
             "/",
@@ -988,11 +1022,21 @@ pub async fn serve(
         app
     };
 
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await?;
+    let skills =
+        crate::skill_watcher::spawn_project_skill_watcher(state.projects.clone(), stop.clone());
+    let _transition = tokio::select! {
+        result = async { axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        ).await } => {
+            let guard = state.vm_lifecycle.shutdown(&state, &stop, false).await?;
+            result?;
+            guard
+        },
+        result = super::vm_lifecycle::wait_for_shutdown(&state, &stop) => result?,
+    };
+    watcher.await?;
+    skills.await?;
     Ok(())
 }
 
@@ -1062,48 +1106,96 @@ async fn ws_handler(
     ws.on_upgrade(move |socket| handle_ws(socket, state, session_id, expose_remote_token))
 }
 
-async fn send_ws_project_msg(
-    state: &AppState,
-    tx: &super::protocol::Tx,
-    expected_generation: u64,
-    msg: ServerMsg,
-) -> bool {
-    let Ok(text) = serde_json::to_string(&msg) else {
-        return false;
-    };
-    // Validate only after this frame reaches the actual serialized writer.
-    // Waiting behind another socket send can span a project switch; checking
-    // before the Tx mutex would allow the now-stale frame through afterward.
-    let mut writer = tx.lock().await;
-    if state.project().generation() != expected_generation {
-        return false;
-    }
-    if writer.send(WsMessage::Text(text)).await.is_err() {
-        tracing::warn!("websocket send failed");
-        return false;
-    }
-    true
+/// The project bound to this connection changes only after a successful switch.
+struct ProjectSocket<'a> {
+    state: &'a AppState,
+    tx: &'a super::protocol::Tx,
+    generation: u64,
 }
 
-async fn ensure_ws_project_generation(
-    state: &AppState,
-    tx: &super::protocol::Tx,
-    expected_generation: u64,
-) -> bool {
-    if state.project().generation() == expected_generation {
-        return true;
+impl ProjectSocket<'_> {
+    async fn send(&self, msg: ServerMsg) -> bool {
+        let Ok(text) = serde_json::to_string(&msg) else {
+            return false;
+        };
+        // Validate only after this frame reaches the actual serialized writer.
+        // Waiting behind another socket send can span a project switch; checking
+        // before the Tx mutex would allow the now-stale frame through afterward.
+        let mut writer = self.tx.lock().await;
+        if self.state.project().generation() != self.generation {
+            return false;
+        }
+        if writer.send(WsMessage::Text(text)).await.is_err() {
+            tracing::warn!("websocket send failed");
+            return false;
+        }
+        true
     }
-    send_msg(
-        tx,
-        safe_error(
-            ErrorCode::InvalidRequest,
-            "the active project changed; reconnecting is required",
-            true,
-            "project_context_changed",
-        ),
-    )
-    .await;
-    false
+
+    async fn ensure_current(&self) -> bool {
+        if self.state.project().generation() == self.generation {
+            return true;
+        }
+        send_msg(
+            self.tx,
+            safe_error(
+                ErrorCode::InvalidRequest,
+                "the active project changed; reconnecting is required",
+                true,
+                "project_context_changed",
+            ),
+        )
+        .await;
+        false
+    }
+
+    // Notify stale clients first. send() still checks under the writer lock.
+    async fn send_current(&self, msg: ServerMsg) -> bool {
+        self.ensure_current().await && self.send(msg).await
+    }
+
+    async fn send_file_tree(&self) -> bool {
+        let Some((guard, project)) = self.lock_project().await else {
+            return false;
+        };
+        let root = nonoclaw_core::display_path(project.cwd());
+        let result = self.state.project_service.file_tree_for(&project).await;
+        drop(guard);
+        let (entries, error) = match result {
+            Ok(entries) => (entries, None),
+            Err(reason) => (Vec::new(), Some(reason)),
+        };
+        if !self
+            .send_current(ServerMsg::FileTree { root, entries })
+            .await
+        {
+            return false;
+        }
+        if let Some(reason) = error {
+            return self
+                .send_current(safe_error(
+                    ErrorCode::Storage,
+                    reason,
+                    true,
+                    "native_workspace",
+                ))
+                .await;
+        }
+        true
+    }
+
+    async fn lock_project(
+        &self,
+    ) -> Option<(tokio::sync::OwnedMutexGuard<()>, Arc<ProjectContext>)> {
+        let guard = self.state.projects.lock_transition().await;
+        let project = self.state.project();
+        if project.generation() == self.generation {
+            return Some((guard, project));
+        }
+        drop(guard);
+        self.ensure_current().await;
+        None
+    }
 }
 
 async fn handle_ws(
@@ -1113,20 +1205,51 @@ async fn handle_ws(
     expose_remote_token: bool,
 ) {
     let (tx, mut rx) = super::protocol::split_socket(ws);
-    let active_controller: Arc<Mutex<Option<RunController>>> = Arc::new(Mutex::new(None));
-    // JoinHandle of the current controller supervisor adapter. Cancellation is
-    // cooperative through RunController; awaiting this handle guarantees the
-    // exactly-once terminal is sent before Clear or a replacement run.
-    let mut run_handle: Option<tokio::task::JoinHandle<()>> = None;
     let (initial_project, mut project_updates) = state.projects.snapshot_and_subscribe();
-    let mut project_generation = initial_project.generation();
+    let mut failed_sync_target = None;
+    let mut socket = ProjectSocket {
+        state: &state,
+        tx: &tx,
+        generation: initial_project.generation(),
+    };
+    let session_info =
+        |config: &ResolvedConfig, model: String, session_id: String| ServerMsg::Info {
+            model,
+            auth_token: expose_remote_token.then(|| state.auth_token.clone()),
+            redact_history: history_redaction_enabled(config),
+            project_root: nonoclaw_core::display_path(config.cwd()),
+            harness_mode: {
+                use nonoclaw_engine::prompt::PromptProfile;
+                match config.configured_profile().1 {
+                    PromptProfile::Lean => "lean",
+                    PromptProfile::Full => "full",
+                    PromptProfile::Ultra => "ultra",
+                    PromptProfile::Minimal => "minimal",
+                    PromptProfile::Custom(_) => "custom",
+                }
+                .into()
+            },
+            available_models: config
+                .all_models()
+                .iter()
+                .filter(|p| p.is_conversation_model())
+                .map(|p| ModelInfo {
+                    default: p.name == config.active_model.value,
+                    name: p.name.clone(),
+                    label: p.label.clone().unwrap_or_else(|| p.name.clone()),
+                    context_window: p.context_window,
+                    reasoning_efforts: p.reasoning_efforts.clone(),
+                })
+                .collect(),
+            session_id,
+        };
     // Pair the initial context with the transition gate before touching
     // project-scoped session storage. A concurrent switch therefore happens
     // wholly before this handshake (which is rejected) or after setup.
     let initial_transition = state.projects.lock_transition().await;
-    if state.project().generation() != project_generation {
+    if state.project().generation() != socket.generation {
         drop(initial_transition);
-        let _ = ensure_ws_project_generation(&state, &tx, project_generation).await;
+        socket.ensure_current().await;
         return;
     }
 
@@ -1149,7 +1272,7 @@ async fn handle_ws(
             .await;
     }
 
-    let session: SharedHandle = if let Some(ref sid) = shared_sid {
+    let shared: SharedHandle = if let Some(ref sid) = shared_sid {
         state
             .session_hub
             .handle(sid)
@@ -1158,9 +1281,13 @@ async fn handle_ws(
     } else {
         Arc::new(Mutex::new(None))
     };
+    // Changing the selected session must not redirect other viewers.
+    let session = Arc::new(Mutex::new(shared.lock().await.clone()));
+    drop(shared);
 
     // Connect handshake.
     {
+        let handshake_started = std::time::Instant::now();
         let initial_sessions = list_sessions_wire_for(
             state.session_service.clone(),
             initial_project.cwd().to_path_buf(),
@@ -1178,42 +1305,29 @@ async fn handle_ws(
             )
         }) else {
             drop(initial_transition);
-            if !ensure_ws_project_generation(&state, &tx, project_generation).await {
-                return;
-            }
-            let _ = send_ws_project_msg(
-                &state,
-                &tx,
-                project_generation,
-                safe_error(
+            socket
+                .send_current(safe_error(
                     ErrorCode::Storage,
                     "session storage is unavailable",
                     true,
                     "session_create",
-                ),
-            )
-            .await;
+                ))
+                .await;
             return;
         };
+        let view = handle.session.clone();
         let snapshot = match handle.session.snapshot().await {
             Ok(snapshot) => snapshot,
             Err(_) => {
                 drop(initial_transition);
-                if !ensure_ws_project_generation(&state, &tx, project_generation).await {
-                    return;
-                }
-                let _ = send_ws_project_msg(
-                    &state,
-                    &tx,
-                    project_generation,
-                    safe_error(
+                socket
+                    .send_current(safe_error(
                         ErrorCode::Storage,
                         "session snapshot is unavailable",
                         true,
                         "session_snapshot",
-                    ),
-                )
-                .await;
+                    ))
+                    .await;
                 return;
             }
         };
@@ -1228,113 +1342,124 @@ async fn handle_ws(
         let cumulative_usage = state.session_hub.cumulative_usage_json(&sid).await;
         drop(initial_transition);
 
-        if !ensure_ws_project_generation(&state, &tx, project_generation).await {
-            return;
-        }
-        if !send_ws_project_msg(
-            &state,
-            &tx,
-            project_generation,
-            ServerMsg::SessionList {
+        if !socket
+            .send_current(ServerMsg::SessionList {
                 sessions: initial_sessions,
-            },
-        )
-        .await
+            })
+            .await
         {
+            state.session_hub.disconnect(&sid, &tx).await;
             return;
         }
-        if !ensure_ws_project_generation(&state, &tx, project_generation).await {
-            return;
-        }
-        if !send_ws_project_msg(
-            &state,
-            &tx,
-            project_generation,
-            messages_loaded(
-                &sid,
-                snapshot,
-                cumulative_usage,
-                history_redaction_enabled(state.project().config()),
-            ),
-        )
-        .await
+        if !state
+            .session_hub
+            .feed(&sid)
+            .await
+            .attach(
+                &tx,
+                messages_loaded(
+                    &sid,
+                    snapshot,
+                    cumulative_usage,
+                    history_redaction_enabled(initial_project.config()),
+                ),
+                &view,
+                &state.session_hub,
+                history_redaction_enabled(initial_project.config()),
+            )
+            .await
         {
+            state.session_hub.disconnect(&sid, &tx).await;
             return;
         }
-        if !ensure_ws_project_generation(&state, &tx, project_generation).await {
-            return;
-        }
-        if !send_ws_project_msg(
-            &state,
-            &tx,
-            project_generation,
-            ServerMsg::Info {
-                model: initial_model.clone(),
-                auth_token: expose_remote_token.then(|| state.auth_token.clone()),
-                redact_history: history_redaction_enabled(initial_project.config()),
-                available_models: initial_project
-                    .config()
-                    .all_models()
-                    .iter()
-                    .filter(|p| p.is_conversation_model())
-                    .map(|p| ModelInfo {
-                        name: p.name.clone(),
-                        label: p.label.clone().unwrap_or_else(|| p.name.clone()),
-                        context_window: p.context_window,
-                        reasoning_efforts: p.reasoning_efforts.clone(),
-                    })
-                    .collect(),
-                session_id: sid,
-            },
-        )
-        .await
+        if !socket
+            .send_current(session_info(
+                initial_project.config(),
+                initial_model.clone(),
+                sid.clone(),
+            ))
+            .await
         {
+            state.session_hub.disconnect(&sid, &tx).await;
             return;
         }
 
-        // Send the project file tree so the frontend can render the left rail.
-        if !ensure_ws_project_generation(&state, &tx, project_generation).await {
-            return;
-        }
-        let file_tree = state.project_service.file_tree_for(&initial_project);
-        if !ensure_ws_project_generation(&state, &tx, project_generation).await {
-            return;
-        }
-        if !send_ws_project_msg(
-            &state,
-            &tx,
-            project_generation,
-            ServerMsg::FileTree {
-                root: nonoclaw_core::display_path(initial_project.cwd()),
-                entries: file_tree,
-            },
-        )
-        .await
-        {
-            return;
-        }
-
-        // Send the full project context for the Insight rail + Git pane.
-        if !ensure_ws_project_generation(&state, &tx, project_generation).await {
-            return;
-        }
-        let info = state
-            .project_service
-            .snapshot_for(Arc::clone(&initial_project), &initial_model)
+        let projects = state.project_registry.list().await;
+        socket
+            .send_current(ServerMsg::ProjectsList {
+                projects,
+                created_path: None,
+            })
             .await;
-        if !ensure_ws_project_generation(&state, &tx, project_generation).await {
-            return;
-        }
-        if !send_ws_project_msg(
-            &state,
-            &tx,
-            project_generation,
-            ServerMsg::ProjectInfo { info },
-        )
-        .await
+        let initial_root = nonoclaw_core::display_path(initial_project.cwd());
+        let (initial_operations, initial_next_cursor) = state
+            .operation_registry
+            .page(&initial_root, None, None, 24)
+            .await;
+        socket
+            .send_current(ServerMsg::OperationSnapshot {
+                project_root: initial_root,
+                operations: initial_operations,
+                next_offset: initial_next_cursor.as_ref().map(|_| 24),
+                next_cursor: initial_next_cursor,
+            })
+            .await;
+        // Publish project identity before any VM boot, Git, memory, or runtime
+        // probes. This lets the frontend render the project shell immediately
+        // while the existing parallel tree/snapshot work continues below.
+        if !socket
+            .send_current(ServerMsg::WorkspaceReady {
+                root: nonoclaw_core::display_path(initial_project.cwd()),
+                model: initial_model.clone(),
+            })
+            .await
         {
+            state.session_hub.disconnect(&sid, &tx).await;
             return;
         }
+        // The file tree may be the first operation that boots a native VM.
+        // Start the project snapshot at the same time so host-side probing
+        // and VM boot overlap instead of appearing as two serial waits.
+        if !socket.ensure_current().await {
+            state.session_hub.disconnect(&sid, &tx).await;
+            return;
+        }
+        let snapshot_started = std::time::Instant::now();
+        let snapshot_state = Arc::clone(&state);
+        let snapshot_tx = Arc::clone(&tx);
+        let snapshot_project = Arc::clone(&initial_project);
+        let snapshot_model = initial_model.clone();
+        let snapshot_task = tokio::spawn(async move {
+            let info = snapshot_state
+                .project_service
+                .snapshot_for(Arc::clone(&snapshot_project), &snapshot_model)
+                .await;
+            let socket = ProjectSocket {
+                state: &snapshot_state,
+                tx: &snapshot_tx,
+                generation: snapshot_project.generation(),
+            };
+            if socket.send_current(ServerMsg::ProjectInfo { info }).await {
+                tracing::info!(
+                    elapsed_ms = snapshot_started.elapsed().as_millis() as u64,
+                    project = %snapshot_project.cwd().display(),
+                    "initial project snapshot ready for websocket"
+                );
+            }
+        });
+        if !socket.send_file_tree().await {
+            snapshot_task.abort();
+            state.session_hub.disconnect(&sid, &tx).await;
+            return;
+        }
+        tracing::info!(
+            elapsed_ms = handshake_started.elapsed().as_millis() as u64,
+            project = %initial_project.cwd().display(),
+            "initial project file tree ready"
+        );
+
+        // ProjectInfo is sent by the background task above. Do not hold the
+        // WebSocket handshake open while VM probes, Git, and memory finish.
     }
 
     // Server-side keepalive: send a lightweight data frame every 8s. Browser
@@ -1344,14 +1469,58 @@ async fn handle_ws(
     let tx_ping = Arc::clone(&tx);
     let ping_handle = tokio::spawn(async move {
         let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(8));
+        let mut updates = nonoclaw_engine::proxy_updates();
         interval.tick().await; // skip immediate first tick
         loop {
-            interval.tick().await;
-            let mut guard = tx_ping.lock().await;
-            if guard
-                .send(WsMessage::Text(r#"{"type":"ping"}"#.to_string()))
+            let frame = tokio::select! {
+                _ = interval.tick() => r#"{"type":"ping"}"#.to_string(),
+                changed = updates.changed() => {
+                    if changed.is_err() { break; }
+                    let proxy = updates.borrow_and_update().clone();
+                    serde_json::json!({"type":"proxy_status","proxy":proxy}).to_string()
+                }
+            };
+            if tx_ping
+                .lock()
+                .await
+                .send(WsMessage::Text(frame))
                 .await
                 .is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    // Broadcast every redacted lifecycle update to all connected windows. The
+    // project filter prevents a client from seeing another project's records.
+    let tx_operations = Arc::clone(&tx);
+    let operation_generation = socket.generation;
+    let operation_root = nonoclaw_core::display_path(initial_project.cwd());
+    let mut operation_updates = state.operation_registry.subscribe();
+    let operation_state = Arc::clone(&state);
+    let operation_handle = tokio::spawn(async move {
+        loop {
+            let update = match operation_updates.recv().await {
+                Ok(update) => update,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
+            if operation_state.project().generation() != operation_generation
+                || update.record.project_root != operation_root
+            {
+                continue;
+            }
+            let message = match serde_json::to_string(&ServerMsg::OperationUpdate {
+                project_root: operation_root.clone(),
+                operation: update.record,
+            }) {
+                Ok(message) => message,
+                Err(_) => break,
+            };
+            let mut writer = tx_operations.lock().await;
+            if operation_state.project().generation() != operation_generation
+                || writer.send(WsMessage::Text(message)).await.is_err()
             {
                 break;
             }
@@ -1365,7 +1534,7 @@ async fn handle_ws(
                     break;
                 }
                 let generation = *project_updates.borrow_and_update();
-                if generation == project_generation {
+                if generation == socket.generation {
                     continue;
                 }
                 send_msg(
@@ -1379,56 +1548,6 @@ async fn handle_ws(
                 )
                 .await;
                 break;
-            }
-            // Dispatch the session's next queued prompt once its run slot is
-            // free. `notify_waiters()` stores nothing, so a finish that lands
-            // while this loop is processing another message would be lost if
-            // the branch only awaited the notify; checking the queue first on
-            // every poll closes that window.
-            Some(queued) = async {
-                let sid = shared_sid.clone()?;
-                let notify = state.session_hub.drain_notify_for(&sid).await;
-                loop {
-                    // Register the waiter before re-checking the queue: a
-                    // finish between the check and `notified()` would
-                    // otherwise leave this branch asleep with work pending.
-                    let notified = notify.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    if let Some(run) = state.session_hub.next_dispatchable(&sid).await {
-                        if run.project_generation == project_generation {
-                            return Some(run);
-                        }
-                        // Queued against a project the sender no longer
-                        // sees; drop instead of executing in the wrong tree,
-                        // then keep draining — a stale head must not park the
-                        // valid entries behind it until a finish that never
-                        // comes.
-                        tracing::info!(
-                            prompt_chars = run.prompt.chars().count(),
-                            "dropped queued run from a stale project generation"
-                        );
-                        continue;
-                    }
-                    notified.await;
-                }
-            }, if shared_sid.is_some() => {
-                // Single consumption is guaranteed by pop_queued. ClientMsg is
-                // not Serialize, so the drain rebuilds the Run wire shape by
-                // hand and re-enters the normal Run path.
-                WsMessage::Text(
-                    serde_json::to_string(&serde_json::json!({
-                        "type": "run",
-                        "prompt": queued.prompt,
-                        "model": queued.model,
-                        "reasoning_effort": queued.reasoning_effort,
-                        "max_turns": queued.max_turns,
-                        "append_system_prompt": queued.append_system_prompt,
-                        "arguments": queued.arguments,
-                        "attachments": queued.attachments,
-                    }))
-                    .unwrap_or_default(),
-                )
             }
             message = rx.next() => {
                 let Some(Ok(message)) = message else {
@@ -1466,7 +1585,7 @@ async fn handle_ws(
         // `select!` may choose a simultaneously ready client frame before the
         // watch notification. Fence every frame against the published context
         // so a stale connection cannot mutate project-global state.
-        if state.project().generation() != project_generation {
+        if state.project().generation() != socket.generation {
             send_msg(
                 &tx,
                 safe_error(
@@ -1482,172 +1601,54 @@ async fn handle_ws(
 
         match parsed {
             // ── New / Resume session ────────────────────────────────────────
-            ClientMsg::NewSession => {
-                let project_transition = state.projects.lock_transition().await;
-                let project = state.project();
-                if project.generation() != project_generation {
-                    drop(project_transition);
-                    let _ = ensure_ws_project_generation(&state, &tx, project_generation).await;
-                    continue;
-                }
-                let Some(handle) =
-                    create_new_session(&state.session_service, project.cwd(), project.config())
-                else {
-                    drop(project_transition);
-                    if !ensure_ws_project_generation(&state, &tx, project_generation).await {
-                        continue;
-                    }
-                    let _ = send_ws_project_msg(
-                        &state,
-                        &tx,
-                        project_generation,
-                        safe_error(
-                            ErrorCode::Storage,
-                            "session storage is unavailable",
-                            true,
-                            "session_create",
-                        ),
-                    )
-                    .await;
+            ClientMsg::NewSession | ClientMsg::ResumeSession { .. } => {
+                let Some((project_transition, project)) = socket.lock_project().await else {
                     continue;
                 };
-                let snapshot = match handle.session.snapshot().await {
-                    Ok(snapshot) => snapshot,
-                    Err(_) => {
-                        drop(project_transition);
-                        if !ensure_ws_project_generation(&state, &tx, project_generation).await {
-                            continue;
-                        }
-                        let _ = send_ws_project_msg(
-                            &state,
-                            &tx,
-                            project_generation,
-                            safe_error(
-                                ErrorCode::Storage,
-                                "session snapshot is unavailable",
-                                true,
-                                "session_snapshot",
-                            ),
-                        )
-                        .await;
-                        continue;
-                    }
-                };
-                let sid = handle.session.id().to_string();
-                state
-                    .session_hub
-                    .move_registration(shared_sid.as_deref(), &handle, &tx)
-                    .await;
-                shared_sid = Some(sid.clone());
-                *session.lock().await = Some(handle);
-                let loaded = messages_loaded(
-                    &sid,
-                    snapshot,
-                    state.session_hub.cumulative_usage_json(&sid).await,
-                    history_redaction_enabled(state.project().config()),
-                );
-                let info = ServerMsg::Info {
-                    model: state.active_model.lock().await.clone(),
-                    auth_token: expose_remote_token.then(|| state.auth_token.clone()),
-                    redact_history: history_redaction_enabled(project.config()),
-                    available_models: project
-                        .config()
-                        .conversation_models()
-                        .iter()
-                        .map(|profile| ModelInfo {
-                            name: profile.name.clone(),
-                            label: profile
-                                .label
-                                .clone()
-                                .unwrap_or_else(|| profile.name.clone()),
-                            context_window: profile.context_window,
-                            reasoning_efforts: profile.reasoning_efforts.clone(),
-                        })
-                        .collect(),
-                    session_id: sid,
-                };
-                let sessions = list_sessions_wire_for(
-                    state.session_service.clone(),
-                    project.cwd().to_path_buf(),
-                )
-                .await;
-                drop(project_transition);
-
-                if !ensure_ws_project_generation(&state, &tx, project_generation).await {
-                    continue;
-                }
-                if !send_ws_project_msg(&state, &tx, project_generation, loaded).await {
-                    continue;
-                }
-                if !ensure_ws_project_generation(&state, &tx, project_generation).await {
-                    continue;
-                }
-                if !send_ws_project_msg(&state, &tx, project_generation, info).await {
-                    continue;
-                }
-                if !ensure_ws_project_generation(&state, &tx, project_generation).await {
-                    continue;
-                }
-                if !send_ws_project_msg(
-                    &state,
-                    &tx,
-                    project_generation,
-                    ServerMsg::SessionList { sessions },
-                )
-                .await
-                {
-                    continue;
-                }
-            }
-            ClientMsg::ResumeSession { id } => {
-                let project_transition = state.projects.lock_transition().await;
-                let project = state.project();
-                if project.generation() != project_generation {
-                    drop(project_transition);
-                    let _ = ensure_ws_project_generation(&state, &tx, project_generation).await;
-                    continue;
-                }
-                let handle = match resume_session(&state.session_service, project.cwd(), &id) {
-                    Ok(handle) => handle,
-                    Err(_) => {
-                        drop(project_transition);
-                        if !ensure_ws_project_generation(&state, &tx, project_generation).await {
-                            continue;
-                        }
-                        let _ = send_ws_project_msg(
-                            &state,
-                            &tx,
-                            project_generation,
+                let handle = match parsed {
+                    ClientMsg::ResumeSession { id } => {
+                        resume_session(&state.session_service, project.cwd(), &id).map_err(|_| {
                             safe_error(
                                 ErrorCode::NotFound,
                                 "session could not be resumed",
                                 false,
                                 "resume_session",
-                            ),
-                        )
-                        .await;
+                            )
+                        })
+                    }
+                    _ => {
+                        create_new_session(&state.session_service, project.cwd(), project.config())
+                            .ok_or_else(|| {
+                                safe_error(
+                                    ErrorCode::Storage,
+                                    "session storage is unavailable",
+                                    true,
+                                    "session_create",
+                                )
+                            })
+                    }
+                };
+                let handle = match handle {
+                    Ok(handle) => handle,
+                    Err(error) => {
+                        drop(project_transition);
+                        socket.send_current(error).await;
                         continue;
                     }
                 };
+                let view = handle.session.clone();
                 let snapshot = match handle.session.snapshot().await {
                     Ok(snapshot) => snapshot,
                     Err(_) => {
                         drop(project_transition);
-                        if !ensure_ws_project_generation(&state, &tx, project_generation).await {
-                            continue;
-                        }
-                        let _ = send_ws_project_msg(
-                            &state,
-                            &tx,
-                            project_generation,
-                            safe_error(
+                        socket
+                            .send_current(safe_error(
                                 ErrorCode::Storage,
                                 "session snapshot is unavailable",
                                 true,
                                 "session_snapshot",
-                            ),
-                        )
-                        .await;
+                            ))
+                            .await;
                         continue;
                     }
                 };
@@ -1664,27 +1665,11 @@ async fn handle_ws(
                     state.session_hub.cumulative_usage_json(&sid).await,
                     history_redaction_enabled(state.project().config()),
                 );
-                let info = ServerMsg::Info {
-                    model: state.active_model.lock().await.clone(),
-                    auth_token: expose_remote_token.then(|| state.auth_token.clone()),
-                    redact_history: history_redaction_enabled(project.config()),
-                    available_models: project
-                        .config()
-                        .all_models()
-                        .iter()
-                        .filter(|profile| profile.is_conversation_model())
-                        .map(|profile| ModelInfo {
-                            name: profile.name.clone(),
-                            label: profile
-                                .label
-                                .clone()
-                                .unwrap_or_else(|| profile.name.clone()),
-                            context_window: profile.context_window,
-                            reasoning_efforts: profile.reasoning_efforts.clone(),
-                        })
-                        .collect(),
-                    session_id: sid,
-                };
+                let info = session_info(
+                    project.config(),
+                    state.active_model.lock().await.clone(),
+                    sid.clone(),
+                );
                 let sessions = list_sessions_wire_for(
                     state.session_service.clone(),
                     project.cwd().to_path_buf(),
@@ -1692,138 +1677,151 @@ async fn handle_ws(
                 .await;
                 drop(project_transition);
 
-                if !ensure_ws_project_generation(&state, &tx, project_generation).await {
-                    continue;
-                }
-                if !send_ws_project_msg(&state, &tx, project_generation, loaded).await {
-                    continue;
-                }
-                if !ensure_ws_project_generation(&state, &tx, project_generation).await {
-                    continue;
-                }
-                if !send_ws_project_msg(&state, &tx, project_generation, info).await {
-                    continue;
-                }
-                if !ensure_ws_project_generation(&state, &tx, project_generation).await {
-                    continue;
-                }
-                if !send_ws_project_msg(
-                    &state,
-                    &tx,
-                    project_generation,
-                    ServerMsg::SessionList { sessions },
-                )
-                .await
+                if !state
+                    .session_hub
+                    .feed(&sid)
+                    .await
+                    .attach(
+                        &tx,
+                        loaded,
+                        &view,
+                        &state.session_hub,
+                        history_redaction_enabled(project.config()),
+                    )
+                    .await
                 {
                     continue;
                 }
+                if !socket.send_current(info).await {
+                    continue;
+                }
+                socket
+                    .send_current(ServerMsg::SessionList { sessions })
+                    .await;
             }
 
             // ── File tree + open-file (frontend left rail) ──────────────────
             ClientMsg::FileTree => {
-                let project_transition = state.projects.lock_transition().await;
-                let project = state.project();
-                if project.generation() != project_generation {
-                    drop(project_transition);
-                    let _ = ensure_ws_project_generation(&state, &tx, project_generation).await;
+                socket.send_file_tree().await;
+            }
+            ClientMsg::FileTreeExpand { path } => {
+                let Some((guard, project)) = socket.lock_project().await else {
                     continue;
-                }
+                };
                 let root = nonoclaw_core::display_path(project.cwd());
-                let entries = state.project_service.file_tree_for(&project);
-                drop(project_transition);
-                if !ensure_ws_project_generation(&state, &tx, project_generation).await {
-                    continue;
-                }
-                if !send_ws_project_msg(
-                    &state,
-                    &tx,
-                    project_generation,
-                    ServerMsg::FileTree { root, entries },
-                )
-                .await
-                {
-                    continue;
+                let entries = state
+                    .project_service
+                    .file_tree_expand_for(&project, &path)
+                    .await
+                    .unwrap_or_default();
+                drop(guard);
+                socket
+                    .send_current(ServerMsg::FileTreeExpanded {
+                        root,
+                        path,
+                        entries,
+                    })
+                    .await;
+            }
+            ClientMsg::ToolSchema { name } => {
+                if let Some(input_schema) = state.project_service.tool_schema(&name) {
+                    socket
+                        .send_current(ServerMsg::ToolSchema { name, input_schema })
+                        .await;
                 }
             }
 
             // ── Project registry (frontend project tree) ────────────────────
             ClientMsg::ListProjects => {
                 let projects = state.project_registry.list().await;
-                if !send_ws_project_msg(
-                    &state,
-                    &tx,
-                    project_generation,
-                    ServerMsg::ProjectsList { projects },
-                )
-                .await
-                {
-                    continue;
-                }
+                socket
+                    .send(ServerMsg::ProjectsList {
+                        projects,
+                        created_path: None,
+                    })
+                    .await;
             }
-            ClientMsg::AddProject { path } => match state.project_registry.add(&path).await {
-                Ok(projects) => {
-                    if !send_ws_project_msg(
-                        &state,
-                        &tx,
-                        project_generation,
-                        ServerMsg::ProjectsList { projects },
-                    )
-                    .await
-                    {
-                        continue;
+            ClientMsg::AddProject { path } => {
+                let response = match state.project_registry.add(&path).await {
+                    Ok(projects) => ServerMsg::ProjectsList {
+                        projects,
+                        created_path: None,
+                    },
+                    Err(reason) => {
+                        safe_error(ErrorCode::InvalidRequest, reason, false, "add_project")
                     }
-                }
-                Err(reason) => {
-                    if !send_ws_project_msg(
-                        &state,
-                        &tx,
-                        project_generation,
-                        safe_error(ErrorCode::InvalidRequest, reason, false, "add_project"),
-                    )
-                    .await
-                    {
-                        continue;
-                    }
-                }
-            },
+                };
+                socket.send(response).await;
+            }
             ClientMsg::RemoveProject { path } => {
                 let active_cwd = state.project().cwd().to_path_buf();
-                match state.project_registry.remove(&path, &active_cwd).await {
-                    Ok(projects) => {
-                        if !send_ws_project_msg(
-                            &state,
-                            &tx,
-                            project_generation,
-                            ServerMsg::ProjectsList { projects },
-                        )
-                        .await
-                        {
-                            continue;
-                        }
-                    }
+                let response = match state.project_registry.remove(&path, &active_cwd).await {
+                    Ok(projects) => ServerMsg::ProjectsList {
+                        projects,
+                        created_path: None,
+                    },
                     Err(reason) => {
-                        if !send_ws_project_msg(
-                            &state,
-                            &tx,
-                            project_generation,
-                            safe_error(ErrorCode::InvalidRequest, reason, false, "remove_project"),
-                        )
-                        .await
-                        {
-                            continue;
-                        }
+                        safe_error(ErrorCode::InvalidRequest, reason, false, "remove_project")
                     }
-                }
+                };
+                socket.send(response).await;
+            }
+            ClientMsg::OperationHistory {
+                session_id,
+                cursor,
+                offset,
+                limit,
+            } => {
+                let Some((project_transition, project)) = socket.lock_project().await else {
+                    continue;
+                };
+                let root = nonoclaw_core::display_path(project.cwd());
+                let legacy_offset = cursor.is_none().then_some(offset).flatten();
+                let (operations, next_cursor) = if let Some(cursor) = cursor {
+                    state
+                        .operation_registry
+                        .page(&root, session_id.as_deref(), Some(&cursor), limit)
+                        .await
+                } else if let Some(offset) = offset {
+                    state
+                        .operation_registry
+                        .page_offset(&root, session_id.as_deref(), offset, limit)
+                        .await
+                } else {
+                    state
+                        .operation_registry
+                        .page(&root, session_id.as_deref(), None, limit)
+                        .await
+                };
+                drop(project_transition);
+                socket
+                    .send_current(ServerMsg::OperationHistory {
+                        project_root: root,
+                        operations,
+                        next_cursor: next_cursor.clone(),
+                        next_offset: legacy_offset.and_then(|offset| {
+                            next_cursor.as_ref().map(|_| offset + limit.min(100))
+                        }),
+                    })
+                    .await;
             }
             ClientMsg::ProjectInfoRefresh => {
-                let project_transition = state.projects.lock_transition().await;
-                let project = state.project();
-                if project.generation() != project_generation {
-                    drop(project_transition);
-                    let _ = ensure_ws_project_generation(&state, &tx, project_generation).await;
+                let Some((project_transition, project)) = socket.lock_project().await else {
                     continue;
-                }
+                };
                 let current_model = state.active_model.lock().await.clone();
+                let operation = state
+                    .operation_registry
+                    .start(
+                        nonoclaw_core::display_path(project.cwd()),
+                        shared_sid.clone(),
+                        "project_sync",
+                        "正在刷新项目状态",
+                        super::protocol::timestamp_ms(),
+                        None,
+                        true,
+                    )
+                    .await;
                 // The refresh may probe external runtimes, so retain immutable
                 // inputs but release the transition gate first.
                 drop(project_transition);
@@ -1831,9 +1829,14 @@ async fn handle_ws(
                     tokio::sync::mpsc::unbounded_channel::<nonoclaw_engine::RuntimeProbeReport>();
                 let updates_socket = Arc::clone(&tx);
                 let updates_state = Arc::clone(&state);
-                let expected_generation = project_generation;
+                let expected_generation = socket.generation;
                 let md_flag = Arc::clone(&state.markitdown_path);
                 let forward_updates = tokio::spawn(async move {
+                    let updates = ProjectSocket {
+                        state: &updates_state,
+                        tx: &updates_socket,
+                        generation: expected_generation,
+                    };
                     while let Some(system) = updates_rx.recv().await {
                         if updates_state.project().generation() != expected_generation {
                             break;
@@ -1844,14 +1847,7 @@ async fn handle_ws(
                         if system.markitdown.status == "available" {
                             *md_flag.lock().await = system.markitdown.path.clone();
                         }
-                        if !send_ws_project_msg(
-                            &updates_state,
-                            &updates_socket,
-                            expected_generation,
-                            ServerMsg::SystemProbe { system },
-                        )
-                        .await
-                        {
+                        if !updates.send(ServerMsg::SystemProbe { system }).await {
                             break;
                         }
                     }
@@ -1863,26 +1859,59 @@ async fn handle_ws(
                     })
                     .await;
                 let _ = forward_updates.await;
-                if !ensure_ws_project_generation(&state, &tx, project_generation).await {
+                let _ = state
+                    .operation_registry
+                    .finish(
+                        &operation.id,
+                        "success",
+                        Some("项目状态已刷新".into()),
+                        super::protocol::timestamp_ms(),
+                    )
+                    .await;
+                socket.send_current(ServerMsg::ProjectInfo { info }).await;
+                let root = nonoclaw_core::display_path(project.cwd());
+                let (operations, next_cursor) =
+                    state.operation_registry.page(&root, None, None, 24).await;
+                socket
+                    .send_current(ServerMsg::OperationSnapshot {
+                        project_root: root,
+                        operations,
+                        next_offset: next_cursor.as_ref().map(|_| 24),
+                        next_cursor,
+                    })
+                    .await;
+            }
+            ClientMsg::ProviderBalanceCheck { force } => {
+                let Some((project_transition, project)) = socket.lock_project().await else {
                     continue;
-                }
-                if !send_ws_project_msg(
-                    &state,
-                    &tx,
-                    project_generation,
-                    ServerMsg::ProjectInfo { info },
-                )
-                .await
-                {
-                    continue;
-                }
+                };
+                // Balance calls are independent of the project snapshot and
+                // may wait on external providers. Release the transition
+                // guard before doing network work so project switching stays
+                // responsive.
+                drop(project_transition);
+                let balances = state
+                    .project_service
+                    .balances_for(Arc::clone(&project), force)
+                    .await;
+                socket
+                    .send_current(ServerMsg::ProviderBalances {
+                        balances,
+                        fetched_at_ms: super::protocol::timestamp_ms(),
+                    })
+                    .await;
             }
             ClientMsg::ModelsHealthCheck => {
-                let project_transition = state.projects.lock_transition().await;
-                let project = state.project();
-                if project.generation() != project_generation {
+                let Some((project_transition, project)) = socket.lock_project().await else {
+                    continue;
+                };
+                if let Some(results) = state
+                    .project_service
+                    .cached_models_health(project.cwd())
+                    .await
+                {
                     drop(project_transition);
-                    let _ = ensure_ws_project_generation(&state, &tx, project_generation).await;
+                    socket.send(ServerMsg::ModelsHealth { results }).await;
                     continue;
                 }
                 let config = project.config();
@@ -1915,16 +1944,15 @@ async fn handle_ws(
                 // provider and every configured video model.
                 // Bounded: a hung OCR/video endpoint must not park the
                 // startup probe task forever (bead 5d7827fa).
-                let http = reqwest::Client::builder()
-                    .connect_timeout(std::time::Duration::from_secs(10))
-                    .timeout(std::time::Duration::from_secs(30))
-                    .build()
-                    .unwrap_or_else(|_| reqwest::Client::new());
+                let http = nonoclaw_api::network::RoutedClient::new(|b| {
+                    b.connect_timeout(std::time::Duration::from_secs(10))
+                        .timeout(std::time::Duration::from_secs(30))
+                });
                 if let Some(doc) = config
                     .doc_model()
                     .filter(|d| d.provider == "baidu_unlimited")
                 {
-                    let http = http.clone();
+                    let http = http.current();
                     tasks.spawn(async move {
                         let (ok, latency_ms, error) = probe_baidu_ocr(&http, &doc).await;
                         super::protocol::ModelHealthEntry {
@@ -1936,7 +1964,7 @@ async fn handle_ws(
                     });
                 }
                 for video in config.video_models() {
-                    let http = http.clone();
+                    let http = http.current();
                     tasks.spawn(async move {
                         let (ok, latency_ms, error) =
                             probe_video_model(&http, &video.base_url, &video.api_key).await;
@@ -1961,28 +1989,237 @@ async fn handle_ws(
                     elapsed_s = started.elapsed().as_secs(),
                     "models health check finished"
                 );
-                if !send_ws_project_msg(
-                    &state,
-                    &tx,
-                    project_generation,
-                    ServerMsg::ModelsHealth { results },
-                )
-                .await
+                state
+                    .project_service
+                    .store_models_health(project.cwd(), results.clone())
+                    .await;
+                socket.send(ServerMsg::ModelsHealth { results }).await;
+            }
+            ClientMsg::SddAction {
+                cwd,
+                request_id,
+                action,
+                after_run,
+            } => {
+                use nonoclaw_tools::vm::sdd;
+                let released = if let (true, Some(sid)) =
+                    (after_run && expose_remote_token, shared_sid.as_deref())
                 {
+                    state.session_hub.wait_for_release(sid).await
+                } else {
+                    true
+                };
+                let Some((transition, project)) = socket.lock_project().await else {
                     continue;
-                }
+                };
+                let result = if !expose_remote_token {
+                    Err("请在本机桌面或本机浏览器管理需求".to_string())
+                } else if cwd != nonoclaw_core::display_path(project.cwd()) {
+                    Err("项目已切换，请刷新".to_string())
+                } else if !released {
+                    Err("运行尚未释放，请稍后刷新核对".to_string())
+                } else if !matches!(action, sdd::Action::Status)
+                    && state.session_hub.outstanding_count().await != 0
+                {
+                    let detail = state
+                        .session_hub
+                        .outstanding_summary()
+                        .await
+                        .unwrap_or_else(|| "后台任务".into());
+                    Err(format!("请等待当前任务结束后再修改需求。{detail}"))
+                } else {
+                    sdd::apply(project.cwd(), action)
+                        .await
+                        .map_err(|e| e.to_string())
+                };
+                drop(transition);
+                let (view, error) = match result {
+                    Ok(view) => (Some(view), None),
+                    Err(reason) => (None, Some(reason)),
+                };
+                socket
+                    .send_current(ServerMsg::SddResult {
+                        cwd,
+                        request_id,
+                        view,
+                        error,
+                    })
+                    .await;
+            }
+            ClientMsg::GitAction {
+                cwd,
+                action,
+                request_id,
+                retry_key,
+            } => {
+                use nonoclaw_tools::vm::git_action::{self, Outcome};
+                let Some((transition, project)) = socket.lock_project().await else {
+                    continue;
+                };
+                let result = if !expose_remote_token {
+                    Outcome::failed("请在本机桌面或本机浏览器操作 VM Git")
+                } else if cwd != nonoclaw_core::display_path(project.cwd()) {
+                    Outcome::failed("项目已切换，请刷新")
+                } else if state.session_hub.outstanding_count().await != 0 {
+                    let detail = state
+                        .session_hub
+                        .outstanding_summary()
+                        .await
+                        .unwrap_or_else(|| "后台任务".into());
+                    Outcome::failed(format!("请等待当前任务结束后再进行 Git 操作。{detail}"))
+                } else {
+                    let retry_key = retry_key.or_else(|| request_id.clone());
+                    if let Some(key) = retry_key.as_deref() {
+                        if let Some(previous) = state
+                            .operation_registry
+                            .find_retry(
+                                key,
+                                &nonoclaw_core::display_path(project.cwd()),
+                                shared_sid.as_deref(),
+                            )
+                            .await
+                        {
+                            if previous.status == "active" || previous.status == "waiting" {
+                                let result =
+                                    Outcome::failed("相同 Git 操作正在执行，请等待当前操作完成");
+                                socket
+                                    .send_current(ServerMsg::GitResult { cwd, result })
+                                    .await;
+                                drop(transition);
+                                let root = nonoclaw_core::display_path(project.cwd());
+                                let (operations, next_cursor) =
+                                    state.operation_registry.page(&root, None, None, 24).await;
+                                socket
+                                    .send_current(ServerMsg::OperationSnapshot {
+                                        project_root: root,
+                                        operations,
+                                        next_offset: next_cursor.as_ref().map(|_| 24),
+                                        next_cursor,
+                                    })
+                                    .await;
+                                continue;
+                            }
+                        }
+                    }
+                    let operation = state
+                        .operation_registry
+                        .start(
+                            nonoclaw_core::display_path(project.cwd()),
+                            shared_sid.clone(),
+                            "git",
+                            "正在执行 Git 操作",
+                            super::protocol::timestamp_ms(),
+                            retry_key,
+                            true,
+                        )
+                        .await;
+                    if matches!(
+                        action,
+                        git_action::Action::Fetch {
+                            background: true,
+                            ..
+                        }
+                    ) {
+                        let (state, tx, generation) =
+                            (state.clone(), tx.clone(), socket.generation);
+                        drop(transition);
+                        tokio::spawn(async move {
+                            let result = git_action::apply(project.cwd(), action, request_id).await;
+                            let socket = ProjectSocket {
+                                state: &state,
+                                tx: &tx,
+                                generation,
+                            };
+                            let _ = state
+                                .operation_registry
+                                .finish(
+                                    &operation.id,
+                                    if result.ok { "success" } else { "failure" },
+                                    Some(if result.ok {
+                                        "Git 操作已完成".into()
+                                    } else {
+                                        "Git 操作失败".into()
+                                    }),
+                                    super::protocol::timestamp_ms(),
+                                )
+                                .await;
+                            socket.send(ServerMsg::GitResult { cwd, result }).await;
+                        });
+                        continue;
+                    }
+                    let result = git_action::apply(project.cwd(), action, request_id).await;
+                    let _ = state
+                        .operation_registry
+                        .finish(
+                            &operation.id,
+                            if result.ok { "success" } else { "failure" },
+                            Some(if result.ok {
+                                "Git 操作已完成".into()
+                            } else {
+                                "Git 操作失败".into()
+                            }),
+                            super::protocol::timestamp_ms(),
+                        )
+                        .await;
+                    result
+                };
+                drop(transition);
+                socket
+                    .send_current(ServerMsg::GitResult { cwd, result })
+                    .await;
+            }
+            ClientMsg::GitRefresh => {
+                let Some((project_transition, project)) = socket.lock_project().await else {
+                    continue;
+                };
+                drop(project_transition);
+                let operation = state
+                    .operation_registry
+                    .start(
+                        nonoclaw_core::display_path(project.cwd()),
+                        shared_sid.clone(),
+                        "git",
+                        "正在刷新 Git 状态",
+                        super::protocol::timestamp_ms(),
+                        None,
+                        true,
+                    )
+                    .await;
+                let git = state.project_service.git_for(&project, true).await;
+                let _ = state
+                    .operation_registry
+                    .finish(
+                        &operation.id,
+                        "success",
+                        Some("Git 状态已更新".into()),
+                        super::protocol::timestamp_ms(),
+                    )
+                    .await;
+                socket
+                    .send_current(ServerMsg::GitStatus {
+                        cwd: nonoclaw_core::display_path(project.cwd()),
+                        git,
+                    })
+                    .await;
+                let root = nonoclaw_core::display_path(project.cwd());
+                let (operations, next_cursor) =
+                    state.operation_registry.page(&root, None, None, 24).await;
+                socket
+                    .send_current(ServerMsg::OperationSnapshot {
+                        project_root: root,
+                        operations,
+                        next_offset: next_cursor.as_ref().map(|_| 24),
+                        next_cursor,
+                    })
+                    .await;
             }
             ClientMsg::GitShow { sha } => {
-                let project_transition = state.projects.lock_transition().await;
-                let project = state.project();
-                if project.generation() != project_generation {
-                    drop(project_transition);
-                    let _ = ensure_ws_project_generation(&state, &tx, project_generation).await;
+                let Some((project_transition, project)) = socket.lock_project().await else {
                     continue;
-                }
+                };
                 drop(project_transition);
                 let output = state.project_service.git_show_for(&project, &sha).await;
-                if !ensure_ws_project_generation(&state, &tx, project_generation).await {
+                if !socket.ensure_current().await {
                     continue;
                 }
                 let response = match output {
@@ -1994,18 +2231,12 @@ async fn handle_ws(
                         "git_show",
                     ),
                 };
-                if !send_ws_project_msg(&state, &tx, project_generation, response).await {
-                    continue;
-                }
+                socket.send(response).await;
             }
             ClientMsg::SessionPrompts { session_id } => {
-                let project_transition = state.projects.lock_transition().await;
-                let project = state.project();
-                if project.generation() != project_generation {
-                    drop(project_transition);
-                    let _ = ensure_ws_project_generation(&state, &tx, project_generation).await;
+                let Some((project_transition, project)) = socket.lock_project().await else {
                     continue;
-                }
+                };
                 const PROMPT_PREVIEW_CHARS: usize = 40;
                 let prompts = super::protocol::session_run_prompts(
                     project.cwd(),
@@ -2013,22 +2244,12 @@ async fn handle_ws(
                     PROMPT_PREVIEW_CHARS,
                 );
                 drop(project_transition);
-                if !ensure_ws_project_generation(&state, &tx, project_generation).await {
-                    continue;
-                }
-                if !send_ws_project_msg(
-                    &state,
-                    &tx,
-                    project_generation,
-                    ServerMsg::SessionPrompts {
+                socket
+                    .send_current(ServerMsg::SessionPrompts {
                         session_id,
                         prompts,
-                    },
-                )
-                .await
-                {
-                    continue;
-                }
+                    })
+                    .await;
             }
             ClientMsg::LoadOlder {
                 session_id,
@@ -2045,96 +2266,62 @@ async fn handle_ws(
                     .as_ref()
                     .map(|handle| handle.session.clone());
                 let Some(selected_session) = selected_session else {
-                    if !ensure_ws_project_generation(&state, &tx, project_generation).await {
-                        continue;
-                    }
-                    let _ = send_ws_project_msg(
-                        &state,
-                        &tx,
-                        project_generation,
-                        safe_error(
+                    socket
+                        .send_current(safe_error(
                             ErrorCode::NotFound,
                             "no active session",
                             false,
                             "load_older",
-                        ),
-                    )
-                    .await;
+                        ))
+                        .await;
                     continue;
                 };
                 if selected_session.id() != session_id {
-                    if !ensure_ws_project_generation(&state, &tx, project_generation).await {
-                        continue;
-                    }
-                    let _ = send_ws_project_msg(
-                        &state,
-                        &tx,
-                        project_generation,
-                        safe_error(
+                    socket
+                        .send_current(safe_error(
                             ErrorCode::NotFound,
                             "session is not active",
                             false,
                             "load_older",
-                        ),
-                    )
-                    .await;
+                        ))
+                        .await;
                     continue;
                 }
                 let snapshot = match selected_session.snapshot().await {
                     Ok(snapshot) => snapshot,
                     Err(_) => {
-                        if !ensure_ws_project_generation(&state, &tx, project_generation).await {
-                            continue;
-                        }
-                        let _ = send_ws_project_msg(
-                            &state,
-                            &tx,
-                            project_generation,
-                            safe_error(
+                        socket
+                            .send_current(safe_error(
                                 ErrorCode::Storage,
                                 "history page unavailable",
                                 true,
                                 "load_older",
-                            ),
-                        )
-                        .await;
+                            ))
+                            .await;
                         continue;
                     }
                 };
                 let total = snapshot.messages.len();
                 let before = before.unwrap_or(0).min(total);
                 let page = match selected_session
-                    .history_page(before, limit.max(1).min(500))
+                    .history_page(before, limit.clamp(1, 500))
                     .await
                 {
                     Ok(page) => page,
                     Err(_) => {
-                        if !ensure_ws_project_generation(&state, &tx, project_generation).await {
-                            continue;
-                        }
-                        let _ = send_ws_project_msg(
-                            &state,
-                            &tx,
-                            project_generation,
-                            safe_error(
+                        socket
+                            .send_current(safe_error(
                                 ErrorCode::Storage,
                                 "history page unavailable",
                                 true,
                                 "load_older",
-                            ),
-                        )
-                        .await;
+                            ))
+                            .await;
                         continue;
                     }
                 };
-                if !ensure_ws_project_generation(&state, &tx, project_generation).await {
-                    continue;
-                }
-                if !send_ws_project_msg(
-                    &state,
-                    &tx,
-                    project_generation,
-                    super::protocol::history_page(
+                socket
+                    .send_current(super::protocol::history_page(
                         &session_id,
                         page.messages,
                         before,
@@ -2142,31 +2329,29 @@ async fn handle_ws(
                         snapshot.revision,
                         snapshot.started,
                         history_redaction_enabled(state.project().config()),
-                    ),
-                )
-                .await
-                {
-                    continue;
-                }
+                    ))
+                    .await;
             }
             ClientMsg::OpenFile { path, force_code } => {
                 // Opening may create the requested file, so keep replacement
                 // fenced through path confinement and the side effect.
-                let project_transition = state.projects.lock_transition().await;
-                let project = state.project();
-                if project.generation() != project_generation {
-                    drop(project_transition);
-                    let _ = ensure_ws_project_generation(&state, &tx, project_generation).await;
+                let Some((project_transition, project)) = socket.lock_project().await else {
                     continue;
-                }
-                let result = state.project_service.open_for(&project, &path, force_code);
+                };
+                let result = state
+                    .project_service
+                    .open_for(&project, &path, force_code)
+                    .await;
                 drop(project_transition);
                 if let Err(error) = result {
-                    if !ensure_ws_project_generation(&state, &tx, project_generation).await {
+                    if !socket.ensure_current().await {
                         continue;
                     }
                     let kind = error.kind();
                     let message = match kind {
+                        _ if nonoclaw_tools::vm::backend::is_native(project.cwd()) => {
+                            "未能在 VM 桌面打开文件，请确认路径及桌面是否可用"
+                        }
                         std::io::ErrorKind::PermissionDenied => {
                             "file outside project or home directory"
                         }
@@ -2174,13 +2359,14 @@ async fn handle_ws(
                         _ => "failed to open file with system editor",
                     };
                     tracing::warn!(kind = ?kind, "open-file failed (path redacted)");
-                    let _ = send_ws_project_msg(
-                        &state,
-                        &tx,
-                        project_generation,
-                        safe_error(ErrorCode::PathDenied, message, false, "open_file"),
-                    )
-                    .await;
+                    socket
+                        .send(safe_error(
+                            ErrorCode::PathDenied,
+                            message,
+                            false,
+                            "open_file",
+                        ))
+                        .await;
                 }
             }
 
@@ -2189,6 +2375,7 @@ async fn handle_ws(
                 prompt,
                 model,
                 reasoning_effort,
+                harness_mode,
                 max_turns,
                 append_system_prompt,
                 arguments,
@@ -2205,820 +2392,125 @@ async fn handle_ws(
                     guard.as_ref().map(|handle| handle.session.clone())
                 };
                 let Some(session_for_run) = session_for_run else {
-                    let _ = send_ws_project_msg(
-                        &state,
-                        &tx,
-                        project_generation,
-                        safe_error(
+                    socket
+                        .send(safe_error(
                             ErrorCode::InvalidRequest,
                             "no session is selected",
                             false,
                             "run",
-                        ),
-                    )
-                    .await;
+                        ))
+                        .await;
                     continue;
                 };
                 let session_id = session_for_run.id().to_string();
+                let operation = state
+                    .operation_registry
+                    .start(
+                        nonoclaw_core::display_path(state.project().cwd()),
+                        Some(session_id.clone()),
+                        "run",
+                        "Agent 正在执行",
+                        super::protocol::timestamp_ms(),
+                        None,
+                        true,
+                    )
+                    .await;
 
                 // Serialize run startup with project replacement. The guard is
                 // released only after the controller is visible in SessionHub.
-                let project_transition = state.projects.lock_transition().await;
-                let project = state.project();
-                if project.generation() != project_generation {
-                    drop(project_transition);
-                    let _ = ensure_ws_project_generation(&state, &tx, project_generation).await;
+                let Some((project_transition, project)) = socket.lock_project().await else {
                     continue;
+                };
+
+                let request = QueuedRun {
+                    prompt,
+                    model,
+                    reasoning_effort,
+                    harness_mode,
+                    max_turns,
+                    append_system_prompt,
+                    arguments,
+                    attachments,
+                    project_generation: socket.generation,
+                    operation_id: Some(operation.id.clone()),
+                };
+                let hub = &state.session_hub;
+                if hub.queue_len(&session_id).await.is_none() {
+                    if let Ok(lease) = hub.try_acquire_run(&session_id, None).await {
+                        lease.set_description(request.prompt.clone()).await;
+                        tokio::spawn(launch_run(
+                            state.clone(),
+                            project,
+                            project_transition,
+                            lease,
+                            session_for_run,
+                            request,
+                            Some(tx.clone()),
+                            Some(operation.id.clone()),
+                        ));
+                        continue;
+                    }
                 }
-                // Bounded FIFO replaces the old supersede-cancel contract: a
-                // busy session keeps its active run and parks the new prompt
-                // as the next queued entry instead of cancelling current work.
-                let mut run_lease = match state.session_hub.try_acquire_run(&session_id, None).await
-                {
-                    Ok(lease) => lease,
-                    Err(()) => {
-                        drop(project_transition);
-                        if !ensure_ws_project_generation(&state, &tx, project_generation).await {
-                            continue;
-                        }
-                        let queued = state
-                            .session_hub
-                            .queue_run(
-                                &session_id,
-                                QueuedRun {
-                                    prompt,
-                                    model,
-                                    reasoning_effort,
-                                    max_turns,
-                                    append_system_prompt,
-                                    arguments,
-                                    attachments,
-                                    project_generation,
-                                },
-                            )
-                            .await;
-                        let msg = match queued {
-                            Ok(position) => ServerMsg::RunQueued {
-                                session_id: session_id.clone(),
-                                position,
-                            },
-                            Err(QueueError::Full) => safe_error(
-                                ErrorCode::InvalidRequest,
-                                "the run queue for this session is full",
-                                false,
-                                "queue_full",
-                            ),
-                        };
-                        let _ = send_ws_project_msg(&state, &tx, project_generation, msg).await;
-                        continue;
-                    }
-                };
-                let session_snapshot = match session_for_run.snapshot().await {
-                    Ok(snapshot) => snapshot,
-                    Err(_) => {
-                        run_lease.finish().await;
-                        drop(project_transition);
-                        if !ensure_ws_project_generation(&state, &tx, project_generation).await {
-                            continue;
-                        }
-                        let _ = send_ws_project_msg(
-                            &state,
-                            &tx,
-                            project_generation,
-                            safe_error(
-                                ErrorCode::Storage,
-                                "session snapshot is unavailable",
-                                true,
-                                "session_snapshot",
-                            ),
-                        )
-                        .await;
-                        continue;
-                    }
-                };
-
-                let tx2 = tx.clone();
-                let s = state.clone();
-                let sync_sid = shared_sid.clone();
-                let model_used = if let Some(m) = model.clone() {
-                    m
-                } else {
-                    s.active_model.lock().await.clone()
-                };
-
-                // Fork context: if the user typed /skill-name and the skill
-                // has context: "fork", execute it as an isolated sub-agent
-                // instead of injecting inline.
-                let fork_body: Option<String> = {
-                    let mut mgr = project.skills_manager().write().unwrap();
-                    // Extract skill name from prompt: "/name args..." -> "name"
-                    let skill_name = prompt
-                        .strip_prefix('/')
-                        .and_then(|rest| rest.split_whitespace().next())
-                        .unwrap_or("");
-                    if !skill_name.is_empty() {
-                        if let Some(skill) = mgr.get_skill(skill_name) {
-                            if skill.context.as_deref() == Some("fork") {
-                                mgr.activate_slash_command(skill_name);
-                                let args = arguments.as_deref().unwrap_or("");
-                                let sid = &session_id;
-                                let body = substitute_arguments(
-                                    &skill.body,
-                                    args,
-                                    &skill.argument_names,
-                                    Some(&skill.source),
-                                    Some(sid),
-                                );
-                                tracing::info!(
-                                    name = skill_name,
-                                    "executing skill in fork context"
-                                );
-                                Some(body)
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                };
-
-                let active_for_run = Arc::clone(&active_controller);
-                let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-                let mut ready_tx = Some(ready_tx);
-                run_handle = Some(tokio::spawn(async move {
-                    // If executing in fork context: run as a fresh sub-engine.
-                    if let Some(body) = fork_body {
-                        let qr: Arc<dyn QuestionResolver> = Arc::new(WsQuestionResolver {
-                            pending: Arc::clone(&s.pending_questions),
-                            meta: Arc::clone(&s.question_meta),
-                            tx: tx2.clone(),
-                            session_id: session_id.clone(),
-                        });
-                        let fork_opts = {
-                            let mut o = build_options(
-                                project.config(),
-                                model_used.clone(),
-                                None,
-                                Some(body.clone()),
-                                arguments.clone(),
-                                None,
-                                tx2.clone(),
-                                Arc::clone(&s.pending_permissions),
-                                *s.permission_mode.lock().await,
-                                Arc::clone(project.skills_manager()),
-                                Arc::clone(&s.background_registry),
-                                Arc::clone(&s.permission_meta),
-                                session_id.clone(),
-                            );
-                            o.max_turns = o.max_turns.min(20);
-                            o.is_non_interactive = true;
-                            o.question_resolver = Some(qr);
-                            o
-                        };
-                        let fork_client = match project
-                            .config()
-                            .client_for(ClientPurpose::Subagent, Some(&model_used))
-                        {
-                            Ok(client) => client,
-                            Err(err) => {
-                                tracing::warn!(model = %model_used, error = %err, "subagent client build failed");
-                                drop(project_transition);
-                                if let Some(ready) = ready_tx.take() {
-                                    let _ = ready.send(());
-                                }
-                                if ensure_ws_project_generation(&s, &tx2, project.generation())
-                                    .await
-                                {
-                                    let _ = send_ws_project_msg(
-                                        &s,
-                                        &tx2,
-                                        project.generation(),
-                                        ServerMsg::Error {
-                                            error: model_client_error(
-                                                project.config(),
-                                                &model_used,
-                                                &err,
-                                                "build_subagent_client",
-                                            ),
-                                        },
-                                    )
-                                    .await;
-                                }
-                                return;
-                            }
-                        };
-                        let fork_limits = RunLimits {
-                            max_turns: fork_opts.max_turns,
-                            max_budget_usd: fork_opts.max_budget_usd,
-                            context_window: None,
-                            wall_time_limit_seconds: fork_opts.wall_time_limit_seconds,
-                        };
-                        let fork_engine = QueryEngine::new(
-                            fork_client,
-                            s.registry.clone(),
-                            s.todos.clone(),
-                            fork_opts,
-                        );
-                        let controller = RunController::new(
-                            RunContext::new(
-                                session_for_run.id(),
-                                project.cwd().to_path_buf(),
-                                model_used.clone(),
-                                fork_limits,
-                            )
-                            .with_transport_redaction(history_redaction_enabled(project.config())),
-                        );
-                        if run_lease.set_controller(controller.clone()).await.is_err() {
-                            drop(project_transition);
-                            if let Some(ready) = ready_tx.take() {
-                                let _ = ready.send(());
-                            }
-                            if ensure_ws_project_generation(&s, &tx2, project.generation()).await {
-                                let _ = send_ws_project_msg(
-                                    &s,
-                                    &tx2,
-                                    project.generation(),
-                                    safe_error(
-                                        ErrorCode::Internal,
-                                        "the reserved run slot was lost",
-                                        true,
-                                        "run_lease",
-                                    ),
-                                )
-                                .await;
-                            }
-                            return;
-                        }
-                        *active_for_run.lock().await = Some(controller.clone());
-                        drop(project_transition);
-                        if let Some(ready) = ready_tx.take() {
-                            let _ = ready.send(());
-                        }
-                        let tx_for_fork_events = tx2.clone();
-                        let session_for_fork_events = session_for_run.clone();
-                        let completion = controller
-                            .start(
-                                fork_engine,
-                                MessageContent::from_text(&body),
-                                move |sequenced| {
-                                    let tx_for_fork_events = tx_for_fork_events.clone();
-                                    let session_for_fork_events = session_for_fork_events.clone();
-                                    async move {
-                                        let message =
-                                            event_message(&session_for_fork_events, sequenced)
-                                                .await;
-                                        send_msg(&tx_for_fork_events, message).await;
-                                    }
-                                },
-                            )
-                            .wait()
-                            .await;
-                        let terminal = completion.terminal;
-                        let revision = session_for_run
-                            .snapshot()
-                            .await
-                            .map(|snapshot| snapshot.revision)
-                            .unwrap_or_default();
-                        let (
-                            protocol_version,
-                            run_id,
-                            session_id,
-                            session_revision,
-                            sequence,
-                            timestamp_ms,
-                        ) = terminal_fields(&terminal, revision);
-                        match terminal.status {
-                            RunTerminalStatus::Done => {
-                                if let Some(result) = terminal.result {
-                                    send_msg(
-                                        &tx2,
-                                        ServerMsg::Done {
-                                            protocol_version,
-                                            run_id,
-                                            session_id,
-                                            session_revision,
-                                            sequence,
-                                            timestamp_ms,
-                                            text: result.text,
-                                            usage: serde_json::to_value(
-                                                nonoclaw_api::normalize_usage_to_anthropic_shape(
-                                                    &result.usage,
-                                                    result.api_format,
-                                                ),
-                                            )
-                                            .unwrap_or_default(),
-                                            turns: result.turns,
-                                            stop_reason: result
-                                                .stop_reason
-                                                .as_ref()
-                                                .map(|s| s.as_str().to_string()),
-                                        },
-                                    )
-                                    .await;
-                                } else {
-                                    send_msg(
-                                        &tx2,
-                                        ServerMsg::RunError {
-                                            protocol_version,
-                                            run_id,
-                                            session_id,
-                                            session_revision,
-                                            sequence,
-                                            timestamp_ms,
-                                            error: AppError::new(
-                                                ErrorCode::Internal,
-                                                "fork run completed without a result",
-                                                false,
-                                                "fork_run",
-                                            )
-                                            .with_trace_id(Uuid::new_v4().to_string()),
-                                        },
-                                    )
-                                    .await;
-                                }
-                            }
-                            RunTerminalStatus::Cancelled => {
-                                send_msg(
-                                    &tx2,
-                                    ServerMsg::Done {
-                                        protocol_version,
-                                        run_id,
-                                        session_id,
-                                        session_revision,
-                                        sequence,
-                                        timestamp_ms,
-                                        text: "Run cancelled.".into(),
-                                        usage: serde_json::json!({}),
-                                        turns: 0,
-                                        stop_reason: Some("cancelled".into()),
-                                    },
-                                )
-                                .await;
-                            }
-                            RunTerminalStatus::Error => {
-                                send_msg(
-                                    &tx2,
-                                    ServerMsg::RunError {
-                                        protocol_version,
-                                        run_id,
-                                        session_id,
-                                        session_revision,
-                                        sequence,
-                                        timestamp_ms,
-                                        error: AppError::new(
-                                            ErrorCode::Internal,
-                                            "fork execution failed",
-                                            false,
-                                            "fork_run",
-                                        )
-                                        .with_trace_id(Uuid::new_v4().to_string()),
-                                    },
-                                )
-                                .await;
-                            }
-                        }
-                        *active_for_run.lock().await = None;
-                        run_lease.finish().await;
-                        return;
-                    }
-
-                    let mut options = build_options(
-                        project.config(),
-                        model_used.clone(),
-                        max_turns,
-                        append_system_prompt.clone(),
-                        arguments.clone(),
-                        reasoning_effort.clone(),
-                        tx2.clone(),
-                        Arc::clone(&s.pending_permissions),
-                        *s.permission_mode.lock().await,
-                        Arc::clone(project.skills_manager()),
-                        Arc::clone(&s.background_registry),
-                        Arc::clone(&s.permission_meta),
-                        session_id.clone(),
-                    );
-
-                    // Question resolver (per-run to avoid oneshot key clashes).
-                    let qr: Arc<dyn QuestionResolver> = Arc::new(WsQuestionResolver {
-                        pending: Arc::clone(&s.pending_questions),
-                        meta: Arc::clone(&s.question_meta),
-                        tx: tx2.clone(),
+                let queued = hub.queue_run(&session_id, request).await;
+                if matches!(queued, Ok(1)) {
+                    tokio::spawn(drain_queue(state.clone(), session_for_run));
+                }
+                drop(project_transition);
+                let msg = match queued {
+                    Ok(position) => ServerMsg::RunQueued {
                         session_id: session_id.clone(),
-                    });
-                    options.question_resolver = Some(qr);
-
-                    // Resolve credentials/format from the same immutable
-                    // snapshot. No process environment is changed when a Web
-                    // session selects a different model.
-                    let run_client = match project
-                        .config()
-                        .client_for(ClientPurpose::Conversation, Some(&model_used))
-                    {
-                        Ok(client) => client,
-                        Err(err) => {
-                            tracing::warn!(model = %model_used, error = %err, "resolved run client build failed");
-                            drop(project_transition);
-                            if let Some(ready) = ready_tx.take() {
-                                let _ = ready.send(());
-                            }
-                            if ensure_ws_project_generation(&s, &tx2, project.generation()).await {
-                                let _ = send_ws_project_msg(
-                                    &s,
-                                    &tx2,
-                                    project.generation(),
-                                    ServerMsg::Error {
-                                        error: model_client_error(
-                                            project.config(),
-                                            &model_used,
-                                            &err,
-                                            "build_model_client",
-                                        ),
-                                    },
-                                )
-                                .await;
-                            }
-                            return;
-                        }
-                    };
-
-                    let include_attachment_images = run_client
-                        .capabilities_for_model(&model_used)
-                        .status(nonoclaw_api::ProviderFeature::Images)
-                        .is_supported();
-                    let session_for_wire = session_for_run.clone();
-                    let attachment_max_chars = nonoclaw_engine::ContextBudget::chars(
-                        options.context_budget.attachment_tokens,
-                        options.chars_per_token,
-                    );
-                    let engine = QueryEngine::with_session(
-                        run_client,
-                        s.registry.clone(),
-                        s.todos.clone(),
-                        options,
-                        session_for_run,
-                        session_snapshot,
-                    );
-
-                    // Text extraction/OCR is always included. Raw image blocks
-                    // are added only when the selected provider accepts them
-                    // and the real encoded payload fits the attachment budget.
-                    let enriched = enrich_prompt_with_attachments(
-                        &prompt,
-                        &attachments,
-                        project.upload_dir(),
-                        include_attachment_images,
-                        attachment_max_chars,
-                    );
-                    let controller = RunController::new(
-                        engine
-                            .run_context(project.cwd().to_path_buf())
-                            .with_transport_redaction(history_redaction_enabled(project.config())),
-                    );
-                    if run_lease.set_controller(controller.clone()).await.is_err() {
-                        drop(project_transition);
-                        if let Some(ready) = ready_tx.take() {
-                            let _ = ready.send(());
-                        }
-                        if ensure_ws_project_generation(&s, &tx2, project.generation()).await {
-                            let _ = send_ws_project_msg(
-                                &s,
-                                &tx2,
-                                project.generation(),
-                                safe_error(
-                                    ErrorCode::Internal,
-                                    "the reserved run slot was lost",
-                                    true,
-                                    "run_lease",
-                                ),
-                            )
-                            .await;
-                        }
-                        return;
-                    }
-                    *active_for_run.lock().await = Some(controller.clone());
-                    drop(project_transition);
-                    if let Some(ready) = ready_tx.take() {
-                        let _ = ready.send(());
-                    }
-
-                    tracing::debug!(
-                        "starting engine run (attachments: {})",
-                        attachments.as_ref().map(|a| a.len()).unwrap_or(0)
-                    );
-                    let tx_for_events = tx2.clone();
-                    let session_for_events = session_for_wire.clone();
-                    let completion = controller
-                        .start(engine, enriched, move |sequenced| {
-                            let tx_for_events = tx_for_events.clone();
-                            let session_for_events = session_for_events.clone();
-                            async move {
-                                tracing::debug!(
-                                    run_id = %sequenced.run_id,
-                                    sequence = sequenced.sequence,
-                                    "engine event emitted (payload omitted)"
-                                );
-                                let message = event_message(&session_for_events, sequenced).await;
-                                send_msg(&tx_for_events, message).await;
-                            }
-                        })
-                        .wait()
-                        .await;
-
-                    let terminal = completion.terminal;
-                    let revision = session_for_wire
-                        .snapshot()
-                        .await
-                        .map(|snapshot| snapshot.revision)
-                        .unwrap_or_default();
-                    // Level-1 RL label: persist the terminal outcome + heuristic reward.
-                    {
-                        let (status, detail, turns) = match (&terminal.status, &terminal.reason) {
-                            (RunTerminalStatus::Done, reason) => {
-                                let turns = terminal.result.as_ref().map(|r| r.turns).unwrap_or(0);
-                                let detail = match reason {
-                                    nonoclaw_engine::RunFinishReason::Completed { detail } => {
-                                        detail.clone()
-                                    }
-                                    other => format!("{other:?}"),
-                                };
-                                ("done", detail, turns)
-                            }
-                            (RunTerminalStatus::Cancelled, reason) => {
-                                let detail = match reason {
-                                    nonoclaw_engine::RunFinishReason::Cancelled { reason } => {
-                                        reason.clone()
-                                    }
-                                    other => format!("{other:?}"),
-                                };
-                                ("cancelled", detail, 0)
-                            }
-                            (RunTerminalStatus::Error, reason) => {
-                                let detail = match reason {
-                                    nonoclaw_engine::RunFinishReason::Error { message, .. } => {
-                                        nonoclaw_core::redact_text(message)
-                                    }
-                                    other => format!("{other:?}"),
-                                };
-                                ("error", detail, 0)
-                            }
-                        };
-                        let (reward, detail) = nonoclaw_engine::jev_reward::run_reward_with_jev(
-                            status,
-                            &detail,
-                            turns,
-                            &nonoclaw_engine::session::RewardSignals::default(),
+                        position,
+                    },
+                    Err(QueueError::Full) => safe_error(
+                        ErrorCode::InvalidRequest,
+                        "the run queue for this session is full",
+                        false,
+                        "queue_full",
+                    ),
+                };
+                if matches!(msg, ServerMsg::RunQueued { .. }) {
+                    let _ = state
+                        .operation_registry
+                        .update(
+                            &operation.id,
+                            "waiting",
+                            Some("等待当前会话中的任务完成".into()),
+                            super::protocol::timestamp_ms(),
                         )
                         .await;
-                        if let Err(e) = session_for_wire
-                            .write_run_outcome(
-                                &terminal.run_id,
-                                status,
-                                reward,
-                                turns,
-                                &detail,
-                                &terminal.usage(),
-                                terminal.api_format().label(),
-                            )
-                            .await
-                        {
-                            tracing::warn!(error = %e, "failed to persist run outcome");
-                        }
-                    }
-                    let (
-                        protocol_version,
-                        run_id,
-                        session_id,
-                        session_revision,
-                        sequence,
-                        timestamp_ms,
-                    ) = terminal_fields(&terminal, revision);
-                    match terminal.status {
-                        RunTerminalStatus::Done => {
-                            let Some(r) = terminal.result else {
-                                send_msg(
-                                    &tx2,
-                                    ServerMsg::RunError {
-                                        protocol_version,
-                                        run_id,
-                                        session_id,
-                                        session_revision,
-                                        sequence,
-                                        timestamp_ms,
-                                        error: AppError::new(
-                                            ErrorCode::Internal,
-                                            "run completed without a result",
-                                            false,
-                                            "run",
-                                        )
-                                        .with_trace_id(Uuid::new_v4().to_string()),
-                                    },
-                                )
-                                .await;
-                                *active_for_run.lock().await = None;
-                                run_lease.finish().await;
-                                return;
-                            };
-                            tracing::info!(
-                                turns = r.turns,
-                                text_len = r.text.len(),
-                                "engine run complete"
-                            );
-                            // Accumulate real API token usage for the session so
-                            // the frontend can restore it after a page refresh.
-                            s.session_hub
-                                .accumulate_usage(&session_id, &r.usage, r.api_format)
-                                .await;
-                            // Incrementally refresh the session vector index
-                            // (fingerprints make unchanged files a no-op).
-                            {
-                                let cwd = project.cwd().to_path_buf();
-                                tokio::task::spawn_blocking(move || {
-                                    let root = nonoclaw_engine::session::home_root();
-                                    let Some(dir) = root.map(|r| {
-                                        r.join("projects")
-                                            .join(
-                                                cwd.to_string_lossy()
-                                                    .trim_start_matches('/')
-                                                    .replace('/', "-"),
-                                            )
-                                            .join("sessions")
-                                    }) else {
-                                        return;
-                                    };
-                                    if dir.is_dir() {
-                                        nonoclaw_tools::session_index::build_index(&cwd, &dir);
-                                    }
-                                });
-                            }
-                            let msg = ServerMsg::Done {
-                                protocol_version,
-                                run_id,
-                                session_id,
-                                session_revision,
-                                sequence,
-                                timestamp_ms,
-                                text: r.text,
-                                usage: serde_json::to_value(
-                                    nonoclaw_api::normalize_usage_to_anthropic_shape(
-                                        &r.usage,
-                                        r.api_format,
-                                    ),
-                                )
-                                .unwrap_or_default(),
-                                turns: r.turns,
-                                stop_reason: r.stop_reason.as_ref().map(|s| s.as_str().to_string()),
-                            };
-                            send_msg(&tx2, msg).await;
-
-                            // Refresh project context: git status / files may
-                            // have changed after the run.
-                            let current_model = s.active_model.lock().await.clone();
-                            let info = s
-                                .project_service
-                                .snapshot_for(Arc::clone(&project), &current_model)
-                                .await;
-                            send_msg(&tx2, ServerMsg::ProjectInfo { info: info.clone() }).await;
-
-                            // Push a refreshed session list so newly-persisted
-                            // sessions appear in the picker immediately.
-                            send_msg(
-                                &tx2,
-                                ServerMsg::SessionList {
-                                    sessions: list_sessions_wire_for(
-                                        s.session_service.clone(),
-                                        project.cwd().to_path_buf(),
-                                    )
-                                    .await,
-                                },
-                            )
-                            .await;
-
-                            // Broadcast updated messages + project info to all
-                            // other peers sharing this session.
-                            if let Some(ref cid) = sync_sid {
-                                s.session_hub
-                                    .sync(
-                                        cid,
-                                        &tx2,
-                                        history_redaction_enabled(s.project().config()),
-                                    )
-                                    .await;
-                                // Also push ProjectInfo refresh.
-                                let pi = ServerMsg::ProjectInfo { info };
-                                let peers = s.session_hub.peers(cid).await;
-                                let mut dead = Vec::new();
-                                for peer in peers {
-                                    if Arc::ptr_eq(&peer, &tx2) {
-                                        continue;
-                                    }
-                                    if !send_msg_ok(&peer, &pi).await {
-                                        dead.push(peer);
-                                    }
-                                }
-                                if !dead.is_empty() {
-                                    s.session_hub.remove_dead(cid, &dead).await;
-                                }
-                            }
-                        }
-                        RunTerminalStatus::Cancelled => {
-                            send_msg(
-                                &tx2,
-                                ServerMsg::Done {
-                                    protocol_version,
-                                    run_id,
-                                    session_id,
-                                    session_revision,
-                                    sequence,
-                                    timestamp_ms,
-                                    text: "Run cancelled.".into(),
-                                    usage: serde_json::json!({}),
-                                    turns: 0,
-                                    stop_reason: Some("cancelled".into()),
-                                },
-                            )
-                            .await;
-                        }
-                        RunTerminalStatus::Error => {
-                            let (reason_text, retryable, status) = match &terminal.reason {
-                                nonoclaw_engine::RunFinishReason::Error {
-                                    message,
-                                    retryable,
-                                    status,
-                                } => (nonoclaw_core::redact_text(message), *retryable, *status),
-                                other => (format!("{other:?}"), false, None),
-                            };
-                            tracing::error!(
-                                run_id = %run_id,
-                                retryable,
-                                ?status,
-                                reason = %reason_text,
-                                "engine run failed"
-                            );
-                            let error_message = safe_provider_failure_message(&reason_text, status);
-                            let error_code = if retryable || status.is_some() {
-                                ErrorCode::ProviderUnavailable
-                            } else {
-                                ErrorCode::Internal
-                            };
-                            let mut app_error =
-                                AppError::new(error_code, error_message, retryable, "run");
-                            if let Some(code) = status {
-                                app_error = app_error
-                                    .with_safe_details(serde_json::json!({ "status": code }));
-                            }
-                            send_msg(
-                                &tx2,
-                                ServerMsg::RunError {
-                                    protocol_version,
-                                    run_id,
-                                    session_id,
-                                    session_revision,
-                                    sequence,
-                                    timestamp_ms,
-                                    error: app_error.with_trace_id(Uuid::new_v4().to_string()),
-                                },
-                            )
-                            .await;
-                        }
-                    }
-                    *active_for_run.lock().await = None;
-                    run_lease.finish().await;
-                }));
-                // Do not accept a follow-up Cancel/Clear until the shared
-                // controller has been registered (or setup has failed).
-                let _ = ready_rx.await;
+                } else if matches!(msg, ServerMsg::Error { .. }) {
+                    let _ = state
+                        .operation_registry
+                        .finish(
+                            &operation.id,
+                            "failure",
+                            Some("运行队列已满".into()),
+                            super::protocol::timestamp_ms(),
+                        )
+                        .await;
+                }
+                socket.send(msg).await;
             }
 
             // ── Cancel ──────────────────────────────────────────────────────
             ClientMsg::Cancel => {
+                // Cancellation is deliberately independent of the project
+                // transition gate. A VM/file operation may temporarily hold
+                // that gate, and waiting for it here would leave the Stop
+                // button stuck while the run continues executing tools.
                 if let Some(ref sid) = shared_sid {
                     let _ = state
                         .session_hub
                         .cancel_run(sid, "user requested cancellation")
                         .await;
                 }
-                // Keep the local handle only as a join point; SessionHub owns
-                // cancellation so REST and every WebSocket peer see one run.
-                if let Some(controller) = active_controller.lock().await.as_ref() {
-                    controller.cancel("user requested cancellation");
-                }
-                if let Some(handle) = run_handle.take() {
-                    let _ = handle.await;
-                }
-                *active_controller.lock().await = None;
             }
 
             // ── Switch permission mode at runtime ──────────────────────────
             ClientMsg::SetPermissionMode { mode } => {
-                let project_transition = state.projects.lock_transition().await;
-                if state.project().generation() != project_generation {
-                    drop(project_transition);
-                    let _ = ensure_ws_project_generation(&state, &tx, project_generation).await;
+                let Some((project_transition, _)) = socket.lock_project().await else {
                     continue;
-                }
+                };
                 let new_mode = match mode.as_str() {
                     "auto" => nonoclaw_core::PermissionMode::Auto,
                     "bypass" | "bypassPermissions" => {
@@ -3046,64 +2538,37 @@ async fn handle_ws(
             ClientMsg::SetModel { name } => {
                 // Verify and update against one project while replacement is
                 // fenced, so a stale socket cannot overwrite the next model.
-                let project_transition = state.projects.lock_transition().await;
-                let project = state.project();
-                if project.generation() != project_generation {
-                    drop(project_transition);
-                    let _ = ensure_ws_project_generation(&state, &tx, project_generation).await;
+                let Some((project_transition, project)) = socket.lock_project().await else {
                     continue;
-                }
+                };
                 if project.config().all_models().iter().any(|p| p.name == name) {
                     // Only session state changes. Client credentials are derived
                     // per run from ResolvedConfig, avoiding process-wide races.
                     *state.active_model.lock().await = name.clone();
                     drop(project_transition);
                     tracing::info!(%name, "active model switched");
-                    if !ensure_ws_project_generation(&state, &tx, project_generation).await {
+                    if !socket.ensure_current().await {
                         continue;
                     }
                     // Push updated Info + ProjectInfo so the UI reflects the new model immediately.
-                    let info_message = ServerMsg::Info {
-                        model: name.clone(),
-                        auth_token: expose_remote_token.then(|| state.auth_token.clone()),
-                        redact_history: history_redaction_enabled(project.config()),
-                        available_models: project
-                            .config()
-                            .all_models()
-                            .iter()
-                            .filter(|p| p.is_conversation_model())
-                            .map(|p| ModelInfo {
-                                name: p.name.clone(),
-                                label: p.label.clone().unwrap_or_else(|| p.name.clone()),
-                                context_window: p.context_window,
-                                reasoning_efforts: p.reasoning_efforts.clone(),
-                            })
-                            .collect(),
-                        session_id: session
+                    let info_message = session_info(
+                        project.config(),
+                        name.clone(),
+                        session
                             .lock()
                             .await
                             .as_ref()
                             .map(|handle| handle.session.id().to_string())
                             .unwrap_or_default(),
-                    };
-                    if !send_ws_project_msg(&state, &tx, project_generation, info_message).await {
+                    );
+                    if !socket.send(info_message).await {
                         continue;
                     }
                     let info = state
                         .project_service
                         .snapshot_for(Arc::clone(&project), &name)
                         .await;
-                    if !ensure_ws_project_generation(&state, &tx, project_generation).await {
-                        continue;
-                    }
-                    if !send_ws_project_msg(
-                        &state,
-                        &tx,
-                        project_generation,
-                        ServerMsg::ProjectInfo { info },
-                    )
-                    .await
-                    {
+                    if !socket.send_current(ServerMsg::ProjectInfo { info }).await {
                         continue;
                     }
                 } else {
@@ -3112,67 +2577,129 @@ async fn handle_ws(
                 }
             }
 
+            ClientMsg::MigrateWorkspace { cwd, action } => {
+                let Some((transition, project)) = socket.lock_project().await else {
+                    continue;
+                };
+                match state
+                    .vm_lifecycle
+                    .migrate(&state, expose_remote_token, &cwd, action)
+                    .await
+                {
+                    Ok(archive) => {
+                        // Keep the initiating socket's handle. Empty sessions
+                        // have no transcript to resume after a reconnect.
+                        let next = state.project();
+                        socket.generation = next.generation();
+                        let mode = nonoclaw_tools::vm::project::project_mode(project.cwd());
+                        drop(transition);
+                        socket
+                            .send(ServerMsg::WorkspaceMigration {
+                                cwd,
+                                mode,
+                                archive: nonoclaw_core::display_path(&archive),
+                            })
+                            .await;
+                        let model = state.active_model.lock().await.clone();
+                        if let Some(sid) = &shared_sid {
+                            socket
+                                .send(session_info(next.config(), model.clone(), sid.clone()))
+                                .await;
+                        }
+                        socket
+                            .send_current(ServerMsg::ProjectsList {
+                                projects: state.project_registry.list().await,
+                                created_path: None,
+                            })
+                            .await;
+                        if !socket.send_file_tree().await {
+                            continue;
+                        }
+                        let info = state.project_service.snapshot_for(next, &model).await;
+                        socket.send_current(ServerMsg::ProjectInfo { info }).await;
+                    }
+                    Err(error) => {
+                        drop(transition);
+                        socket
+                            .send(safe_error(
+                                ErrorCode::InvalidRequest,
+                                format!("{error:#}"),
+                                false,
+                                "migrate_workspace",
+                            ))
+                            .await;
+                    }
+                }
+            }
             // ── Switch project working directory ──────────────────────
-            ClientMsg::SwitchProject { path, force } => {
+            request @ (ClientMsg::SwitchProject { .. } | ClientMsg::CreateProject { .. }) => {
+                use super::protocol::SyncStatus;
+                let previous_failure = failed_sync_target.take();
                 // Run startup and project replacement share this gate. Once it
                 // is held, a global active-run check cannot race with a new
                 // WS, REST, or AutoDream run acquiring its session lease.
-                let project_transition = state.projects.lock_transition().await;
-                if state.project().generation() != project_generation {
-                    drop(project_transition);
-                    let _ = ensure_ws_project_generation(&state, &tx, project_generation).await;
+                let Some((project_transition, current_project)) = socket.lock_project().await
+                else {
                     continue;
-                }
-                if state.session_hub.has_active_runs().await {
-                    if !force {
-                        drop(project_transition);
-                        if !ensure_ws_project_generation(&state, &tx, project_generation).await {
-                            continue;
+                };
+                let (path, force, force_sync) = match request {
+                    ClientMsg::SwitchProject {
+                        path,
+                        force,
+                        force_sync,
+                    } => (path, force, force_sync),
+                    ClientMsg::CreateProject {
+                        mode,
+                        name,
+                        path,
+                        source,
+                        branch,
+                    } => {
+                        let create = async {
+                            if !expose_remote_token {
+                                return Err("仅本机界面可以创建项目".to_string());
+                            }
+                            if std::env::var("NONOCLAW_VM_GITHUB_AUTH").as_deref() == Ok("app") {
+                                return Err(
+                                    "GitHub App 服务绑定了指定项目，不能在此服务中新建项目"
+                                        .to_string(),
+                                );
+                            }
+                            let cwd = nonoclaw_tools::vm::project::create_project(
+                                mode, &name, &path, &source, &branch,
+                            )
+                            .map_err(|e| format!("{e:#}"))?;
+                            let path = nonoclaw_core::display_path(&cwd);
+                            let projects = state.project_registry.add(&path).await?;
+                            Ok((path, projects))
                         }
-                        let _ = send_ws_project_msg(
-                            &state,
-                            &tx,
-                            project_generation,
-                            safe_error(
-                                ErrorCode::InvalidRequest,
-                                "cannot switch project while a run is active",
-                                false,
-                                "switch_project",
-                            ),
-                        )
                         .await;
-                        continue;
-                    }
-                    // The user confirmed the switch: cancel every active run
-                    // and wait for the leases to drain (bounded), then fall
-                    // through to the regular replacement below. The transition
-                    // lock stays held, so no new run can start meanwhile.
-                    if let Err(active) = state
-                        .session_hub
-                        .cancel_all_runs_and_wait("switching projects")
-                        .await
-                    {
-                        drop(project_transition);
-                        if !ensure_ws_project_generation(&state, &tx, project_generation).await {
-                            continue;
+                        match create {
+                            Ok((path, projects)) => {
+                                socket
+                                    .send(ServerMsg::ProjectsList {
+                                        projects,
+                                        created_path: Some(path.clone()),
+                                    })
+                                    .await;
+                                (path, false, false)
+                            }
+                            Err(reason) => {
+                                drop(project_transition);
+                                socket
+                                    .send_current(safe_error(
+                                        ErrorCode::InvalidRequest,
+                                        reason,
+                                        false,
+                                        "create_project",
+                                    ))
+                                    .await;
+                                continue;
+                            }
                         }
-                        let _ = send_ws_project_msg(
-                            &state,
-                            &tx,
-                            project_generation,
-                            safe_error(
-                                ErrorCode::InvalidRequest,
-                                format!("cannot switch project: {active} run(s) still cancelling"),
-                                true,
-                                "switch_project",
-                            ),
-                        )
-                        .await;
-                        continue;
                     }
-                }
-
-                let current_project = state.project();
+                    _ => unreachable!(),
+                };
                 // Accept both slash styles without byte-slicing arbitrary
                 // UTF-8 input. Relative paths resolve against one cwd snapshot.
                 let has_drive_prefix = path.as_bytes().get(1) == Some(&b':');
@@ -3188,23 +2715,47 @@ async fn handle_ws(
                 };
                 let Some(resolved) = joined.canonicalize().ok().filter(|p| p.is_dir()) else {
                     drop(project_transition);
-                    if !ensure_ws_project_generation(&state, &tx, project_generation).await {
-                        continue;
-                    }
-                    let _ = send_ws_project_msg(
-                        &state,
-                        &tx,
-                        project_generation,
-                        safe_error(
+                    socket
+                        .send_current(safe_error(
                             ErrorCode::InvalidRequest,
                             "project path is not a directory",
                             false,
                             "switch_project",
-                        ),
-                    )
-                    .await;
+                        ))
+                        .await;
                     continue;
                 };
+
+                if resolved == current_project.cwd() {
+                    continue;
+                }
+                if let Err(error) = nonoclaw_tools::vm::validate_github_auth(&resolved) {
+                    drop(project_transition);
+                    socket
+                        .send_current(safe_error(
+                            ErrorCode::InvalidRequest,
+                            error.to_string(),
+                            false,
+                            "switch_project",
+                        ))
+                        .await;
+                    continue;
+                }
+                if !force {
+                    let active_runs = state.session_hub.outstanding_count().await;
+                    if active_runs > 0 {
+                        drop(project_transition);
+                        let active_summary = state.session_hub.outstanding_summary().await;
+                        socket
+                            .send_current(ServerMsg::ProjectSwitchBlocked {
+                                path,
+                                active_runs,
+                                active_summary,
+                            })
+                            .await;
+                        continue;
+                    }
+                }
 
                 // Fully prepare config, skills, and upload storage before
                 // changing any globally visible project pointer.
@@ -3213,21 +2764,14 @@ async fn handle_ws(
                     Err(error) => {
                         tracing::warn!(kind = ?error.kind(), "project preparation failed");
                         drop(project_transition);
-                        if !ensure_ws_project_generation(&state, &tx, project_generation).await {
-                            continue;
-                        }
-                        let _ = send_ws_project_msg(
-                            &state,
-                            &tx,
-                            project_generation,
-                            safe_error(
+                        socket
+                            .send_current(safe_error(
                                 ErrorCode::Storage,
                                 "the new project could not be prepared",
                                 true,
                                 "switch_project",
-                            ),
-                        )
-                        .await;
+                            ))
+                            .await;
                         continue;
                     }
                 };
@@ -3256,58 +2800,86 @@ async fn handle_ws(
                     });
                 let Some(handle) = new_handle else {
                     drop(project_transition);
-                    if !ensure_ws_project_generation(&state, &tx, project_generation).await {
-                        continue;
-                    }
-                    let _ = send_ws_project_msg(
-                        &state,
-                        &tx,
-                        project_generation,
-                        safe_error(
+                    socket
+                        .send_current(safe_error(
                             ErrorCode::Storage,
                             "cannot open a session for the new project",
                             true,
                             "switch_project",
-                        ),
-                    )
-                    .await;
+                        ))
+                        .await;
                     continue;
                 };
+                let view = handle.session.clone();
                 let snapshot = match handle.session.snapshot().await {
                     Ok(snapshot) => snapshot,
                     Err(_) => {
                         drop(project_transition);
-                        if !ensure_ws_project_generation(&state, &tx, project_generation).await {
-                            continue;
-                        }
-                        let _ = send_ws_project_msg(
-                            &state,
-                            &tx,
-                            project_generation,
-                            safe_error(
+                        socket
+                            .send_current(safe_error(
                                 ErrorCode::Storage,
                                 "session snapshot is unavailable",
                                 true,
                                 "session_snapshot",
-                            ),
-                        )
-                        .await;
+                            ))
+                            .await;
                         continue;
                     }
                 };
                 let sid = handle.session.id().to_string();
 
+                // Only stop work once the destination is ready. Keep the
+                // transition gate until publication so no run can start.
+                if force {
+                    if let Err(active) = state
+                        .session_hub
+                        .cancel_all_runs_and_wait("switching projects")
+                        .await
+                    {
+                        drop(project_transition);
+                        socket
+                            .send_current(safe_error(
+                                ErrorCode::InvalidRequest,
+                                format!("仍有 {active} 个任务正在停止，项目未切换，请稍后重试"),
+                                true,
+                                "switch_project",
+                            ))
+                            .await;
+                        continue;
+                    }
+                }
+
                 // Persist old-project metadata, then swap every project-scoped
                 // input atomically and load metadata from the new project.
+                let notify = |status| ServerMsg::ProjectSync {
+                    path: path.clone(),
+                    status,
+                };
+                let force_sync =
+                    force_sync && !force && previous_failure.as_ref() == Some(&resolved);
+                if !socket.send_current(notify(SyncStatus::Syncing)).await {
+                    continue;
+                }
                 state.persist_pending_permissions().await;
+                if let Err(error) = state
+                    .vm_lifecycle
+                    .switch(&state, Arc::clone(&next), force_sync)
+                    .await
+                {
+                    tracing::warn!(%error, "VM sync blocked project switch");
+                    failed_sync_target = Some(resolved);
+                    drop(project_transition);
+                    socket.send_current(notify(SyncStatus::Failed)).await;
+                    continue;
+                }
                 state.pending_permissions.lock().await.clear();
                 state.pending_questions.lock().await.clear();
                 state.permission_meta.lock().await.clear();
                 state.question_meta.lock().await.clear();
                 *state.active_model.lock().await = selected_model.clone();
                 *state.permission_mode.lock().await = initial_permission_mode(next.config());
-                project_generation = next.generation();
-                state.projects.replace(Arc::clone(&next));
+                socket.generation = next.generation();
+                socket.send_current(notify(SyncStatus::Completed)).await;
                 state.load_pending_permissions().await;
 
                 state
@@ -3316,126 +2888,81 @@ async fn handle_ws(
                     .await;
                 shared_sid = Some(sid.clone());
                 *session.lock().await = Some(handle);
-                let new_cwd = next.cwd().to_path_buf();
-                let retarget = if !nonoclaw_tools::vm::same_dir(current_project.cwd(), &new_cwd) {
-                    nonoclaw_tools::vm::release_project_vms(current_project.cwd()).await;
-                    Some(new_cwd)
-                } else {
-                    None
-                };
                 drop(project_transition);
-                if let Some(cwd) = retarget {
-                    tokio::spawn(async move {
-                        nonoclaw_tools::vm::prewarm_default(&cwd).await;
-                    });
-                }
                 tracing::info!(dir = %resolved.display(), "project switched");
 
                 let cumulative_usage = state.session_hub.cumulative_usage_json(&sid).await;
-                if !ensure_ws_project_generation(&state, &tx, project_generation).await {
-                    continue;
-                }
-                if !send_ws_project_msg(
-                    &state,
-                    &tx,
-                    project_generation,
-                    messages_loaded(
-                        &sid,
-                        snapshot,
-                        cumulative_usage,
-                        history_redaction_enabled(state.project().config()),
-                    ),
-                )
-                .await
+                if !state
+                    .session_hub
+                    .feed(&sid)
+                    .await
+                    .attach(
+                        &tx,
+                        messages_loaded(
+                            &sid,
+                            snapshot,
+                            cumulative_usage,
+                            history_redaction_enabled(next.config()),
+                        ),
+                        &view,
+                        &state.session_hub,
+                        history_redaction_enabled(next.config()),
+                    )
+                    .await
                 {
                     continue;
                 }
-                if !ensure_ws_project_generation(&state, &tx, project_generation).await {
-                    continue;
-                }
-                if !send_ws_project_msg(
-                    &state,
-                    &tx,
-                    project_generation,
-                    ServerMsg::Info {
-                        model: selected_model.clone(),
-                        auth_token: expose_remote_token.then(|| state.auth_token.clone()),
-                        redact_history: history_redaction_enabled(next.config()),
-                        available_models: next
-                            .config()
-                            .all_models()
-                            .iter()
-                            .filter(|p| p.is_conversation_model())
-                            .map(|p| ModelInfo {
-                                name: p.name.clone(),
-                                label: p.label.clone().unwrap_or_else(|| p.name.clone()),
-                                context_window: p.context_window,
-                                reasoning_efforts: p.reasoning_efforts.clone(),
-                            })
-                            .collect(),
-                        session_id: sid,
-                    },
-                )
-                .await
+                if !socket
+                    .send_current(session_info(next.config(), selected_model.clone(), sid))
+                    .await
                 {
                     continue;
                 }
-                if !ensure_ws_project_generation(&state, &tx, project_generation).await {
+                if !socket.ensure_current().await {
                     continue;
                 }
-                let file_tree = state.project_service.file_tree_for(&next);
-                if !ensure_ws_project_generation(&state, &tx, project_generation).await {
-                    continue;
-                }
-                if !send_ws_project_msg(
-                    &state,
-                    &tx,
-                    project_generation,
-                    ServerMsg::FileTree {
-                        root: nonoclaw_core::display_path(next.cwd()),
-                        entries: file_tree,
-                    },
-                )
-                .await
-                {
+                state.project_registry.ensure(next.cwd()).await;
+                state.project_registry.mark_active(next.cwd()).await;
+                let projects = state.project_registry.list().await;
+                socket
+                    .send_current(ServerMsg::ProjectsList {
+                        projects,
+                        created_path: None,
+                    })
+                    .await;
+                let next_root = nonoclaw_core::display_path(next.cwd());
+                let (operations, next_cursor) = state
+                    .operation_registry
+                    .page(&next_root, None, None, 24)
+                    .await;
+                socket
+                    .send_current(ServerMsg::OperationSnapshot {
+                        project_root: next_root,
+                        operations,
+                        next_offset: next_cursor.as_ref().map(|_| 24),
+                        next_cursor,
+                    })
+                    .await;
+                if !socket.send_file_tree().await {
                     continue;
                 }
                 let sessions =
                     list_sessions_wire_for(state.session_service.clone(), next.cwd().to_path_buf())
                         .await;
-                if !ensure_ws_project_generation(&state, &tx, project_generation).await {
-                    continue;
-                }
-                if !send_ws_project_msg(
-                    &state,
-                    &tx,
-                    project_generation,
-                    ServerMsg::SessionList { sessions },
-                )
-                .await
+                if !socket
+                    .send_current(ServerMsg::SessionList { sessions })
+                    .await
                 {
                     continue;
                 }
-                if !ensure_ws_project_generation(&state, &tx, project_generation).await {
+                if !socket.ensure_current().await {
                     continue;
                 }
                 let info = state
                     .project_service
                     .snapshot_for(Arc::clone(&next), &selected_model)
                     .await;
-                if !ensure_ws_project_generation(&state, &tx, project_generation).await {
-                    continue;
-                }
-                if !send_ws_project_msg(
-                    &state,
-                    &tx,
-                    project_generation,
-                    ServerMsg::ProjectInfo { info },
-                )
-                .await
-                {
-                    continue;
-                }
+                socket.send_current(ServerMsg::ProjectInfo { info }).await;
             }
 
             // ── Clear (in-memory only; on-disk transcript is the archive) ───
@@ -3446,27 +2973,20 @@ async fn handle_ws(
                     .as_ref()
                     .map(|handle| handle.session.clone());
                 let Some(canonical) = canonical else {
-                    let _ = send_ws_project_msg(
-                        &state,
-                        &tx,
-                        project_generation,
-                        safe_error(
+                    socket
+                        .send(safe_error(
                             ErrorCode::InvalidRequest,
                             "no session is selected",
                             false,
                             "clear_session",
-                        ),
-                    )
-                    .await;
+                        ))
+                        .await;
                     continue;
                 };
                 let clear_session_id = canonical.id().to_string();
-                let project_transition = state.projects.lock_transition().await;
-                if state.project().generation() != project_generation {
-                    drop(project_transition);
-                    let _ = ensure_ws_project_generation(&state, &tx, project_generation).await;
+                let Some((project_transition, _)) = socket.lock_project().await else {
                     continue;
-                }
+                };
 
                 // Cancel and wait while run startup is fenced, then replace the
                 // old run with a non-cancellable mutation lease. No new writer
@@ -3480,14 +3000,8 @@ async fn handle_ws(
                     CancelRunResult::NotCancellable | CancelRunResult::TimedOut
                 ) {
                     drop(project_transition);
-                    if !ensure_ws_project_generation(&state, &tx, project_generation).await {
-                        continue;
-                    }
-                    let _ = send_ws_project_msg(
-                        &state,
-                        &tx,
-                        project_generation,
-                        safe_error(
+                    socket
+                        .send_current(safe_error(
                             ErrorCode::InvalidRequest,
                             if cancel_result == CancelRunResult::TimedOut {
                                 "the active run did not stop in time"
@@ -3496,20 +3010,12 @@ async fn handle_ws(
                             },
                             true,
                             "clear_session",
-                        ),
-                    )
-                    .await;
+                        ))
+                        .await;
                     continue;
                 }
                 // A locally owned run may belong to the previously selected
                 // session; cancel it as a defensive connection-local fallback.
-                if let Some(controller) = active_controller.lock().await.as_ref() {
-                    controller.cancel("session cleared");
-                }
-                if let Some(handle) = run_handle.take() {
-                    let _ = handle.await;
-                }
-                *active_controller.lock().await = None;
                 let clear_lease = match state
                     .session_hub
                     .try_acquire_run(&clear_session_id, None)
@@ -3518,21 +3024,14 @@ async fn handle_ws(
                     Ok(lease) => lease,
                     Err(()) => {
                         drop(project_transition);
-                        if !ensure_ws_project_generation(&state, &tx, project_generation).await {
-                            continue;
-                        }
-                        let _ = send_ws_project_msg(
-                            &state,
-                            &tx,
-                            project_generation,
-                            safe_error(
+                        socket
+                            .send_current(safe_error(
                                 ErrorCode::InvalidRequest,
                                 "this session already has active work",
                                 true,
                                 "clear_session",
-                            ),
-                        )
-                        .await;
+                            ))
+                            .await;
                         continue;
                     }
                 };
@@ -3563,18 +3062,14 @@ async fn handle_ws(
                 let snapshot = match canonical.snapshot().await {
                     Ok(snapshot) => snapshot,
                     Err(_) => {
-                        let _ = send_ws_project_msg(
-                            &state,
-                            &tx,
-                            project_generation,
-                            safe_error(
+                        socket
+                            .send(safe_error(
                                 ErrorCode::Storage,
                                 "session snapshot is unavailable",
                                 true,
                                 "session_snapshot",
-                            ),
-                        )
-                        .await;
+                            ))
+                            .await;
                         clear_lease.finish().await;
                         continue;
                     }
@@ -3614,18 +3109,14 @@ async fn handle_ws(
                     .as_ref()
                     .map(|handle| handle.session.clone());
                 let Some(canonical) = canonical else {
-                    let _ = send_ws_project_msg(
-                        &state,
-                        &tx,
-                        project_generation,
-                        safe_error(
+                    socket
+                        .send(safe_error(
                             ErrorCode::InvalidRequest,
                             "no session is selected",
                             false,
                             "compact_session",
-                        ),
-                    )
-                    .await;
+                        ))
+                        .await;
                     continue;
                 };
                 let compact_session_id = canonical.id().to_string();
@@ -3653,21 +3144,10 @@ async fn handle_ws(
                     .await;
                     continue;
                 }
-                if let Some(controller) = active_controller.lock().await.as_ref() {
-                    controller.cancel("manual compaction requested");
-                }
-                if let Some(handle) = run_handle.take() {
-                    let _ = handle.await;
-                }
-                *active_controller.lock().await = None;
 
-                let project_transition = state.projects.lock_transition().await;
-                let project = state.project();
-                if project.generation() != project_generation {
-                    drop(project_transition);
-                    let _ = ensure_ws_project_generation(&state, &tx, project_generation).await;
+                let Some((project_transition, project)) = socket.lock_project().await else {
                     continue;
-                }
+                };
                 // Reserve the session before reading its transcript. The
                 // snapshot and the compaction engine then describe the same
                 // exclusive interval, rather than a stale pre-lease view.
@@ -3679,21 +3159,14 @@ async fn handle_ws(
                     Ok(lease) => lease,
                     Err(()) => {
                         drop(project_transition);
-                        if !ensure_ws_project_generation(&state, &tx, project_generation).await {
-                            continue;
-                        }
-                        let _ = send_ws_project_msg(
-                            &state,
-                            &tx,
-                            project_generation,
-                            safe_error(
+                        socket
+                            .send_current(safe_error(
                                 ErrorCode::InvalidRequest,
                                 "this session already has active work",
                                 true,
                                 "compact_session",
-                            ),
-                        )
-                        .await;
+                            ))
+                            .await;
                         continue;
                     }
                 };
@@ -3702,21 +3175,14 @@ async fn handle_ws(
                     Err(_) => {
                         compact_lease.finish().await;
                         drop(project_transition);
-                        if !ensure_ws_project_generation(&state, &tx, project_generation).await {
-                            continue;
-                        }
-                        let _ = send_ws_project_msg(
-                            &state,
-                            &tx,
-                            project_generation,
-                            safe_error(
+                        socket
+                            .send_current(safe_error(
                                 ErrorCode::Storage,
                                 "session snapshot is unavailable",
                                 true,
-                                "session_snapshot",
-                            ),
-                        )
-                        .await;
+                                "compact_session",
+                            ))
+                            .await;
                         continue;
                     }
                 };
@@ -3731,7 +3197,8 @@ async fn handle_ws(
                     None,
                     None,
                     None,
-                    tx.clone(),
+                    None,
+                    state.session_hub.feed(&compact_session_id).await,
                     Arc::clone(&state.pending_permissions),
                     *state.permission_mode.lock().await,
                     Arc::clone(project.skills_manager()),
@@ -3748,23 +3215,16 @@ async fn handle_ws(
                         tracing::warn!(model = %compact_for_model, error = %err, "compact client build failed");
                         compact_lease.finish().await;
                         drop(project_transition);
-                        if !ensure_ws_project_generation(&state, &tx, project_generation).await {
-                            continue;
-                        }
-                        let _ = send_ws_project_msg(
-                            &state,
-                            &tx,
-                            project_generation,
-                            ServerMsg::Error {
+                        socket
+                            .send_current(ServerMsg::Error {
                                 error: model_client_error(
                                     project.config(),
                                     &compact_for_model,
                                     &err,
                                     "build_model_client",
                                 ),
-                            },
-                        )
-                        .await;
+                            })
+                            .await;
                         continue;
                     }
                 };
@@ -3880,12 +3340,9 @@ async fn handle_ws(
                 request_id,
                 decision,
             } => {
-                let project_transition = state.projects.lock_transition().await;
-                if state.project().generation() != project_generation {
-                    drop(project_transition);
-                    let _ = ensure_ws_project_generation(&state, &tx, project_generation).await;
+                let Some((project_transition, _)) = socket.lock_project().await else {
                     continue;
-                }
+                };
                 let Some(session_id) = shared_sid.as_ref() else {
                     continue;
                 };
@@ -3903,12 +3360,9 @@ async fn handle_ws(
                 drop(project_transition);
             }
             ClientMsg::QuestionAnswer { request_id, answer } => {
-                let project_transition = state.projects.lock_transition().await;
-                if state.project().generation() != project_generation {
-                    drop(project_transition);
-                    let _ = ensure_ws_project_generation(&state, &tx, project_generation).await;
+                let Some((project_transition, _)) = socket.lock_project().await else {
                     continue;
-                }
+                };
                 let Some(session_id) = shared_sid.as_ref() else {
                     continue;
                 };
@@ -3922,26 +3376,775 @@ async fn handle_ws(
             }
         }
     }
-    // The connection owns its active run. Disconnecting cancels the complete
-    // tree (provider stream, tools, child agents, and event consumer).
-    if let Some(controller) = active_controller.lock().await.as_ref() {
-        controller.cancel("websocket disconnected");
-    }
-    if let Some(handle) = run_handle.take() {
-        let _ = handle.await;
-    }
-    // Note on Factor 6: pending permission metadata remains in the shared
-    // `permission_meta` map after disconnection. The run itself is cancelled,
-    // so resolving it via REST returns 410 Gone. Stale entries are cleaned up
-    // lazily on next access. A future improvement would decouple run lifetime
-    // from WebSocket lifetime to enable true cross-connection pause/resume.
     // Loop exited — stop the keepalive pinger for this connection.
     ping_handle.abort();
+    operation_handle.abort();
+    // Flush the close handshake even if another sender still holds this sink.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        tx.lock().await.close().await
+    })
+    .await;
     // Connection closed — remove this Tx from the shared session's broadcast
     // list so we don't keep trying to send to a dead peer.
     if let Some(ref sid) = shared_sid {
         state.session_hub.disconnect(sid, &tx).await;
     }
+}
+
+async fn launch_run(
+    state: Arc<AppState>,
+    project: Arc<ProjectContext>,
+    project_transition: tokio::sync::OwnedMutexGuard<()>,
+    mut run_lease: super::session_hub::RunLease,
+    session_for_run: nonoclaw_engine::Session,
+    request: QueuedRun,
+    origin: Option<super::protocol::Tx>,
+    operation_id: Option<String>,
+) {
+    let session_id = session_for_run.id().to_string();
+    let feed = state.session_hub.feed(&session_id).await;
+    execute_run(
+        &state,
+        project,
+        project_transition,
+        &mut run_lease,
+        session_for_run,
+        request,
+        origin,
+        &feed,
+    )
+    .await;
+
+    if let Some(id) = operation_id.as_deref() {
+        let status = run_lease
+            .terminal_status()
+            .map(|status| match status {
+                RunTerminalStatus::Done => "success",
+                RunTerminalStatus::Cancelled => "info",
+                RunTerminalStatus::Error => "failure",
+            })
+            .unwrap_or("failure");
+        let _ = state
+            .operation_registry
+            .finish(
+                id,
+                status,
+                Some("任务已结束".into()),
+                super::protocol::timestamp_ms(),
+            )
+            .await;
+    }
+
+    feed.finish().await;
+    state
+        .pending_permissions
+        .lock()
+        .await
+        .retain(|(sid, _), _| sid != &session_id);
+    state
+        .permission_meta
+        .lock()
+        .await
+        .retain(|(sid, _), _| sid != &session_id);
+    state
+        .pending_questions
+        .lock()
+        .await
+        .retain(|(sid, _), _| sid != &session_id);
+    state
+        .question_meta
+        .lock()
+        .await
+        .retain(|(sid, _), _| sid != &session_id);
+    run_lease.finish().await;
+    state.session_hub.prune(&session_id).await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_run(
+    state: &AppState,
+    project: Arc<ProjectContext>,
+    project_transition: tokio::sync::OwnedMutexGuard<()>,
+    run_lease: &mut super::session_hub::RunLease,
+    session_for_run: nonoclaw_engine::Session,
+    request: QueuedRun,
+    origin: Option<super::protocol::Tx>,
+    feed: &super::live::RunFeed,
+) {
+    use super::live::send_msg;
+    let QueuedRun {
+        prompt,
+        model,
+        reasoning_effort,
+        harness_mode,
+        max_turns,
+        append_system_prompt,
+        arguments,
+        attachments,
+        ..
+    } = request;
+    let session_id = session_for_run.id().to_owned();
+    let session_snapshot = match session_for_run.snapshot().await {
+        Ok(snapshot) => snapshot,
+        Err(_) => {
+            drop(project_transition);
+            feed.send(safe_error(
+                ErrorCode::Storage,
+                "session snapshot is unavailable",
+                true,
+                "run",
+            ))
+            .await;
+            return;
+        }
+    };
+
+    let session_snapshot_wire = messages_loaded(
+        &session_id,
+        session_snapshot.clone(),
+        state.session_hub.cumulative_usage_json(&session_id).await,
+        history_redaction_enabled(project.config()),
+    );
+
+    let model_used = if let Some(m) = model.clone() {
+        m
+    } else {
+        state.active_model.lock().await.clone()
+    };
+
+    // Fork context: if the user typed /skill-name and the skill
+    // has context: "fork", execute it as an isolated sub-agent
+    // instead of injecting inline.
+    let fork_body: Option<String> = {
+        let mut mgr = project.skills_manager().write().unwrap();
+        // Extract skill name from prompt: "/name args..." -> "name"
+        let skill_name = prompt
+            .strip_prefix('/')
+            .and_then(|rest| rest.split_whitespace().next())
+            .unwrap_or("");
+        if !skill_name.is_empty() {
+            if let Some(skill) = mgr.get_skill(skill_name) {
+                if skill.context.as_deref() == Some("fork") {
+                    mgr.activate_slash_command(skill_name);
+                    let args = arguments.as_deref().unwrap_or("");
+                    let sid = &session_id;
+                    let body = substitute_arguments(
+                        &skill.body,
+                        args,
+                        &skill.argument_names,
+                        Some(&skill.source),
+                        Some(sid),
+                    );
+                    tracing::info!(name = skill_name, "executing skill in fork context");
+                    Some(body)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    // If executing in fork context: run as a fresh sub-engine.
+    if let Some(body) = fork_body {
+        let qr: Arc<dyn QuestionResolver> = Arc::new(WsQuestionResolver {
+            pending: Arc::clone(&state.pending_questions),
+            meta: Arc::clone(&state.question_meta),
+            tx: feed.clone(),
+            session_id: session_id.clone(),
+        });
+        let fork_opts = {
+            let mut o = build_options(
+                project.config(),
+                model_used.clone(),
+                None,
+                Some(body.clone()),
+                arguments.clone(),
+                None,
+                harness_mode,
+                feed.clone(),
+                Arc::clone(&state.pending_permissions),
+                *state.permission_mode.lock().await,
+                Arc::clone(project.skills_manager()),
+                Arc::clone(&state.background_registry),
+                Arc::clone(&state.permission_meta),
+                session_id.clone(),
+            );
+            o.max_turns = o.max_turns.min(20);
+            o.is_non_interactive = true;
+            o.question_resolver = Some(qr);
+            o
+        };
+        let fork_client = match project
+            .config()
+            .client_for(ClientPurpose::Subagent, Some(&model_used))
+        {
+            Ok(client) => client,
+            Err(err) => {
+                tracing::warn!(model = %model_used, error = %err, "subagent client build failed");
+                drop(project_transition);
+
+                feed.send(ServerMsg::Error {
+                    error: model_client_error(
+                        project.config(),
+                        &model_used,
+                        &err,
+                        "build_subagent_client",
+                    ),
+                })
+                .await;
+                return;
+            }
+        };
+        let fork_limits = RunLimits {
+            max_turns: fork_opts.max_turns,
+            max_budget_usd: fork_opts.max_budget_usd,
+            context_window: None,
+            wall_time_limit_seconds: fork_opts.wall_time_limit_seconds,
+        };
+        let fork_engine = QueryEngine::new(
+            fork_client,
+            state.registry.clone(),
+            state.todos.clone(),
+            fork_opts,
+        );
+        let controller = RunController::new(
+            RunContext::new(
+                session_for_run.id(),
+                project.cwd().to_path_buf(),
+                model_used.clone(),
+                fork_limits,
+            )
+            .with_transport_redaction(history_redaction_enabled(project.config())),
+        );
+        if run_lease.set_controller(controller.clone()).await.is_err() {
+            drop(project_transition);
+
+            feed.send(safe_error(
+                ErrorCode::Internal,
+                "the reserved run slot was lost",
+                true,
+                "run_lease",
+            ))
+            .await;
+            return;
+        }
+        feed.start(
+            controller.context().run_id.clone(),
+            &session_id,
+            &prompt,
+            &session_snapshot_wire,
+            origin,
+        )
+        .await;
+        drop(project_transition);
+
+        let tx_for_fork_events = feed.clone();
+        let session_for_fork_events = session_for_run.clone();
+        let completion = controller
+            .start(
+                fork_engine,
+                MessageContent::from_text(&body),
+                move |sequenced| {
+                    let tx_for_fork_events = tx_for_fork_events.clone();
+                    let session_for_fork_events = session_for_fork_events.clone();
+                    async move {
+                        let message = event_message(&session_for_fork_events, sequenced).await;
+                        send_msg(&tx_for_fork_events, message).await;
+                    }
+                },
+            )
+            .wait()
+            .await;
+        let terminal = completion.terminal;
+        let revision = session_for_run
+            .snapshot()
+            .await
+            .map(|snapshot| snapshot.revision)
+            .unwrap_or_default();
+        let (protocol_version, run_id, session_id, session_revision, sequence, timestamp_ms) =
+            terminal_fields(&terminal, revision);
+        match terminal.status {
+            RunTerminalStatus::Done => {
+                if let Some(result) = terminal.result {
+                    send_msg(
+                        feed,
+                        ServerMsg::Done {
+                            protocol_version,
+                            run_id,
+                            session_id,
+                            session_revision,
+                            sequence,
+                            timestamp_ms,
+                            text: result.text,
+                            usage: serde_json::to_value(
+                                nonoclaw_api::normalize_usage_to_anthropic_shape(
+                                    &result.usage,
+                                    result.api_format,
+                                ),
+                            )
+                            .unwrap_or_default(),
+                            turns: result.turns,
+                            stop_reason: result
+                                .stop_reason
+                                .as_ref()
+                                .map(|s| s.as_str().to_string()),
+                        },
+                    )
+                    .await;
+                } else {
+                    send_msg(
+                        feed,
+                        ServerMsg::RunError {
+                            protocol_version,
+                            run_id,
+                            session_id,
+                            session_revision,
+                            sequence,
+                            timestamp_ms,
+                            error: AppError::new(
+                                ErrorCode::Internal,
+                                "fork run completed without a result",
+                                false,
+                                "fork_run",
+                            )
+                            .with_trace_id(Uuid::new_v4().to_string()),
+                        },
+                    )
+                    .await;
+                }
+            }
+            RunTerminalStatus::Cancelled => {
+                send_msg(
+                    feed,
+                    ServerMsg::Done {
+                        protocol_version,
+                        run_id,
+                        session_id,
+                        session_revision,
+                        sequence,
+                        timestamp_ms,
+                        text: "Run cancelled.".into(),
+                        usage: serde_json::json!({}),
+                        turns: 0,
+                        stop_reason: Some("cancelled".into()),
+                    },
+                )
+                .await;
+            }
+            RunTerminalStatus::Error => {
+                send_msg(
+                    feed,
+                    ServerMsg::RunError {
+                        protocol_version,
+                        run_id,
+                        session_id,
+                        session_revision,
+                        sequence,
+                        timestamp_ms,
+                        error: AppError::new(
+                            ErrorCode::Internal,
+                            "fork execution failed",
+                            false,
+                            "fork_run",
+                        )
+                        .with_trace_id(Uuid::new_v4().to_string()),
+                    },
+                )
+                .await;
+            }
+        }
+
+        return;
+    }
+
+    let mut options = build_options(
+        project.config(),
+        model_used.clone(),
+        max_turns,
+        append_system_prompt.clone(),
+        arguments.clone(),
+        reasoning_effort.clone(),
+        harness_mode,
+        feed.clone(),
+        Arc::clone(&state.pending_permissions),
+        *state.permission_mode.lock().await,
+        Arc::clone(project.skills_manager()),
+        Arc::clone(&state.background_registry),
+        Arc::clone(&state.permission_meta),
+        session_id.clone(),
+    );
+
+    // Question resolver (per-run to avoid oneshot key clashes).
+    let qr: Arc<dyn QuestionResolver> = Arc::new(WsQuestionResolver {
+        pending: Arc::clone(&state.pending_questions),
+        meta: Arc::clone(&state.question_meta),
+        tx: feed.clone(),
+        session_id: session_id.clone(),
+    });
+    options.question_resolver = Some(qr);
+
+    // Resolve credentials/format from the same immutable
+    // snapshot. No process environment is changed when a Web
+    // session selects a different model.
+    let run_client = match project
+        .config()
+        .client_for(ClientPurpose::Conversation, Some(&model_used))
+    {
+        Ok(client) => client,
+        Err(err) => {
+            tracing::warn!(model = %model_used, error = %err, "resolved run client build failed");
+            drop(project_transition);
+
+            feed.send(ServerMsg::Error {
+                error: model_client_error(
+                    project.config(),
+                    &model_used,
+                    &err,
+                    "build_model_client",
+                ),
+            })
+            .await;
+            return;
+        }
+    };
+
+    let include_attachment_images = run_client
+        .capabilities_for_model(&model_used)
+        .status(nonoclaw_api::ProviderFeature::Images)
+        .is_supported();
+    let session_for_wire = session_for_run.clone();
+    let attachment_max_chars = nonoclaw_engine::ContextBudget::chars(
+        options.context_budget.attachment_tokens,
+        options.chars_per_token,
+    );
+    let engine = QueryEngine::with_session(
+        run_client,
+        state.registry.clone(),
+        state.todos.clone(),
+        options,
+        session_for_run,
+        session_snapshot,
+    );
+
+    // Text extraction/OCR is always included. Raw image blocks
+    // are added only when the selected provider accepts them
+    // and the real encoded payload fits the attachment budget.
+    let enriched = enrich_prompt_with_attachments(
+        &prompt,
+        &attachments,
+        project.upload_dir(),
+        include_attachment_images,
+        attachment_max_chars,
+    );
+    let controller = RunController::new(
+        engine
+            .run_context(project.cwd().to_path_buf())
+            .with_transport_redaction(history_redaction_enabled(project.config())),
+    );
+    if run_lease.set_controller(controller.clone()).await.is_err() {
+        drop(project_transition);
+
+        feed.send(safe_error(
+            ErrorCode::Internal,
+            "the reserved run slot was lost",
+            true,
+            "run_lease",
+        ))
+        .await;
+        return;
+    }
+    feed.start(
+        controller.context().run_id.clone(),
+        &session_id,
+        &prompt,
+        &session_snapshot_wire,
+        origin,
+    )
+    .await;
+    drop(project_transition);
+
+    tracing::debug!(
+        "starting engine run (attachments: {})",
+        attachments.as_ref().map(|a| a.len()).unwrap_or(0)
+    );
+    let tx_for_events = feed.clone();
+    let session_for_events = session_for_wire.clone();
+    let completion = controller
+        .start(engine, enriched, move |sequenced| {
+            let tx_for_events = tx_for_events.clone();
+            let session_for_events = session_for_events.clone();
+            async move {
+                tracing::debug!(
+                    run_id = %sequenced.run_id,
+                    sequence = sequenced.sequence,
+                    "engine event emitted (payload omitted)"
+                );
+                let message = event_message(&session_for_events, sequenced).await;
+                send_msg(&tx_for_events, message).await;
+            }
+        })
+        .wait()
+        .await;
+
+    let terminal = completion.terminal;
+    let revision = session_for_wire
+        .snapshot()
+        .await
+        .map(|snapshot| snapshot.revision)
+        .unwrap_or_default();
+    // Level-1 RL label: persist the terminal outcome + heuristic reward.
+    {
+        let (status, detail, turns) = match (&terminal.status, &terminal.reason) {
+            (RunTerminalStatus::Done, reason) => {
+                let turns = terminal.result.as_ref().map(|r| r.turns).unwrap_or(0);
+                let detail = match reason {
+                    nonoclaw_engine::RunFinishReason::Completed { detail } => detail.clone(),
+                    other => format!("{other:?}"),
+                };
+                ("done", detail, turns)
+            }
+            (RunTerminalStatus::Cancelled, reason) => {
+                let detail = match reason {
+                    nonoclaw_engine::RunFinishReason::Cancelled { reason } => reason.clone(),
+                    other => format!("{other:?}"),
+                };
+                ("cancelled", detail, 0)
+            }
+            (RunTerminalStatus::Error, reason) => {
+                let detail = match reason {
+                    nonoclaw_engine::RunFinishReason::Error { message, .. } => {
+                        nonoclaw_core::redact_text(message)
+                    }
+                    other => format!("{other:?}"),
+                };
+                ("error", detail, 0)
+            }
+        };
+        let (reward, detail) = nonoclaw_engine::jev_reward::run_reward_with_jev(
+            status,
+            &detail,
+            turns,
+            &nonoclaw_engine::session::RewardSignals::default(),
+        )
+        .await;
+        if let Err(e) = session_for_wire
+            .write_run_outcome(
+                &terminal.run_id,
+                status,
+                reward,
+                turns,
+                &detail,
+                &terminal.usage(),
+                terminal.api_format().label(),
+            )
+            .await
+        {
+            tracing::warn!(error = %e, "failed to persist run outcome");
+        }
+    }
+    let (protocol_version, run_id, session_id, session_revision, sequence, timestamp_ms) =
+        terminal_fields(&terminal, revision);
+    match terminal.status {
+        RunTerminalStatus::Done => {
+            let Some(r) = terminal.result else {
+                send_msg(
+                    feed,
+                    ServerMsg::RunError {
+                        protocol_version,
+                        run_id,
+                        session_id,
+                        session_revision,
+                        sequence,
+                        timestamp_ms,
+                        error: AppError::new(
+                            ErrorCode::Internal,
+                            "run completed without a result",
+                            false,
+                            "run",
+                        )
+                        .with_trace_id(Uuid::new_v4().to_string()),
+                    },
+                )
+                .await;
+
+                return;
+            };
+            tracing::info!(
+                turns = r.turns,
+                text_len = r.text.len(),
+                "engine run complete"
+            );
+            // Accumulate real API token usage for the session so
+            // the frontend can restore it after a page refresh.
+            state
+                .session_hub
+                .accumulate_usage(&session_id, &r.usage, r.api_format)
+                .await;
+            // Incrementally refresh the session vector index
+            // (fingerprints make unchanged files a no-op).
+            {
+                let cwd = project.cwd().to_path_buf();
+                tokio::task::spawn_blocking(move || {
+                    let root = nonoclaw_engine::session::home_root();
+                    let Some(dir) = root.map(|r| {
+                        r.join("projects")
+                            .join(
+                                cwd.to_string_lossy()
+                                    .trim_start_matches('/')
+                                    .replace('/', "-"),
+                            )
+                            .join("sessions")
+                    }) else {
+                        return;
+                    };
+                    if dir.is_dir() {
+                        nonoclaw_tools::session_index::build_index(&cwd, &dir);
+                    }
+                });
+            }
+            let msg = ServerMsg::Done {
+                protocol_version,
+                run_id,
+                session_id,
+                session_revision,
+                sequence,
+                timestamp_ms,
+                text: r.text,
+                usage: serde_json::to_value(nonoclaw_api::normalize_usage_to_anthropic_shape(
+                    &r.usage,
+                    r.api_format,
+                ))
+                .unwrap_or_default(),
+                turns: r.turns,
+                stop_reason: r.stop_reason.as_ref().map(|s| s.as_str().to_string()),
+            };
+            send_msg(feed, msg).await;
+
+            // Refresh project context: git status / files may
+            // have changed after the run.
+            let current_model = state.active_model.lock().await.clone();
+            let info = state
+                .project_service
+                .snapshot_for(Arc::clone(&project), &current_model)
+                .await;
+            send_msg(feed, ServerMsg::ProjectInfo { info }).await;
+
+            // Push a refreshed session list so newly-persisted
+            // sessions appear in the picker immediately.
+            send_msg(
+                feed,
+                ServerMsg::SessionList {
+                    sessions: list_sessions_wire_for(
+                        state.session_service.clone(),
+                        project.cwd().to_path_buf(),
+                    )
+                    .await,
+                },
+            )
+            .await;
+        }
+        RunTerminalStatus::Cancelled => {
+            send_msg(
+                feed,
+                ServerMsg::Done {
+                    protocol_version,
+                    run_id,
+                    session_id,
+                    session_revision,
+                    sequence,
+                    timestamp_ms,
+                    text: "Run cancelled.".into(),
+                    usage: serde_json::json!({}),
+                    turns: 0,
+                    stop_reason: Some("cancelled".into()),
+                },
+            )
+            .await;
+        }
+        RunTerminalStatus::Error => {
+            let (reason_text, retryable, status) = match &terminal.reason {
+                nonoclaw_engine::RunFinishReason::Error {
+                    message,
+                    retryable,
+                    status,
+                } => (nonoclaw_core::redact_text(message), *retryable, *status),
+                other => (format!("{other:?}"), false, None),
+            };
+            tracing::error!(
+                run_id = %run_id,
+                retryable,
+                ?status,
+                reason = %reason_text,
+                "engine run failed"
+            );
+            let error_message = safe_provider_failure_message(&reason_text, status);
+            let error_code = if retryable || status.is_some() {
+                ErrorCode::ProviderUnavailable
+            } else {
+                ErrorCode::Internal
+            };
+            let mut app_error = AppError::new(error_code, error_message, retryable, "run");
+            if let Some(code) = status {
+                app_error = app_error.with_safe_details(serde_json::json!({ "status": code }));
+            }
+            send_msg(
+                feed,
+                ServerMsg::RunError {
+                    protocol_version,
+                    run_id,
+                    session_id,
+                    session_revision,
+                    sequence,
+                    timestamp_ms,
+                    error: app_error.with_trace_id(Uuid::new_v4().to_string()),
+                },
+            )
+            .await;
+        }
+    }
+}
+
+// One worker per nonempty queue. Register before checking availability so a
+// completion between the check and the await cannot strand a prompt.
+async fn drain_queue(state: Arc<AppState>, session: nonoclaw_engine::Session) {
+    let sid = session.id().to_owned();
+    let hub = &state.session_hub;
+    let notify = hub.drain_notify_for(&sid).await;
+    loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let guard = state.projects.lock_transition().await;
+        if hub.queue_len(&sid).await.is_none() {
+            break;
+        }
+        let Some((lease, run)) = hub.next_dispatchable(&sid).await else {
+            drop(guard);
+            notified.await;
+            continue;
+        };
+        let project = state.project();
+        if project.generation() != run.project_generation {
+            lease.finish().await;
+            continue;
+        }
+        let operation_id = run.operation_id.clone();
+        tokio::spawn(launch_run(
+            state.clone(),
+            project,
+            guard,
+            lease,
+            session.clone(),
+            run,
+            None,
+            operation_id,
+        ));
+    }
+    hub.prune(&sid).await;
 }
 
 #[cfg(test)]
@@ -4106,8 +4309,14 @@ mod characterization_tests {
             ClientMsg::PermissionDecision { .. } => "permission_decision",
             ClientMsg::QuestionAnswer { .. } => "question_answer",
             ClientMsg::FileTree => "file_tree",
+            ClientMsg::FileTreeExpand { .. } => "file_tree_expand",
+            ClientMsg::ToolSchema { .. } => "tool_schema",
             ClientMsg::OpenFile { .. } => "open_file",
+            ClientMsg::SddAction { .. } => "sdd_action",
+            ClientMsg::GitAction { .. } => "git_action",
+            ClientMsg::GitRefresh => "git_refresh",
             ClientMsg::ProjectInfoRefresh => "project_info_refresh",
+            ClientMsg::ProviderBalanceCheck { .. } => "provider_balance_check",
             ClientMsg::ModelsHealthCheck => "models_health_check",
             ClientMsg::GitShow { .. } => "git_show",
             ClientMsg::SessionPrompts { .. } => "session_prompts",
@@ -4116,8 +4325,11 @@ mod characterization_tests {
             ClientMsg::SetModel { .. } => "set_model",
             ClientMsg::SwitchProject { .. } => "switch_project",
             ClientMsg::ListProjects => "list_projects",
+            ClientMsg::MigrateWorkspace { .. } => "migrate_workspace",
+            ClientMsg::CreateProject { .. } => "create_project",
             ClientMsg::AddProject { .. } => "add_project",
             ClientMsg::RemoveProject { .. } => "remove_project",
+            ClientMsg::OperationHistory { .. } => "operation_history",
         }
     }
 
@@ -4151,7 +4363,16 @@ mod characterization_tests {
                 r#"{"type":"open_file","path":"src/main.rs","force_code":true}"#,
                 "open_file",
             ),
+            (
+                r#"{"type":"git_action","cwd":"/one","action":{"kind":"inspect"}}"#,
+                "git_action",
+            ),
+            (r#"{"type":"git_refresh"}"#, "git_refresh"),
             (r#"{"type":"project_info_refresh"}"#, "project_info_refresh"),
+            (
+                r#"{"type":"provider_balance_check"}"#,
+                "provider_balance_check",
+            ),
             (r#"{"type":"models_health_check"}"#, "models_health_check"),
             (r#"{"type":"git_show","sha":"abc123"}"#, "git_show"),
             (
@@ -4254,11 +4475,24 @@ mod characterization_tests {
             git: None,
             context_window: None,
             compact_threshold: 80_000,
+            runtime_budget: serde_json::Value::Null,
+            wiki_pages: 0,
             public_url: None,
             provider_balances: vec![],
             model_providers: vec![],
             video_tasks_in_flight: 0,
             proxy: nonoclaw_engine::ProxyStatus::pending(),
+            runtime: crate::project_info::ProjectRuntimeState {
+                execution_mode: nonoclaw_tools::vm::project::ProjectMode::Local,
+                workspace_authority: "host",
+                git_authority: "host",
+                workspace_root: "/fixture".into(),
+                git_source: "host",
+                vm_status: "not_required",
+                vm_backend: None,
+                vm_instance: None,
+                vm_ready: false,
+            },
         };
         let system_probe = project_info.system.clone();
         let messages = vec![
@@ -4313,6 +4547,8 @@ mod characterization_tests {
                 auth_token: Some("t".into()),
                 redact_history: true,
                 available_models: vec![],
+                harness_mode: "lean".into(),
+                project_root: "/project".into(),
             },
             ServerMsg::SessionList { sessions: vec![] },
             ServerMsg::MessagesLoaded {
@@ -4321,6 +4557,7 @@ mod characterization_tests {
                 revision: 1,
                 timestamp_ms: 1,
                 messages: vec![],
+                display_messages: vec![],
                 cumulative_usage: serde_json::json!({}),
                 total: 0,
                 traces: vec![],
@@ -4333,9 +4570,22 @@ mod characterization_tests {
                 system: system_probe,
             },
             ServerMsg::ProjectInfo { info: project_info },
+            ServerMsg::ProviderBalances {
+                balances: vec![],
+                fetched_at_ms: 1,
+            },
             ServerMsg::GitShow {
                 sha: "abc".into(),
                 output: "patch".into(),
+            },
+            ServerMsg::ProjectSync {
+                path: "/other".into(),
+                status: super::super::protocol::SyncStatus::Failed,
+            },
+            ServerMsg::ProjectSwitchBlocked {
+                path: "/other".into(),
+                active_runs: 2,
+                active_summary: Some("执行中：测试任务".into()),
             },
         ];
         let tags: Vec<_> = messages
@@ -4362,7 +4612,10 @@ mod characterization_tests {
                 "file_tree",
                 "system_probe",
                 "project_info",
-                "git_show"
+                "provider_balances",
+                "git_show",
+                "project_sync",
+                "project_switch_blocked"
             ]
         );
     }

@@ -10,6 +10,8 @@ mod dream;
 mod evolution;
 mod fork_api;
 mod http_error;
+mod live;
+mod operation_registry;
 mod permission_api;
 pub(crate) mod project_context;
 mod project_registry;
@@ -22,6 +24,7 @@ mod speech_service;
 mod static_service;
 mod upload_service;
 mod video_service;
+mod vm_lifecycle;
 mod vm_screen_service;
 
 pub use connection::serve;

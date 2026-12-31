@@ -1,0 +1,19 @@
+task,profile,cap,timestamp,seconds,status,stop,turns,models,tools,denied,judge,discovery,cache_creation_input_tokens,cache_read_input_tokens,input_tokens,output_tokens,total
+format,ultra,8,1797813367.2888272,5.86,0,Completed,3,deepseek-v4-flash,Read Edit,0,pass,0,0,5760,3154,753,9667
+format,lean,8,1797813375.1561263,5.42,0,Completed,3,deepseek-v4-flash,Read Edit,0,pass,0,0,5248,3196,834,9278
+audit,lean,8,1797813382.5839067,2.78,0,Completed,3,deepseek-v4-flash,Read Edit,0,pass,0,0,7424,3507,333,11264
+audit,ultra,8,1797813387.3718336,2.67,0,Completed,3,deepseek-v4-flash,Read Edit,0,pass,0,0,7296,3657,315,11268
+patch,ultra,8,1797813392.0475492,33.19,0,Completed,4,deepseek-v4-flash,Read Read Edit,0,pass,0,0,17792,1483,8173,27448
+patch,lean,8,1797813427.3215961,9.41,0,Completed,3,deepseek-v4-flash,Read Edit,0,pass,0,0,6528,1328,1697,9553
+search,lean,8,1797813438.7425346,4.88,0,Completed,6,deepseek-v4-flash,Bash Grep Glob Glob Glob Read Read Read Edit,1,pass,0,0,12800,3297,806,16903
+search,ultra,8,1797813445.629782,6.01,0,Completed,7,deepseek-v4-flash,Bash ToolSearch ToolSearch ToolSearch Glob Grep Read Read Read Edit,1,pass,3,0,14976,4255,998,20229
+label,ultra,8,1797813453.6484876,5.74,0,MaxTurns,8,deepseek-v4-flash,Bash ToolSearch ToolSearch Grep ToolSearch Glob Read Read Edit,1,pass,3,0,13312,5177,927,19416
+label,lean,8,1797813461.3920586,6.61,0,Completed,6,deepseek-v4-flash,Grep Bash Read Bash Edit,1,pass,0,0,12544,1786,1353,15683
+portable,lean,8,1797813470.0086777,7.69,0,MaxTurns,8,deepseek-v4-flash,Grep Bash Bash Glob Read Read Read Edit Edit Edit Bash Read,2,pass,0,0,24960,4319,1366,30645
+portable,ultra,8,1797813479.7024415,11.9,0,MaxTurns,8,deepseek-v4-flash,Bash ToolSearch ToolSearch Grep ToolSearch Glob Read Read Read Edit,1,fail,3,0,13696,5449,761,19906
+search,ultra,16,1797813493.6095023,11.23,0,Completed,9,deepseek-v4-flash,Bash ToolSearch ToolSearch Grep ToolSearch Glob Read Read Read Edit,1,pass,3,0,18816,4999,867,24682
+search,lean,16,1797813506.8470702,7.78,0,Completed,7,deepseek-v4-flash,Bash Bash Grep Glob Glob Glob Read Read Read Edit Read,2,pass,0,0,20096,3286,1364,24746
+label,lean,16,1797813516.6355982,12.41,0,Completed,8,deepseek-v4-flash,Grep Bash Glob Glob Glob Read Read Edit,1,pass,0,0,18176,3293,2393,23862
+label,ultra,16,1797813531.0603416,10.62,0,Completed,7,deepseek-v4-flash,Bash ToolSearch Grep Glob Read Read Read Edit,1,pass,1,0,14592,3579,1805,19976
+portable,ultra,16,1797813543.699597,11.69,0,Completed,9,deepseek-v4-flash,Bash Bash Bash Bash Bash Read Read Edit Bash,4,pass,0,0,23296,4350,1481,29127
+portable,lean,16,1797813557.3950517,6.46,0,Completed,7,deepseek-v4-flash,Bash Grep Glob Glob Read Read Read Edit Edit Read,1,pass,0,0,19584,4790,1195,25569

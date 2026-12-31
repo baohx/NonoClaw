@@ -29,6 +29,18 @@ pub fn is_sensitive_path(path: &std::path::Path) -> bool {
         }
     };
 
+    sensitive_name(&canon)
+}
+
+/// Check a guest path lexically before a VM file is copied into the host
+/// spool. Guest paths are not canonicalized on the host, so use the same
+/// conservative component/name denylist directly.
+pub fn is_sensitive_guest_path(path: &str) -> bool {
+    sensitive_name(std::path::Path::new(path))
+}
+
+/// Also used for historical paths that must never be resolved on the host.
+pub(crate) fn sensitive_name(canon: &std::path::Path) -> bool {
     let parts: Vec<String> = canon
         .components()
         .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
@@ -129,5 +141,13 @@ mod tests {
         assert!(!is_sensitive_path(&p("~/.config/Code/settings.json")));
         assert!(!is_sensitive_path(&p("~/.config/nvim/init.vim")));
         assert!(!is_sensitive_path(&p("/home/user/project/tls_test.pub")));
+    }
+
+    #[test]
+    fn guest_credential_paths_are_blocked_before_copy() {
+        assert!(is_sensitive_guest_path("/root/.ssh/id_ed25519"));
+        assert!(is_sensitive_guest_path("/workspace/app/.env.production"));
+        assert!(is_sensitive_guest_path("/home/user/.aws/credentials"));
+        assert!(!is_sensitive_guest_path("/workspace/app/src/main.rs"));
     }
 }

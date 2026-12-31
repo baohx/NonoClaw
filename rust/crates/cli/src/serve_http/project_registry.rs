@@ -17,6 +17,8 @@ use super::protocol::RegisteredProject;
 struct RegistryDocument {
     #[serde(default)]
     projects: Vec<RegisteredProject>,
+    #[serde(default)]
+    last_path: Option<String>,
 }
 
 /// Shared, persistently-backed project registry.
@@ -51,21 +53,25 @@ impl ProjectRegistry {
 
     fn snapshot(doc: &RegistryDocument) -> Vec<RegisteredProject> {
         let mut projects = doc.projects.clone();
+        for entry in &mut projects {
+            entry.mode = Some(nonoclaw_tools::vm::project::project_mode(&entry.path));
+            entry.can_rollback = nonoclaw_tools::vm::workspace_migration::can_rollback(&entry.path);
+        }
         projects.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
         projects
     }
 
-    async fn persist(&self, doc: &RegistryDocument) {
+    fn persist(&self, doc: &RegistryDocument) -> std::io::Result<()> {
         if self.file.as_os_str().is_empty() {
-            return;
+            return Ok(());
         }
-        let tmp = self.file.with_extension("json.tmp");
-        let Ok(text) = serde_json::to_string_pretty(doc) else {
-            return;
-        };
-        if std::fs::write(&tmp, text).is_ok() {
-            let _ = std::fs::rename(&tmp, &self.file);
-        }
+        let parent = self.file.parent().unwrap();
+        std::fs::create_dir_all(parent)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        serde_json::to_writer_pretty(&mut tmp, doc)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(&self.file)?;
+        Ok(())
     }
 
     /// Current entries, sorted for stable display.
@@ -78,35 +84,60 @@ impl ProjectRegistry {
     /// must be a directory. Returns the up-to-date full list.
     pub(super) async fn add(&self, path: &str) -> Result<Vec<RegisteredProject>, String> {
         let canonical = canonical_project_dir(path)?;
+        nonoclaw_tools::vm::project::validate_project_dir(&canonical).map_err(|e| e.to_string())?;
         let mut doc = self.state.lock().await;
         if !doc.projects.iter().any(|p| p.path == canonical) {
             doc.projects.push(RegisteredProject {
+                can_rollback: false,
+                mode: None,
                 name: project_name(&canonical),
                 path: canonical,
                 added_at: chrono::Utc::now().to_rfc3339(),
             });
-            self.persist(&doc).await;
+            if let Err(e) = self.persist(&doc) {
+                doc.projects.pop();
+                return Err(format!("无法保存项目列表，目录已保留，可重新添加: {e}"));
+            }
         }
         Ok(Self::snapshot(&doc))
     }
 
-    /// Remove the entry matching `path` (compared after canonicalization when
-    /// the path still resolves). Refuses to remove the active project.
+    /// Remove the entry matching `path`. Existing paths are canonicalized so
+    /// equivalent spellings still work. Missing paths are matched against the
+    /// stored absolute path directly, which lets the registry forget projects
+    /// whose directories were removed outside the UI. Refuses to remove the
+    /// active project.
     pub(super) async fn remove(
         &self,
         path: &str,
         active_cwd: &Path,
     ) -> Result<Vec<RegisteredProject>, String> {
-        let canonical = canonical_project_dir(path)?;
-        let active = canonical_project_dir(&active_cwd.to_string_lossy())
-            .unwrap_or_else(|_| active_cwd.to_path_buf());
-        if canonical == active {
-            return Err("cannot remove the active project".to_string());
+        if path.trim().is_empty() {
+            return Err("project path is empty".to_string());
         }
         let mut doc = self.state.lock().await;
-        if doc.projects.iter().any(|p| p.path == canonical) {
-            doc.projects.retain(|p| p.path != canonical);
-            self.persist(&doc).await;
+        let canonical = canonical_project_dir(path).ok();
+        let matches = |registered: &RegisteredProject| {
+            registered.path == Path::new(path)
+                || canonical
+                    .as_ref()
+                    .is_some_and(|resolved| registered.path == *resolved)
+        };
+        let Some(entry) = doc.projects.iter().find(|project| matches(project)) else {
+            return Ok(Self::snapshot(&doc));
+        };
+
+        let active = canonical_project_dir(&active_cwd.to_string_lossy())
+            .unwrap_or_else(|_| active_cwd.to_path_buf());
+        if entry.path == active {
+            return Err("cannot remove the active project".to_string());
+        }
+
+        let removed = entry.clone();
+        doc.projects.retain(|project| project.path != removed.path);
+        if let Err(e) = self.persist(&doc) {
+            doc.projects.push(removed);
+            return Err(format!("无法保存项目列表: {e}"));
         }
         Ok(Self::snapshot(&doc))
     }
@@ -116,6 +147,17 @@ impl ProjectRegistry {
     /// I/O failure is ignored, matching the ephemeral-registry fallback.
     pub(super) async fn ensure(&self, cwd: &Path) {
         let _ = self.add(&cwd.to_string_lossy()).await;
+        self.mark_active(cwd).await;
+    }
+
+    pub(super) async fn mark_active(&self, cwd: &Path) {
+        let mut doc = self.state.lock().await;
+        let path = cwd.to_string_lossy().into_owned();
+        if doc.last_path.as_deref() == Some(path.as_str()) {
+            return;
+        }
+        doc.last_path = Some(path);
+        let _ = self.persist(&doc);
     }
 }
 
@@ -205,5 +247,36 @@ mod tests {
             .await
             .unwrap();
         assert!(after.is_empty());
+    }
+
+    #[tokio::test]
+    async fn remove_drops_entry_when_directory_is_missing() {
+        let (dir, registry) = temp_registry();
+        let project = dir.path().join("deleted-project");
+        std::fs::create_dir(&project).unwrap();
+        let registered = std::fs::canonicalize(&project).unwrap();
+        registry.add(registered.to_str().unwrap()).await.unwrap();
+        std::fs::remove_dir(&project).unwrap();
+
+        let after = registry
+            .remove(registered.to_str().unwrap(), Path::new("/tmp/other"))
+            .await
+            .unwrap();
+        assert!(after.is_empty());
+        let persisted = std::fs::read_to_string(&registry.file).unwrap();
+        assert!(!persisted.contains("deleted-project"));
+    }
+
+    #[tokio::test]
+    async fn active_project_persists_for_desktop_restart() {
+        let (_dir, registry) = temp_registry();
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        registry.add(first.path().to_str().unwrap()).await.unwrap();
+        registry.add(second.path().to_str().unwrap()).await.unwrap();
+        registry.mark_active(second.path()).await;
+        let text = std::fs::read_to_string(&registry.file).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(saved["last_path"], second.path().to_string_lossy().as_ref());
     }
 }

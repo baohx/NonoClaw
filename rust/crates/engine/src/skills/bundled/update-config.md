@@ -19,7 +19,7 @@ Configure settings via settings.json. Handles hooks, permissions, environment va
 - **Set env var**: `env = {"NODE_ENV": "development"}`
 - **Change model**: `model = "claude-sonnet-4-5-20250929"`
 - **Set thinking**: `thinking = true`
-- **Proxy**: keep `proxy` set. `proxyMode` is `auto` (default: probe at startup, direct if down), `on` (always use it), or `off` (never export). Process `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` win. Applies on next start.
+- **Proxy** — Global or --settings proxyMode and proxy reload automatically. auto probes HTTPS through the proxy and switches to direct on failure until recovery. on requires the proxy. off disables explicit proxies. With no address set, the monitor checks HTTPS_PROXY, ALL_PROXY and HTTP_PROXY. Existing child processes retain their environment.
 
 ## Process
 1. Read the relevant settings file

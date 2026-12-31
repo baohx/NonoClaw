@@ -1,8 +1,9 @@
+import { Icon } from "./Icon";
 import { useRef, useCallback, useEffect, useState } from "react";
 import { useStore } from "../store";
 import { getBrowserAccessToken, sanitizeBrowserText } from "../security";
 import type { MediaAttachment } from "../store/slices";
-import type { AttachmentRef, PermissionMode, UploadResponse } from "../types";
+import type { AttachmentRef, HarnessMode, PermissionMode, UploadResponse } from "../types";
 
 interface Props {
   onSubmit: (text: string, attachments: AttachmentRef[], previewUrls?: Record<string, string>) => void;
@@ -19,6 +20,13 @@ interface Props {
 }
 
 const ALLOWED_EXT = ".pdf,.docx,.doc,.txt,.md,.markdown,.png,.jpg,.jpeg";
+type SlashCommand = { name: string; description: string; skill?: boolean };
+const BUILTIN_SLASH_COMMANDS: SlashCommand[] = [
+  { name: "clear", description: "清空当前对话" },
+  { name: "compact", description: "压缩上下文并保留当前任务" },
+  { name: "multi", description: "用多个模型依次比较同一个任务" },
+  { name: "sdd", description: "进入需求驱动开发流程" },
+];
 
 function authenticatedApiUrl(path: string): string {
   const token = getBrowserAccessToken(window.location.search);
@@ -42,21 +50,43 @@ export default function InputBox({ onSubmit, onCancel, onSetPermissionMode, onSe
   const removeMediaAttachment = useStore((state) => state.removeAttachment);
   const clearAttachments = useStore((state) => state.clearAttachments);
   const sessionId = useStore((state) => state.sessionId);
+  const harnessMode = useStore((state) => state.harnessMode);
+  const harnessDefault = useStore((state) => state.harnessDefault);
+  const setHarnessMode = useStore((state) => state.setHarnessMode);
   const model = useStore((state) => state.model);
   const availableModels = useStore((state) => state.availableModels);
+  const projectInfo = useStore((state) => state.projectInfo);
   const reasoningEffort = useStore((state) => state.reasoningEffort);
   const permissionMode = useStore((state) => state.permissionMode);
   const [dragOver, setDragOver] = useState(false);
+  const [slashSelection, setSlashSelection] = useState(0);
   const dragCounter = useRef(0);
   // Effort dial for the *current* model only. A stored effort that the newly
   // selected model does not declare is treated as unset so we never send an
   // undeclared level (the server would drop it anyway).
   const effortOptions = availableModels.find((item) => item.name === model)?.reasoning_efforts ?? [];
   const effectiveEffort = effortOptions.includes(reasoningEffort ?? "") ? reasoningEffort : undefined;
+  const slashQuery = draft.match(/^\/([^\s/]*)$/)?.[1];
+  const slashCommands: SlashCommand[] = slashQuery === undefined ? [] : [
+    ...BUILTIN_SLASH_COMMANDS,
+    ...(projectInfo?.skills ?? []).map((skill) => ({ name: skill.name, description: skill.description || "项目技能", skill: true })),
+  ].filter((command, index, all) =>
+    all.findIndex((item) => item.name === command.name) === index &&
+    (!slashQuery || command.name.toLowerCase().includes(slashQuery.toLowerCase()))
+  );
+
+  useEffect(() => {
+    setSlashSelection((current) => Math.min(current, Math.max(0, slashCommands.length - 1)));
+  }, [slashCommands.length, slashQuery]);
+
+  const chooseSlashCommand = useCallback((command: SlashCommand) => {
+    setDraft(`/${command.name}${command.skill || command.name === "sdd" || command.name === "multi" ? " " : ""}`);
+    requestAnimationFrame(() => textareaRef.current?.focus());
+  }, [setDraft]);
 
   useEffect(() => {
     textareaRef.current?.focus();
-  }, []);
+  }, [sessionId]);
 
   useEffect(() => {
     return () => {
@@ -222,9 +252,26 @@ export default function InputBox({ onSubmit, onCancel, onSetPermissionMode, onSe
           historyIdx.current = historyRef.current.length;
           setDraft(draftRef.current);
         }
+        return;
+      }
+      if (slashCommands.length > 0 && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+        event.preventDefault();
+        setSlashSelection((current) => event.key === "ArrowDown"
+          ? (current + 1) % slashCommands.length
+          : (current - 1 + slashCommands.length) % slashCommands.length);
+        return;
+      }
+      if (slashCommands.length > 0 && (event.key === "Enter" || event.key === "Tab")) {
+        event.preventDefault();
+        chooseSlashCommand(slashCommands[slashSelection]);
+        return;
+      }
+      if (event.key === "Escape" && slashCommands.length > 0) {
+        event.preventDefault();
+        setDraft("");
       }
     },
-    [draft, setDraft, submit]
+    [chooseSlashCommand, draft, setDraft, slashCommands, slashSelection, submit]
   );
 
   const canSend = draft.trim().length > 0 && !inputLocked && !attachments.some((attachment) => attachment.uploading);
@@ -299,6 +346,27 @@ export default function InputBox({ onSubmit, onCancel, onSetPermissionMode, onSe
         onDrop={handleDrop}
         onPaste={handlePaste}
       >
+        {slashCommands.length > 0 && (
+          <div className="composer__slash-menu" role="listbox" aria-label="斜杠命令">
+            <div className="composer__slash-title">命令和技能</div>
+            {slashCommands.map((command, index) => (
+              <button
+                key={command.name}
+                type="button"
+                role="option"
+                aria-selected={index === slashSelection}
+                className={index === slashSelection ? "is-selected" : ""}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => chooseSlashCommand(command)}
+              >
+                <code>/{command.name}</code>
+                <span>{command.description}</span>
+                {command.skill && <small>技能</small>}
+              </button>
+            ))}
+            <div className="composer__slash-help">↑↓ 选择 · Enter 或 Tab 插入 · Esc 关闭</div>
+          </div>
+        )}
         <textarea
           ref={textareaRef}
           className="composer__textarea"
@@ -306,7 +374,7 @@ export default function InputBox({ onSubmit, onCancel, onSetPermissionMode, onSe
           onKeyDown={handleKeyDown}
           onChange={(event) => setDraft(event.target.value)}
           disabled={inputLocked}
-          placeholder={inputLocked ? "connecting…" : "message NonoClaw…"}
+          placeholder={inputLocked ? "正在连接…" : "描述任务，或输入 / 选择技能"}
           rows={1}
         />
         <div className="composer__hint">
@@ -318,16 +386,10 @@ export default function InputBox({ onSubmit, onCancel, onSetPermissionMode, onSe
               aria-label="Attach files"
               title="Attach files (PDF, DOCX, TXT, MD, images)"
             >
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M21.44 11.05l-9.19 9.19a6 6 0 01-8.49-8.49l9.19-9.19a4 4 0 015.66 5.66l-9.2 9.19a2 2 0 01-2.83-2.83l8.49-8.48" />
-              </svg>
+              <Icon name="plus" size={20}/>
             </button>
-            <span className="composer__shortcuts">
-              <span className="composer__shortcut-key"><kbd>⌘/Ctrl</kbd> + <kbd>Enter</kbd></span>
-            </span>
             <div className="composer__run-options" aria-label="Next run settings">
               <label>
-                <span>model</span>
                 <select
                   aria-label="Model for next run"
                   value={model}
@@ -335,12 +397,30 @@ export default function InputBox({ onSubmit, onCancel, onSetPermissionMode, onSe
                   onChange={(event) => onSetModel(event.target.value)}
                   title={disabled ? "Model can be changed after this run finishes" : "Model for the next run"}
                 >
-                  {availableModels.map((item) => <option key={item.name} value={item.name}>{item.label || item.name}</option>)}
+                  {!availableModels.length && <option value={model}>{model || "加载模型…"}</option>}
+                  {availableModels.map((item) => <option key={item.name} value={item.name}>{item.label || item.name}{item.default ? " · 默认" : ""}</option>)}
                 </select>
               </label>
+              {harnessDefault && (
+                <label className="composer__harness">
+                  <select
+                    aria-label="下一条消息的模式"
+                    title={`当前项目 · ${harnessMode ? "手动选择" : "跟随设置"} · 下一条消息生效`}
+                    value={harnessMode ?? ""}
+                    disabled={inputLocked}
+                    onChange={(event) => setHarnessMode(event.target.value as HarnessMode || undefined)}
+                  >
+                    <option value="" hidden={!harnessMode}>{
+                      harnessMode ? `跟随设置（${harnessDefault}）` : harnessDefault[0].toUpperCase() + harnessDefault.slice(1)
+                    }</option>
+                    <option value="lean">Lean</option>
+                    <option value="ultra">Ultra</option>
+                    <option value="full">Full</option>
+                  </select>
+                </label>
+              )}
               {effortOptions.length > 0 && (
                 <label>
-                  <span>effort</span>
                   <select
                     aria-label="Reasoning effort for next run"
                     value={effectiveEffort ?? ""}
@@ -348,13 +428,13 @@ export default function InputBox({ onSubmit, onCancel, onSetPermissionMode, onSe
                     onChange={(event) => onSetReasoningEffort(event.target.value || undefined)}
                     title={disabled ? "Effort can be changed after this run finishes" : "Reasoning effort for the next run"}
                   >
-                    <option value="">default</option>
+                    <option value="">默认推理</option>
                     {effortOptions.map((level) => <option key={level} value={level}>{level}</option>)}
                   </select>
                 </label>
               )}
               <label>
-                <span>mode</span>
+                <Icon name="tool" size={14}/>
                 <select
                   aria-label="Execution mode for next run"
                   value={permissionMode}
@@ -362,16 +442,15 @@ export default function InputBox({ onSubmit, onCancel, onSetPermissionMode, onSe
                   onChange={(event) => onSetPermissionMode(event.target.value as PermissionMode)}
                   title={disabled ? "Execution mode can be changed after this run finishes" : "Permission policy for the next run"}
                 >
-                  <option value="default">Default</option>
-                  <option value="acceptEdits">Accept edits</option>
-                  <option value="auto">Auto</option>
-                  <option value="bypassPermissions">Bypass</option>
-                  <option value="plan">Plan</option>
-                  <option value="sandboxWorkspaceWrite">Sandbox write</option>
-                  <option value="sandboxReadOnly">Sandbox read-only</option>
+                  <option value="default">默认权限</option>
+                  <option value="acceptEdits">接受编辑</option>
+                  <option value="auto">自动权限</option>
+                  <option value="bypassPermissions">跳过权限检查</option>
+                  <option value="plan">计划</option>
+                  <option value="sandboxWorkspaceWrite">沙箱写入</option>
+                  <option value="sandboxReadOnly">沙箱只读</option>
                 </select>
               </label>
-              {disabled && <span className="composer__run-status" role="status">Run settings are locked until the current run ends.</span>}
             </div>
           </div>
           {disabled ? (
@@ -382,17 +461,16 @@ export default function InputBox({ onSubmit, onCancel, onSetPermissionMode, onSe
               aria-label={cancelling ? "Stopping…" : "Stop run (Esc)"}
               title="Esc"
             >
-              {cancelling ? "stopping…" : "stop"}
+              {cancelling ? "停止中" : "停止"}
             </button>
           ) : (
             <button
               className="composer__send"
               onClick={submit}
               disabled={!canSend}
-              aria-label="Send message"
+              aria-label="发送" title="发送 (Ctrl / ⌘ + Enter)"
             >
-              send
-              <span className="composer__send__arrow">↗</span>
+              <Icon name="up" size={19}/>
             </button>
           )}
         </div>

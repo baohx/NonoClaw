@@ -1,13 +1,16 @@
 import { useMemo, useState, useCallback, useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 import type { FileEntry } from "../types";
+import type { ClientMsg } from "../types";
 import { getBrowserAccessToken, getMobileAccessToken } from "../security";
 
 interface Props {
   root: string;
+  native: boolean;
   entries: FileEntry[];
   onOpen: (path: string, forceCode: boolean) => void;
   onRefresh: () => void;
+  onExpand: (path: string) => void;
   collapsed?: boolean;
   onToggleCollapsed?: () => void;
   onSwitchProject: (path: string) => void;
@@ -49,9 +52,10 @@ function fileGlyph(name: string): string {
   }
 }
 
-export default function FileTree({ root, entries, onOpen, onRefresh, collapsed, onToggleCollapsed, onSwitchProject }: Props) {
+export default function FileTree({ root, native, entries, onOpen, onRefresh, onExpand, collapsed, onToggleCollapsed, onSwitchProject }: Props) {
   // ALL directories collapsed by default — user expands what they need.
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set<string>());
+  const [loadedDirs, setLoadedDirs] = useState<Set<string>>(() => new Set<string>([""]));
   const [switcher, setSwitcher] = useState(false);
   const [switchPath, setSwitchPath] = useState("");
   const [menu, setMenu] = useState<{ entry: FileEntry; x: number; y: number } | null>(null);
@@ -77,27 +81,25 @@ export default function FileTree({ root, entries, onOpen, onRefresh, collapsed, 
   }, [menu, closeMenu]);
 
   const openMenu = useCallback((entry: FileEntry, element: HTMLButtonElement, x: number, y: number) => {
+    // The HTTP download endpoint serves host files only.
+    if (native) return;
     menuOrigin.current = element;
     setMenu({ entry, x, y });
-  }, []);
+  }, [native]);
 
   const download = useCallback((entry: FileEntry) => {
     if (entry.is_dir) return;
-    // Remote launches already hold the explicit QR token in their URL and no
-    // longer receive it back in Info frames. Local launches use the separate
-    // token kept only in memory after HttpOnly-ticket authentication.
+    // Remote launches carry the QR token in the URL. Local launches use the
+    // HttpOnly bootstrap cookie, so the form may omit a token entirely.
     const token = getBrowserAccessToken(window.location.search) || getMobileAccessToken();
-    if (!token) {
-      window.alert("Download requires an active access token.");
-      closeMenu();
-      return;
-    }
     const form = document.createElement("form");
     form.method = "POST";
     form.action = "/api/download";
     form.target = "nonoclaw-download-target";
     form.hidden = true;
-    for (const [name, value] of [["token", token], ["path", entry.path]]) {
+    const fields: Array<[string, string]> = [["path", entry.path]];
+    if (token) fields.unshift(["token", token]);
+    for (const [name, value] of fields) {
       const input = document.createElement("input");
       input.type = "hidden";
       input.name = name;
@@ -130,6 +132,7 @@ export default function FileTree({ root, entries, onOpen, onRefresh, collapsed, 
       for (const p of [...next]) if (!known.has(p)) next.delete(p);
       return next;
     });
+    setLoadedDirs(new Set([""]));
   }
 
   const dirPaths = useMemo(
@@ -151,13 +154,17 @@ export default function FileTree({ root, entries, onOpen, onRefresh, collapsed, 
   );
 
   const toggle = useCallback((path: string) => {
+    if (!loadedDirs.has(path)) {
+      onExpand(path);
+      setLoadedDirs((prev) => new Set(prev).add(path));
+    }
     setExpanded((prev) => {
       const next = new Set(prev);
       if (next.has(path)) next.delete(path);
       else next.add(path);
       return next;
     });
-  }, []);
+  }, [loadedDirs, onExpand]);
 
   const collapseAll = useCallback(() => setExpanded(new Set()), []);
 
@@ -264,7 +271,7 @@ export default function FileTree({ root, entries, onOpen, onRefresh, collapsed, 
                 openMenu(e, event.currentTarget, event.clientX, event.clientY);
               }}
               onKeyDown={(event) => contextKey(event, e)}
-              title={`${e.path} — click to open · shift+click for VS Code`}
+              title={native ? `${e.path} · 在 VM 桌面打开` : `${e.path} — click to open · shift+click for VS Code`}
             >
               <span className="tree-row__glyph">{fileGlyph(e.name)}</span>
               <span className="tree-row__name">{e.name}</span>
@@ -274,7 +281,7 @@ export default function FileTree({ root, entries, onOpen, onRefresh, collapsed, 
       </div>
       )}
       <iframe name="nonoclaw-download-target" className="download-target" title="Download target" />
-      {menu && createPortal(
+      {!native && menu && createPortal(
         <div
           className="filetree-menu"
           role="menu"

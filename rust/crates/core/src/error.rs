@@ -63,6 +63,44 @@ fn sanitize_identifier(value: &str, max_chars: usize) -> String {
     }
 }
 
+/// Keep VM preparation failures actionable without leaking host paths. The
+/// generic error boundary intentionally hides arbitrary tool output, but a
+/// workspace failure needs its guest-side reason to distinguish a missing
+/// directory, permissions, and a disconnected VM.
+fn safe_vm_workspace_detail(value: &str) -> String {
+    let lower = value.to_ascii_lowercase();
+    if lower.contains("bearer ")
+        || lower.contains("api_key")
+        || lower.contains("apikey")
+        || lower.contains("password")
+        || lower.contains("secret")
+    {
+        return "workspace preparation failed".into();
+    }
+    let mut out = String::with_capacity(value.len());
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let host = bytes[i..].starts_with(b"/home/") || bytes[i..].starts_with(b"/users/");
+        if host {
+            out.push_str("<host-path>");
+            i += 1;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+        } else {
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    let detail: String = out.chars().take(512).collect();
+    if detail.trim().is_empty() {
+        "workspace preparation failed".into()
+    } else {
+        detail
+    }
+}
+
 impl AppError {
     pub fn new(
         code: ErrorCode,
@@ -146,6 +184,13 @@ impl AppError {
                 operation,
             )
             .with_safe_details(json!({ "status": status })),
+            Error::Tool { tool, message } if tool == "VmWorkspace" => Self::new(
+                ErrorCode::Internal,
+                format!("VmWorkspace: {}", safe_vm_workspace_detail(message)),
+                error.is_retryable(),
+                operation,
+            )
+            .with_safe_details(json!({"tool": "VmWorkspace"})),
             Error::Tool { .. } | Error::Json(_) | Error::Io(_) | Error::Other(_) => Self::new(
                 ErrorCode::Internal,
                 "operation failed",
@@ -297,6 +342,20 @@ mod tests {
         assert!(!encoded.contains("Bearer"));
         assert!(!error.operation.contains('/'));
         assert!(!error.trace_id.as_deref().unwrap().contains('/'));
+    }
+
+    #[test]
+    fn vm_workspace_error_keeps_guest_reason_without_host_path() {
+        let error = AppError::from_core(
+            &Error::Tool {
+                tool: "VmWorkspace".into(),
+                message: "scp: realpath /home/baohx/NonoClaw/.nonoclaw/plans/: No such file".into(),
+            },
+            "run",
+        );
+        assert!(error.message.contains("VmWorkspace"));
+        assert!(error.message.contains("No such file"));
+        assert!(!error.message.contains("/home/baohx"));
     }
 
     #[test]

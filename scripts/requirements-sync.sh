@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# requirements-sync.sh — V1: PR 合并后自动回写需求说明书 + 刷新代码库结构图
+# requirements-sync.sh — 刷新代码库结构图，按需更新需求说明书
 #
 # 用法:
-#   scripts/requirements-sync.sh [--pr N] [--base HEAD~1] [--dry-run] [--graph-only]
+#   scripts/requirements-sync.sh [--pr N] [--base HEAD~1] [--dry-run] [--graph-only] [--apply]
 #
 # 做三件事:
 #   1. code-review-graph 增量刷新 (B13b) — 本地执行, 不走 LLM
-#   2. 生成需求书同步 prompt, 经 CLI one-shot headless run
+#   2. 按 --apply 生成需求书同步 prompt, 经 CLI one-shot headless run
 #      (--tag requirements-sync 隔离: auto-resume 和 dream 扫描均跳过)
 #   3. run 结束后校验 REQUIREMENTS.md 是否有 diff (exit 2 = 需求书没动)
 #
@@ -25,8 +25,14 @@ PR_NUMBER=""
 BASE="HEAD~1"
 DRY_RUN=0
 GRAPH_ONLY=0
+APPLY=0
 MODEL="${SYNC_MODEL:-}"
 NONOCLAW_BIN="${NONOCLAW_BIN:-nonoclaw}"
+SYNC_SETTINGS=""
+cleanup_sync_settings() {
+  [[ -z "$SYNC_SETTINGS" ]] || rm -f -- "$SYNC_SETTINGS"
+}
+trap cleanup_sync_settings EXIT
 PY="${CODE_REVIEW_GRAPH_PY:-python3.12}"
 
 while [[ $# -gt 0 ]]; do
@@ -35,6 +41,7 @@ while [[ $# -gt 0 ]]; do
     --base) BASE="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     --graph-only) GRAPH_ONLY=1; shift ;;
+    --apply) APPLY=1; shift ;;
     --model) MODEL="$2"; shift 2 ;;
     *) echo "unknown flag: $1" >&2; exit 1 ;;
   esac
@@ -62,10 +69,32 @@ fi
 
 [[ $GRAPH_ONLY -eq 1 ]] && { echo "[requirements-sync] --graph-only, exiting"; exit 0; }
 
+if [[ $APPLY -eq 0 && $DRY_RUN -eq 0 ]]; then
+  echo "[requirements-sync] automatic REQUIREMENTS.md editing is disabled; rerun with --apply to review and apply it"
+  exit 0
+fi
+
 if [[ $HAS_REQ -eq 0 ]]; then
   echo "[requirements-sync] no REQUIREMENTS.md found — skipping LLM sync (nothing to sync)" >&2
   exit 3
 fi
+
+# Never let the synchronizer overwrite a host/Codex edit. The staged check is
+# intentional too, because a staged requirements change is still user-owned.
+if [[ $DRY_RUN -eq 0 ]] && {
+  ! git diff --quiet -- "$REQ_FILE" || ! git diff --cached --quiet -- "$REQ_FILE";
+}; then
+  echo "[requirements-sync] $REQ_FILE has local changes; refusing to overwrite it" >&2
+  echo "[requirements-sync] commit, stash, or restore the file, then rerun with --apply" >&2
+  exit 2
+fi
+
+LOCK_DIR="$(git rev-parse --git-dir)/requirements-sync.lock"
+if [[ $DRY_RUN -eq 0 ]] && ! mkdir "$LOCK_DIR" 2>/dev/null; then
+  echo "[requirements-sync] another requirements sync is already running; leaving the file untouched" >&2
+  exit 2
+fi
+trap 'rm -rf -- "$LOCK_DIR"; cleanup_sync_settings' EXIT
 
 # ── 2. CLI one-shot headless run 同步需求书 (B13a) ────────────────────────
 # 权限设计: headless 下 accept-edits 只放行 Read/Write/Edit, Bash 会被
@@ -103,11 +132,19 @@ if ! command -v "$NONOCLAW_BIN" >/dev/null 2>&1; then
 fi
 
 REQ_BEFORE=$(git hash-object "$REQ_FILE")
+# This hook edits the checked-out host repository. Do not let the operator's
+# global VM policy redirect its Read/Edit tools into a separate guest tree.
+# The overlay is process-local and removed on every exit.
+SYNC_SETTINGS=$(mktemp "${TMPDIR:-/tmp}/nonoclaw-requirements-sync.XXXXXX.json")
+cat >"$SYNC_SETTINGS" <<'JSON'
+{"vm":{"defaultExecution":"host"}}
+JSON
 MODEL_ARGS=()
 [[ -n "$MODEL" ]] && MODEL_ARGS=(--model "$MODEL")
 "$NONOCLAW_BIN" \
   --tag requirements-sync \
   --permission-mode accept-edits \
+  --settings "$SYNC_SETTINGS" \
   --max-turns 12 \
   "${MODEL_ARGS[@]}" \
   "$PROMPT"

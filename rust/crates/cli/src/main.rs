@@ -107,6 +107,8 @@ enum OutputFormat {
     )
 )]
 struct Cli {
+    #[arg(long, hide = true, value_parser = ["schema", "validate", "wiki"])]
+    desktop_config: Option<String>,
     /// The prompt. If omitted, read from stdin.
     #[arg(help_heading = "Input & headless")]
     prompt: Vec<String>,
@@ -341,6 +343,9 @@ struct Cli {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Some(action) = cli.desktop_config.as_deref() {
+        return desktop_config(action);
+    }
     // `--print` is a preserved explicit-headless compatibility flag. All
     // non-server local invocations are headless, so reading it is sufficient.
     let _explicit_headless = cli.print;
@@ -399,31 +404,7 @@ async fn main() -> Result<()> {
         return remote::connect(addr, &req).await;
     }
 
-    // MCP server mode: speak JSON-RPC over stdio, expose built-in tools.
-    if cli.mcp_serve {
-        let (registry, _todos) = register_all();
-        let cwd = std::env::current_dir().context("no current directory")?;
-        return Ok(nonoclaw_tools::mcp_server::serve_stdin(&registry, &cwd).await?);
-    }
-
-    // Memory-only MCP server: expose just the Mneme memory system + Read (for
-    // spill retrieval) so an external harness can mount cross-session memory.
-    if cli.mcp_serve_memory {
-        let mut registry = nonoclaw_tools::ToolRegistry::new();
-        registry.register(std::sync::Arc::new(nonoclaw_tools::builtin::MemoryTool));
-        registry.register(std::sync::Arc::new(nonoclaw_tools::builtin::ReadTool));
-        let cwd = std::env::current_dir().context("no current directory")?;
-        return Ok(nonoclaw_tools::mcp_server::serve_stdin(&registry, &cwd).await?);
-    }
-
     let cwd = std::env::current_dir().context("no current directory")?;
-    let session_service = SessionService::new();
-
-    // --list-sessions prints and exits before any model call.
-    if cli.list_sessions {
-        list_and_exit(&session_service, &cwd);
-    }
-
     // Resolve every file/environment/MCP layer once. The immutable snapshot is
     // shared by headless, Web, remote server, compact, subagent, and doc-model
     // paths; resolution itself does not mutate process environment.
@@ -432,13 +413,48 @@ async fn main() -> Result<()> {
         cli.settings.as_deref(),
         cli.mcp_config.as_deref(),
     ));
+    nonoclaw_tools::vm::backend::configure_vm(resolved.settings().vm.clone().unwrap_or_default());
+
+    nonoclaw_tools::vm::validate_github_auth(&cwd)?;
+
+    if !cli.list_sessions {
+        nonoclaw_engine::start_proxy_monitor(cli.settings.clone()).await;
+    }
+
+    // MCP server mode: speak JSON-RPC over stdio, expose built-in tools.
+    if cli.mcp_serve {
+        let (registry, _todos) = register_all();
+        return Ok(nonoclaw_tools::mcp_server::serve_stdin(
+            &registry,
+            &cwd,
+            resolved.video_models(),
+        )
+        .await?);
+    }
+
+    // Memory-only MCP server: expose just the Mneme memory system + Read (for
+    // spill retrieval) so an external harness can mount cross-session memory.
+    if cli.mcp_serve_memory {
+        let mut registry = nonoclaw_tools::ToolRegistry::new();
+        registry.register(std::sync::Arc::new(nonoclaw_tools::builtin::MemoryTool));
+        registry.register(std::sync::Arc::new(nonoclaw_tools::builtin::ReadTool));
+        return Ok(nonoclaw_tools::mcp_server::serve_stdin(
+            &registry,
+            &cwd,
+            resolved.video_models(),
+        )
+        .await?);
+    }
+
+    let session_service = SessionService::new();
+
+    // --list-sessions prints and exits before any model call.
+    if cli.list_sessions {
+        list_and_exit(&session_service, &cwd);
+    }
+
     resolved.log_diagnostics();
 
-    // Decide proxyMode and export env before any reqwest client is built.
-    // reqwest snapshots proxy env at client build time. The shared factory
-    // client used by upload OCR / speech STT is created on first use, so it
-    // observes this decision rather than the pre-config environment.
-    nonoclaw_engine::apply_proxy_env(resolved.settings());
     // Export file-defined env (API keys etc.) as a fallback so tools that
     // read plain process env (WebSearch, Bash subprocesses) see them.
     nonoclaw_engine::apply_settings_env(resolved.settings());
@@ -471,7 +487,9 @@ async fn main() -> Result<()> {
     ));
 
     // Spawn file watcher for hot-reloading skills in headless mode.
-    skill_watcher::spawn_skill_watcher(Arc::clone(&skills_manager), cwd.clone());
+    if cli.serve_http.is_none() {
+        skill_watcher::spawn_skill_watcher(Arc::clone(&skills_manager), cwd.clone());
+    }
 
     let mut options = resolved
         .resolve_run(RunConfigOverrides {
@@ -494,6 +512,7 @@ async fn main() -> Result<()> {
             add_dirs: cli.add_dir.clone(),
             arguments: None,
             reasoning_effort: cli.effort.clone(),
+            harness_mode: None,
             is_non_interactive: true,
         })
         .options;
@@ -510,7 +529,8 @@ async fn main() -> Result<()> {
         options.environment = Some(Arc::new(docker_env));
     }
 
-    let (context_window, compact_threshold_tokens) = resolved.model_budget(&model);
+    let context_window = options.context_window;
+    let compact_threshold_tokens = options.compact_threshold_tokens;
     tracing::info!(
         context_window,
         compact_threshold = compact_threshold_tokens,
@@ -522,9 +542,6 @@ async fn main() -> Result<()> {
     let (mut registry, todos) = register_all();
     let mcp_configs = resolved.mcp_configs();
     nonoclaw_tools::register_mcp(&mut registry, &mcp_configs).await;
-    // Register ToolSearch with a snapshot of all tools (including MCP).
-    let tool_search = nonoclaw_tools::builtin::ToolSearchTool::new(registry.search_entries());
-    registry.register(Arc::new(tool_search));
     // Register skill discovery/loading after MCP discovery. SkillSearch exposes
     // only bounded metadata; Skill loads one selected body on demand.
     let skill_source = Arc::new(EngineSkillSource::new(Arc::clone(&skills_manager)));
@@ -534,6 +551,9 @@ async fn main() -> Result<()> {
     registry.register(Arc::new(nonoclaw_tools::builtin::SkillTool::new(
         skill_source,
     )));
+    // Register ToolSearch last so deferred skill tools are discoverable too.
+    let tool_search = nonoclaw_tools::builtin::ToolSearchTool::new(registry.search_entries());
+    registry.register(Arc::new(tool_search));
     let registry = Arc::new(registry);
 
     // ACP server mode: speak Agent Client Protocol over stdio (Zed editor).
@@ -854,7 +874,9 @@ fn handle_event(json: bool, envelope: &EventEnvelope) {
                 eprintln!("\n▶ {name}");
             }
         }
-        EngineEvent::ToolResult { id, ok, preview } => {
+        EngineEvent::ToolResult {
+            id, ok, preview, ..
+        } => {
             if json {
                 emit_json(&json!({"type":"tool_result","id":id,"ok":ok,"preview":preview}));
             } else {
@@ -953,4 +975,37 @@ fn usage_json(u: &Usage) -> serde_json::Value {
         "cache_creation_input_tokens": u.cache_creation_input_tokens,
         "cache_read_input_tokens": u.cache_read_input_tokens,
     })
+}
+
+/// Local-only integration for the isolated Electron preferences window.
+/// Never start project hooks, resolve credentials or contact a model here.
+fn desktop_config(action: &str) -> Result<()> {
+    use nonoclaw_engine::SettingsFile;
+    let output = match action {
+        "schema" => {
+            let schema = serde_json::to_value(schemars::schema_for!(SettingsFile))?;
+            json!({
+                "schema": schema, "reference": nonoclaw_engine::config_reference(),
+                "budgets": {
+                    "standard": nonoclaw_engine::ContextBudget::standard(),
+                    "ultra": nonoclaw_engine::ContextBudget::ultra(),
+                }
+            })
+        }
+        "validate" => {
+            let value: serde_json::Value = serde_json::from_reader(std::io::stdin().lock())?;
+            let result: std::result::Result<SettingsFile, _> =
+                serde_path_to_error::deserialize(&value);
+            match result {
+                Err(e) => json!({"error": format!("字段类型不正确或缺少必填项 · {}", e.path())}),
+                Ok(settings) => {
+                    json!({"diagnostics": nonoclaw_engine::settings::draft_diagnostics(&settings)})
+                }
+            }
+        }
+        "wiki" => json!({"path": nonoclaw_tools::memory::ensure_wiki()?}),
+        _ => unreachable!(),
+    };
+    println!("{output}");
+    Ok(())
 }

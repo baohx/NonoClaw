@@ -145,6 +145,7 @@ pub trait QuestionResolver: Send + Sync {
 /// Session-wide options shared by every tool invocation.
 #[derive(Debug, Clone)]
 pub struct ToolOptions {
+    pub video_models: std::sync::Arc<[crate::builtin::video_generate::VideoModelProfile]>,
     pub model: String,
     pub permission_mode: PermissionMode,
     /// `true` for `--print` / SDK mode; tools that need interaction must degrade.
@@ -217,6 +218,10 @@ pub struct ToolResult {
     pub data: String,
     #[serde(default)]
     pub new_messages: Vec<Message>,
+    #[serde(skip)]
+    pub desktop_frame: Option<nonoclaw_core::ImageSource>,
+    #[serde(skip)]
+    pub ran_in_vm: bool,
     /// Internal structured mutations for the engine event stream. Omitted from
     /// the legacy serialized shape when no task tool was involved.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -227,16 +232,19 @@ impl ToolResult {
     pub fn ok<S: Into<String>>(data: S) -> Self {
         ToolResult {
             data: data.into(),
-            new_messages: Vec::new(),
-            task_changes: Vec::new(),
+            ..Default::default()
         }
     }
     pub fn error<S: Into<String>>(message: S) -> Self {
         ToolResult {
             data: message.into(),
-            new_messages: Vec::new(),
-            task_changes: Vec::new(),
+            ..Default::default()
         }
+    }
+
+    pub fn in_vm(mut self) -> Self {
+        self.ran_in_vm = true;
+        self
     }
 
     pub fn with_task_change(mut self, change: nonoclaw_core::TaskChange) -> Self {
@@ -258,6 +266,11 @@ pub struct ToolDefinition {
 /// are required.
 #[async_trait]
 pub trait Tool: Send + Sync {
+    /// A host-local integration must not become a second execution environment.
+    fn requires_host_process(&self) -> bool {
+        false
+    }
+
     /// Primary tool name (e.g. `"Read"`). Borrows from `self` so dynamically
     /// named tools (MCP) can return a composed name.
     fn name(&self) -> &str;

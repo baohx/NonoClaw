@@ -96,41 +96,54 @@ impl Tool for GrepTool {
             .map(|p| ctx.environment.resolve_user_path(ctx.cwd, p))
             .unwrap_or_else(|| ctx.environment.effective_cwd(ctx.cwd));
 
-        let mut argv: Vec<String> = vec![
-            "rg".to_string(),
+        let mut args = vec![
             "--color".to_string(),
             "never".to_string(),
             "--no-heading".to_string(),
         ];
         if input["-i"].as_bool().unwrap_or(false) {
-            argv.push("-i".to_string());
+            args.push("-i".into());
         }
         if input["multiline"].as_bool().unwrap_or(false) {
-            argv.push("-U".to_string());
-            argv.push("--multiline-dotall".to_string());
+            args.extend(["-U".into(), "--multiline-dotall".into()]);
         }
         if let Some(g) = input["glob"].as_str() {
-            argv.push("--glob".to_string());
-            argv.push(g.to_string());
+            args.push(format!("--glob={g}"));
         }
         if let Some(t) = input["type"].as_str() {
-            argv.push("--type".to_string());
-            argv.push(t.to_string());
+            args.push(format!("--type={t}"));
         }
         match mode {
-            OutputMode::Content => {
-                let show_ln = input["-n"].as_bool().unwrap_or(true);
-                if show_ln {
-                    argv.push("-n".to_string());
-                }
-            }
-            OutputMode::FilesWithMatches => {
-                argv.push("--files-with-matches".to_string());
-            }
-            OutputMode::Count => {
-                argv.push("-c".to_string());
-            }
+            OutputMode::Content if input["-n"].as_bool().unwrap_or(true) => args.push("-n".into()),
+            OutputMode::FilesWithMatches => args.push("--files-with-matches".into()),
+            OutputMode::Count => args.push("-c".into()),
+            _ => {}
         }
+        if let Some(result) = crate::vm::workspace::run(
+            ctx.cwd,
+            json!({
+                "op": "grep", "base": input["path"].as_str().unwrap_or("."),
+                "pattern": pattern, "args": args
+            }),
+            &cancel,
+        )
+        .await?
+        {
+            let isolated = crate::vm::backend::settings_for(ctx.cwd)
+                .workspace_mode
+                .as_deref()
+                == Some("isolated");
+            let data = crate::vm::workspace::display_guest_search_output(
+                ctx.cwd,
+                result["data"].as_str().unwrap_or_default(),
+                isolated,
+            );
+            return Ok(ToolResult::ok(format!("{data}\n[vm]")).in_vm());
+        }
+
+        let mut argv = vec!["rg".to_string()];
+        argv.extend(args);
+        argv.push("--".to_string());
         argv.push(pattern.to_string());
         argv.push(path.display().to_string());
 

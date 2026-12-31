@@ -50,6 +50,7 @@ export interface EngineEvent {
   input?: unknown;
   ok?: boolean;
   preview?: string;
+  execution_location?: "vm" | "host" | "blocked" | "fallback";
   removed?: number;
   kept?: number;
   tokens_before?: number;
@@ -227,9 +228,43 @@ export interface ErrorMsg extends RunWireMeta {
   safe_details?: Record<string, unknown>;
 }
 
-export interface ModelInfo { name: string; label: string; context_window?: number; /** Effort levels offered for this model; absent → no effort selector. */ reasoning_efforts?: string[]; }
+export interface ModelInfo { default?: boolean; name: string; label: string; context_window?: number; /** Effort levels offered for this model; absent → no effort selector. */ reasoning_efforts?: string[]; }
+
+export type HarnessMode = "lean" | "ultra" | "full";
+
+export type OperationStatus = "active" | "waiting" | "cancelling" | "success" | "failure" | "info";
+export interface OperationState {
+  id: string;
+  kind: "run" | "tool" | "project_sync" | "vm" | "git";
+  status: OperationStatus;
+  label: string;
+  detail?: string;
+  runId?: string;
+  toolName?: string;
+  executionLocation?: string;
+  projectRoot?: string;
+  sessionId?: string;
+  startedAt: number;
+  updatedAt: number;
+}
+export type OperationInput = Omit<OperationState, "id"> & { id?: string };
+export interface OperationWire {
+  id: string;
+  project_root: string;
+  session_id?: string;
+  kind: OperationState["kind"];
+  status: OperationState["status"];
+  label: string;
+  detail?: string;
+  started_at_ms: number;
+  updated_at_ms: number;
+  retry_key?: string;
+  retryable: boolean;
+}
 
 export interface InfoMsg {
+  harness_mode?: HarnessMode | "minimal";
+  project_root?: string;
   type: "info";
   model: string;
   session_id: string;
@@ -281,6 +316,8 @@ export interface MessagesLoadedMsg {
   /** Each entry is a serialized engine Message ({role, content}). Tail-windowed:
    * may hold fewer than `total` messages when restoring a long session. */
   messages: unknown[];
+  /** Full original transcript for display only. It never enters the next model request. */
+  display_messages?: unknown[];
   /** Cumulative token usage from all completed runs (restores the in/out display). */
   cumulative_usage?: { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number };
   /** Total persisted messages in the session (≥ messages.length). When larger,
@@ -337,6 +374,19 @@ export interface FileTreeMsg {
   entries: FileEntry[];
 }
 
+export interface FileTreeExpandedMsg {
+  type: "file_tree_expanded";
+  root: string;
+  path: string;
+  entries: FileEntry[];
+}
+
+export interface WorkspaceReadyMsg {
+  type: "workspace_ready";
+  root: string;
+  model: string;
+}
+
 /** First user prompt of one run within a session (for the rail browser). */
 export interface SessionRunPrompt {
   preview: string;
@@ -362,6 +412,7 @@ export interface ToolInfo {
   prompt_preview: string;
   /** JSON Schema (object) describing the tool's input parameters. */
   input_schema: Record<string, unknown>;
+  schema_loaded?: boolean;
 }
 export interface McpServerInfo {
   name: string;
@@ -445,7 +496,78 @@ export interface CommitInfo {
   date: string;
   subject: string;
 }
+export interface GitPublishPreview {
+  state: "create" | "empty" | "existing";
+  owner: string;
+  name: string;
+  visibility: "private" | "public" | null;
+  commits: number;
+  files: string[];
+  fileCount: number;
+  editable: boolean;
+  repoId: number | null;
+}
+
+export type GitAction =
+  | { kind: "advanced"; version: string; op: string; args?: Record<string, unknown> }
+  | { kind: "inspect" | "align" | "alignment_status" }
+  | { kind: "fetch"; version: string; remote: string; remoteName?: string; background?: boolean }
+  | { kind: "incoming"; source: "remote" | "changes" | "commits" | "rollback"; remote?: string; version: string; expected: string }
+  | { kind: "switch" | "create" | "track" | "advance"; version: string; target: string }
+  | { kind: "merge"; version: string; target: string; name: string; email: string }
+  | { kind: "connect"; version: string; remote: string; name?: string; provider?: "github" | "gitlab" | "cursor" | "generic" }
+  | { kind: "stage" | "unstage"; version: string; paths: string[] }
+  | { kind: "commit"; partial?: boolean; version: string; message: string; name: string; email: string }
+  | { kind: "push"; version: string; remote: string; remoteName?: string; branch: string; sha: string }
+  | { kind: "publish_preview"; version: string; name: string }
+  | { kind: "publish"; version: string; owner: string; name: string; description: string; private: boolean;
+      branch: string; sha: string; mode: GitPublishPreview["state"]; repoId: number | null }
+  | { kind: "import"; preview?: boolean; expected?: string; source: string; branch: string; remote: string }
+  | { kind: "init"; branch: string; remote: string };
+
+export interface GitView {
+  extra?: Record<string, unknown> & {
+    hostAlignment?: { branch: string; head: string; ok: boolean; message: string };
+    cursorOrigin?: boolean;
+    githubRemote?: { name: string; url: string };
+    githubMissing?: boolean;
+    canPublish?: boolean;
+    publish?: GitPublishPreview;
+    githubApp?: { repository: string; pushBranch: string | null } | null;
+    gitlab?: { repo: string; items?: GitPullRequest[]; page: number; mr?: GitPullRequest; body?: string; files?: number; additions?: number; deletions?: number };
+  };
+  refs: Record<string, string>;
+  distance: [number, number] | null;
+  version: string;
+  branch: string;
+  trackingRemote?: string;
+  head: string;
+  remote: string;
+  remotes?: { name: string; url: string; pushUrl: string; provider: "github" | "gitlab" | "cursor" | "generic" | "unknown"; auth?: string; valid: boolean }[];
+  files: { path: string; x: string; y: string }[];
+  name: string;
+  email: string;
+}
+
+export interface GitPullRequest {
+  number: number; title: string; author: string; head: string; base: string;
+  sha: string; baseSha: string; draft: boolean; state: string; webUrl?: string;
+}
+
+export interface GitResult {
+  type: "git_result";
+  preview?: string;
+  cwd: string;
+  ok: boolean;
+  message: string;
+  view: GitView | null;
+}
+
 export interface GitInfo {
+  source: "vm" | "host";
+  state: "ready" | "unavailable" | "no_repo";
+  upstream: string | null;
+  head: string | null;
   branch: string | null;
   ahead: number;
   behind: number;
@@ -456,6 +578,20 @@ export interface GitInfo {
   is_empty: boolean;
   recent_commits: CommitInfo[];
   user: string | null;
+}
+
+/** Canonical project execution state. The UI uses this as the single source
+ * of truth for where files, Git, and VM work actually live. */
+export interface ProjectRuntimeState {
+  execution_mode: ProjectMode | "shared";
+  workspace_authority: "host" | "vm" | "cloud";
+  git_authority: "host" | "vm" | "cloud";
+  workspace_root: string;
+  git_source: "host" | "vm";
+  vm_status: "not_required" | "stopped" | "starting" | "running" | "stopping" | "unknown";
+  vm_backend: "qemu" | "firecracker" | null;
+  vm_instance: string | null;
+  vm_ready: boolean;
 }
 export interface RuntimeExecutableProbe {
   name: string;
@@ -490,7 +626,16 @@ export interface RuntimeProbeReport {
     suggestion: string | null;
   };
 }
+export interface RuntimeBudget {
+  auto: boolean; model: string; mode: string; profile: string; disclosure: string;
+  summaryOutput: number; output: number; charsPerToken: number;
+  prefire: number; history: number; historyPrefire: number; limits: Record<string, number>;
+  micro: number; recent: number; aging: number; prune: number; keep: number;
+}
+
 export interface ProjectInfo {
+  runtime_budget?: RuntimeBudget;
+  wiki_pages?: number;
   cwd: string;
   model: string;
   tools: ToolInfo[];
@@ -525,16 +670,18 @@ export interface ProjectInfo {
   model_providers: ModelProviderMapping[];
   /** Video (Seedance) tasks currently queued/running/downloading. */
   video_tasks_in_flight: number;
-  /** Readonly startup proxy decision. Not a settings editor. */
+  /** Current proxy decision. Not a settings editor. */
   proxy: ProxyStatus;
+  /** Authoritative execution/workspace/Git state for the active project. */
+  runtime: ProjectRuntimeState;
 }
 
 export interface ProxyStatus {
   /** `auto`, `on`, or `off`. */
   mode: string;
-  /** True when process proxy env vars are set after the startup decision. */
+  /** Whether the selected route uses a proxy. */
   active: boolean;
-  /** `none`, `skipped`, `ok`, `failed`, or `invalid`. */
+  /** `none`, `skipped`, `ok`, `failed`, `blocked`, or `invalid`. */
   probe: string;
   /** host:port only. Never includes userinfo. */
   endpoint: string | null;
@@ -621,18 +768,44 @@ export interface ModelsHealthMsg {
   results: ModelHealthEntry[];
 }
 
+export interface ProviderBalancesMsg {
+  type: "provider_balances";
+  balances: ProviderBalance[];
+  fetched_at_ms: number;
+}
+
+export type ProjectMode = "native" | "hybrid" | "local";
+
 export interface RegisteredProject {
   path: string;
   name: string;
   added_at: string;
+  mode?: ProjectMode | "shared";
+  can_rollback?: boolean;
+}
+
+export interface WorkspaceMigrationMsg {
+  type: "workspace_migration";
+  cwd: string;
+  mode: "native" | "hybrid";
+  archive: string;
 }
 
 export interface ProjectsListMsg {
   type: "projects_list";
+  created_path?: string;
   projects: RegisteredProject[];
 }
 
+export type ProjectSwitchNotice =
+  | { type: "project_switch_blocked"; path: string; active_runs: number; active_summary?: string }
+  | { type: "project_sync"; path: string; status: "syncing" | "failed" | "completed" };
+
 export type ServerMsg =
+  | import("./sdd").SddResult
+  | { type: "run_attached"; session_id: string; run_id: string; prompt: string | null; truncated: boolean }
+  | { type: "prompt_resolved"; request_id: string }
+  | GitResult
   | EventMsg
   | PermissionRequired
   | QuestionRequired
@@ -644,12 +817,23 @@ export type ServerMsg =
   | MessagesLoadedMsg
   | HistoryPageMsg
   | FileTreeMsg
+  | FileTreeExpandedMsg
+  | WorkspaceReadyMsg
+  | { type: "tool_schema"; name: string; input_schema: Record<string, unknown> }
   | SessionPromptsMsg
   | ProjectInfoMsg
   | SystemProbeMsg
+  | { type: "proxy_status"; proxy: ProxyStatus }
+  | { type: "git_status"; cwd: string; git: GitInfo }
   | GitShowMsg
   | ModelsHealthMsg
-  | ProjectsListMsg;
+  | ProviderBalancesMsg
+  | ProjectsListMsg
+  | { type: "operation_snapshot"; project_root: string; operations: OperationWire[]; next_cursor?: string; next_offset?: number }
+  | { type: "operation_history"; project_root: string; operations: OperationWire[]; next_cursor?: string; next_offset?: number }
+  | { type: "operation_update"; project_root: string; operation: OperationWire }
+  | WorkspaceMigrationMsg
+  | ProjectSwitchNotice;
 
 // ── Browser → Server messages ─────────────────────────────────────────────
 
@@ -676,6 +860,7 @@ export interface UploadResponse {
 
 export interface RunRequest {
   type: "run";
+  harness_mode?: HarnessMode;
   prompt: string;
   model?: string;
   /** Reasoning effort picked in the model picker (validated server-side). */
@@ -724,11 +909,23 @@ export interface FileTreeRequest {
   type: "file_tree";
 }
 
+export interface FileTreeExpandRequest {
+  type: "file_tree_expand";
+  path: string;
+}
+
+export interface ToolSchemaRequest {
+  type: "tool_schema";
+  name: string;
+}
+
 export interface SwitchProjectRequest {
   type: "switch_project";
   path: string;
   /** Cancel every active run before switching. */
   force?: boolean;
+  /** Leave unsynced VM edits for recovery. Does not cancel active runs. */
+  force_sync?: boolean;
 }
 
 export interface ListProjectsRequest {
@@ -739,6 +936,15 @@ export interface AddProjectRequest {
   type: "add_project";
   path: string;
 }
+
+export type CreateProjectRequest =
+  | { type: "create_project"; mode: "native"; name: string; source?: string; branch?: string }
+  | { type: "create_project"; mode: "hybrid" | "local"; name: ""; path: string };
+
+export type ProjectChangeRequest = CreateProjectRequest
+  | { type: "migrate_workspace"; cwd: string; action: "migrate" | "rollback" };
+
+export type ProjectChangeResult = WorkspaceMigrationMsg | { type: "created"; path: string } | { type: "error"; message: string };
 
 export interface RemoveProjectRequest {
   type: "remove_project";
@@ -759,6 +965,11 @@ export interface ModelsHealthCheckRequest {
   type: "models_health_check";
 }
 
+export interface ProviderBalanceCheckRequest {
+  type: "provider_balance_check";
+  force?: boolean;
+}
+
 export interface ModelHealthEntry {
   name: string;
   ok: boolean;
@@ -772,6 +983,8 @@ export interface ModelsHealthMsg {
 }
 
 export type ClientMsg =
+  | { type: "sdd_action"; cwd: string; after_run?: boolean; request_id: number; action: import("./sdd").SddAction }
+  | { type: "git_action"; cwd: string; request_id?: string; retry_key?: string; action: GitAction }
   | RunRequest
   | CancelRequest
   | ClearRequest
@@ -781,13 +994,19 @@ export type ClientMsg =
   | PermissionDecision
   | QuestionAnswer
   | FileTreeRequest
+  | FileTreeExpandRequest
+  | ToolSchemaRequest
   | OpenFileRequest
   | SwitchProjectRequest
   | ListProjectsRequest
   | AddProjectRequest
+  | ProjectChangeRequest
   | RemoveProjectRequest
   | ProjectInfoRefreshRequest
   | ModelsHealthCheckRequest
+  | ProviderBalanceCheckRequest
+  | { type: "git_refresh" }
+  | { type: "operation_history"; session_id?: string; cursor?: string; offset?: number; limit?: number }
   | GitShowRequest
   | SessionPromptsRequest
   | LoadOlderRequest

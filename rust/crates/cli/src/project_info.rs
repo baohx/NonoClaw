@@ -14,8 +14,76 @@ use nonoclaw_engine::{
     ConfigDiagnostic, ConfigFieldReference, ExtensionDescriptor, ExtensionDiagnostic,
     ExtensionKind, ResolvedConfig,
 };
+pub use nonoclaw_tools::vm::git::show as git_show;
+use nonoclaw_tools::vm::git::Snapshot as GitInfo;
 use nonoclaw_tools::ToolRegistry;
 use serde::Serialize;
+
+/// Keep extension diagnostics actionable while hiding the local account name.
+/// The generic event redactor treats any absolute home path as sensitive and
+/// replaces the entire sentence, which hides the actual conflict explanation.
+fn redact_extension_text(value: &str) -> String {
+    let mut output = value.to_string();
+    for (prefix, separator) in [("/home/", '/'), ("/Users/", '/'), ("C:\\Users\\", '\\')] {
+        let mut search_from = 0;
+        while let Some(relative) = output[search_from..].find(prefix) {
+            let start = search_from + relative;
+            let user_start = start + prefix.len();
+            let Some(user_end_relative) = output[user_start..].find(separator) else {
+                break;
+            };
+            let user_end = user_start + user_end_relative;
+            output.replace_range(start..user_end, "~");
+            search_from = start + 1;
+        }
+    }
+    redact_text(&output)
+}
+
+/// Load the two Mneme collections used by Insight. Native mode reads through
+/// the VM file bridge, while local and hybrid projects use the host checkout.
+/// Keeping this as one future lets the caller overlap the read with the Git
+/// probe instead of serializing independent project metadata requests.
+async fn load_project_memory(
+    cwd: &Path,
+    native: bool,
+) -> (
+    Vec<nonoclaw_tools::memory::Fact>,
+    Vec<nonoclaw_tools::memory::Bead>,
+) {
+    if !native {
+        return (
+            nonoclaw_tools::memory::load_facts(cwd),
+            nonoclaw_tools::memory::load_beads(cwd),
+        );
+    }
+
+    let (facts_result, beads_result) = tokio::join!(
+        nonoclaw_tools::vm::project::native_memory_files(cwd, "facts"),
+        nonoclaw_tools::vm::project::native_memory_files(cwd, "beads"),
+    );
+    let facts = match facts_result {
+        Ok(files) => files
+            .into_iter()
+            .filter_map(|(_, content)| nonoclaw_tools::memory::Fact::from_markdown(&content))
+            .collect(),
+        Err(error) => {
+            tracing::warn!(%error, "native VM facts unavailable");
+            Vec::new()
+        }
+    };
+    let beads = match beads_result {
+        Ok(files) => files
+            .into_iter()
+            .filter_map(|(_, content)| nonoclaw_tools::memory::Bead::from_markdown(&content))
+            .collect(),
+        Err(error) => {
+            tracing::warn!(%error, "native VM beads unavailable");
+            Vec::new()
+        }
+    };
+    (facts, beads)
+}
 
 /// The full project-context payload sent to the browser.
 #[derive(Debug, Serialize, Clone)]
@@ -50,9 +118,12 @@ pub struct ProjectInfo {
     pub context_window: Option<usize>,
     /// Effective auto-compact threshold (tokens).
     pub compact_threshold: usize,
+    pub runtime_budget: serde_json::Value,
+    pub wiki_pages: usize,
     /// Public URL for QR-code mobile access, if set via --public-url.
     pub public_url: Option<String>,
-    /// API balances for configured billing providers (query per-insight refresh).
+    /// API balances for configured billing providers (filled by an explicit
+    /// on-demand query, never during the initial project snapshot).
     pub provider_balances: Vec<nonoclaw_engine::ProviderBalance>,
     /// Model name → billing provider key (only models with configured billing).
     pub model_providers: Vec<crate::billing::ModelProviderMapping>,
@@ -60,8 +131,73 @@ pub struct ProjectInfo {
     /// rail badge. 0 hides the badge.
     #[serde(default)]
     pub video_tasks_in_flight: u64,
-    /// Readonly startup proxy decision (mode, active, probe). No settings write.
+    /// Current proxy decision (mode, active, probe). No settings write.
     pub proxy: nonoclaw_engine::ProxyStatus,
+    /// Canonical execution, workspace, and Git authority for this project.
+    pub runtime: ProjectRuntimeState,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct ProjectRuntimeState {
+    pub execution_mode: nonoclaw_tools::vm::project::ProjectMode,
+    pub workspace_authority: &'static str,
+    pub git_authority: &'static str,
+    pub workspace_root: String,
+    pub git_source: &'static str,
+    pub vm_status: &'static str,
+    pub vm_backend: Option<&'static str>,
+    pub vm_instance: Option<String>,
+    pub vm_ready: bool,
+}
+
+fn runtime_state(cwd: &Path, git: &GitInfo) -> ProjectRuntimeState {
+    use nonoclaw_tools::vm::{backend, project};
+    let mode = project::project_mode(cwd);
+    let vm_required = mode != project::ProjectMode::Local;
+    let instance = backend::load_instance(cwd, "default");
+    let (vm_status, vm_backend, vm_instance, vm_ready) = if !vm_required {
+        ("not_required", None, None, false)
+    } else if let Some(instance) = instance {
+        let status = match instance.state {
+            backend::VmState::Stopped => "stopped",
+            backend::VmState::Starting => "starting",
+            backend::VmState::Running => "running",
+            backend::VmState::Stopping => "stopping",
+        };
+        let backend_name = match instance.backend {
+            backend::VmBackend::Qemu => "qemu",
+            backend::VmBackend::Firecracker => "firecracker",
+        };
+        (
+            status,
+            Some(backend_name),
+            Some(instance.name.clone()),
+            backend::guest_ready_for_project(cwd, &instance),
+        )
+    } else {
+        ("stopped", None, None, false)
+    };
+    let authority = match mode {
+        project::ProjectMode::Native => "vm",
+        project::ProjectMode::Hybrid => "host",
+        project::ProjectMode::Local | project::ProjectMode::Shared => "host",
+    };
+    let workspace_root = if mode == project::ProjectMode::Native {
+        nonoclaw_tools::vm::workspace::workspace_root(cwd)
+    } else {
+        nonoclaw_core::display_path(cwd)
+    };
+    ProjectRuntimeState {
+        execution_mode: mode,
+        workspace_authority: authority,
+        git_authority: if git.source == "vm" { "vm" } else { "host" },
+        workspace_root,
+        git_source: git.source,
+        vm_status,
+        vm_backend,
+        vm_instance,
+        vm_ready,
+    }
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -74,6 +210,9 @@ pub struct ToolInfo {
     pub aliases: Vec<String>,
     pub prompt_preview: String, // ≤400 chars
     pub input_schema: serde_json::Value,
+    /// Schemas are loaded on demand when a tool row is expanded in Insight.
+    #[serde(default)]
+    pub schema_loaded: bool,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -178,28 +317,6 @@ impl From<&ConfigDiagnostic> for ConfigDiagnosticInfo {
     }
 }
 
-#[derive(Debug, Serialize, Clone)]
-pub struct GitInfo {
-    pub branch: Option<String>,
-    pub ahead: u32,
-    pub behind: u32,
-    pub staged: u32,
-    pub modified: u32,
-    pub untracked: u32,
-    pub conflicts: u32,
-    pub is_empty: bool,
-    pub recent_commits: Vec<CommitInfo>,
-    pub user: Option<String>,
-}
-
-#[derive(Debug, Serialize, Clone)]
-pub struct CommitInfo {
-    pub sha: String,
-    pub author: String,
-    pub date: String,
-    pub subject: String,
-}
-
 /// The nonoclaw home dir: `$NONOCLAW_HOME` or `~/.nonoclaw`.
 pub fn nonoclaw_home() -> Option<PathBuf> {
     nonoclaw_core::nonoclaw_data_dir()
@@ -213,6 +330,7 @@ pub async fn gather(
     model: &str,
     registry: &ToolRegistry,
     config: &ResolvedConfig,
+    runtime_config: &ResolvedConfig,
     system: nonoclaw_engine::RuntimeProbeReport,
     public_url: Option<String>,
     skills: &[Skill],
@@ -239,7 +357,8 @@ pub async fn gather(
                 read_only: t.is_read_only(&serde_json::json!({})),
                 aliases: t.aliases().iter().map(|s| s.to_string()).collect(),
                 prompt_preview: "[tool prompt hidden]".into(),
-                input_schema: t.input_schema(),
+                input_schema: serde_json::json!({}),
+                schema_loaded: false,
             }
         })
         .collect();
@@ -256,9 +375,17 @@ pub async fn gather(
                 .count();
             McpServerInfo {
                 name: name.clone(),
-                command: command_source(&cfg.command, cfg.args.len()),
+                command: if cfg.url.is_some() {
+                    "Streamable HTTP".into()
+                } else {
+                    command_source(&cfg.command, cfg.args.len())
+                },
                 config_source: mcp_sources.get(name).cloned(),
-                connected: tool_count > 0,
+                connected: registry.extension_descriptors().iter().any(|d| {
+                    d.kind == ExtensionKind::Mcp
+                        && d.name == *name
+                        && d.status == nonoclaw_core::ExtensionStatus::Active
+                }),
                 tool_count,
             }
         })
@@ -300,8 +427,8 @@ pub async fn gather(
         descriptor.detail = descriptor.detail.as_deref().map(redact_text);
     }
     for diagnostic in &mut discovery.diagnostics {
-        diagnostic.message = redact_text(&diagnostic.message);
-        diagnostic.suggestion = redact_text(&diagnostic.suggestion);
+        diagnostic.message = redact_extension_text(&diagnostic.message);
+        diagnostic.suggestion = redact_extension_text(&diagnostic.suggestion);
     }
     discovery.descriptors.sort_by(|a, b| {
         a.kind
@@ -321,8 +448,22 @@ pub async fn gather(
 
     let docs = collect_doc_layers(cwd);
 
-    // Mneme memory: facts by importance desc, beads active-only by priority desc.
-    let mut facts = nonoclaw_tools::memory::load_facts(cwd);
+    // Mneme memory: native workspaces read facts and beads from the guest.
+    // The host checkout is only an identity in native mode and may be stale.
+    let native_memory = nonoclaw_tools::vm::backend::is_native(cwd);
+    let memory_root = if native_memory {
+        Some(nonoclaw_tools::vm::workspace::workspace_root(cwd))
+    } else {
+        None
+    };
+    // Memory and Git are independent read-only project probes. Start both
+    // before awaiting either one so VM-backed projects do not pay two serial
+    // SSH round trips during the initial Insight load.
+    let (memory, git) = tokio::join!(
+        load_project_memory(cwd, native_memory),
+        nonoclaw_tools::vm::git::snapshot(cwd),
+    );
+    let (mut facts, bead_files) = memory;
     facts.sort_by(|a, b| {
         b.importance
             .partial_cmp(&a.importance)
@@ -336,28 +477,35 @@ pub async fn gather(
             fact_type: format!("{:?}", f.fact_type).to_lowercase(),
             importance: f.importance,
             confidence: f.confidence,
-            path: cwd
-                .join(".nonoclaw/memory/facts")
-                .join(format!("{}.md", f.name))
-                .to_string_lossy()
-                .into_owned(),
+            path: memory_root
+                .as_ref()
+                .map(|root| format!("{root}/.nonoclaw/memory/facts/{}.md", f.name))
+                .unwrap_or_else(|| {
+                    cwd.join(".nonoclaw/memory/facts")
+                        .join(format!("{}.md", f.name))
+                        .to_string_lossy()
+                        .into_owned()
+                }),
         })
         .collect();
-    let beads: Vec<BeadInfo> =
-        nonoclaw_tools::memory::active_beads(&nonoclaw_tools::memory::load_beads(cwd))
-            .into_iter()
-            .map(|b| BeadInfo {
-                id: b.id.clone(),
-                title: b.title.clone(),
-                status: format!("{:?}", b.status).to_lowercase(),
-                priority: b.priority,
-                path: cwd
-                    .join(".nonoclaw/memory/beads")
-                    .join(format!("{}.md", b.id))
-                    .to_string_lossy()
-                    .into_owned(),
-            })
-            .collect();
+    let beads: Vec<BeadInfo> = nonoclaw_tools::memory::active_beads(&bead_files)
+        .into_iter()
+        .map(|b| BeadInfo {
+            id: b.id.clone(),
+            title: b.title.clone(),
+            status: format!("{:?}", b.status).to_lowercase(),
+            priority: b.priority,
+            path: memory_root
+                .as_ref()
+                .map(|root| format!("{root}/.nonoclaw/memory/beads/{}.md", b.id))
+                .unwrap_or_else(|| {
+                    cwd.join(".nonoclaw/memory/beads")
+                        .join(format!("{}.md", b.id))
+                        .to_string_lossy()
+                        .into_owned()
+                }),
+        })
+        .collect();
 
     let settings = collect_settings_layers(cwd);
     let config_diagnostics = config
@@ -365,8 +513,33 @@ pub async fn gather(
         .iter()
         .map(ConfigDiagnosticInfo::from)
         .collect();
-    let (context_window, compact_threshold) = config.model_budget(model);
-    let git = git_info(cwd).await;
+    let options = runtime_config
+        .resolve_run(nonoclaw_engine::RunConfigOverrides {
+            model: Some(model.into()),
+            ..Default::default()
+        })
+        .options;
+    let context_window = options.context_window;
+    let compact_threshold = options.compact_threshold_tokens;
+    use nonoclaw_engine::{compact, loop_::prefire_limit};
+    let runtime_budget = serde_json::json!({
+        "auto": options.auto_compact,
+        "model": options.compact_model.as_deref().unwrap_or(model),
+        "summaryOutput": options.compact_max_tokens,
+        "mode": format!("{:?}", options.token_mode),
+        "profile": format!("{:?}", options.prompt_profile),
+        "disclosure": format!("{:?}", options.skill_disclosure),
+        "output": options.max_tokens, "charsPerToken": options.chars_per_token,
+        "prefire": prefire_limit(compact_threshold),
+        "history": options.history_budget(),
+        "historyPrefire": prefire_limit(options.history_budget()),
+        "limits": options.context_budget,
+        "micro": compact::MICRO_THRESHOLD_CHARS, "recent": compact::MICRO_PROTECT_RECENT,
+        "aging": compact::AGING_FOLD_FROM, "prune": compact::PRUNE_THRESHOLD_CHARS,
+        "keep": compact::KEEP_RECENT_TURNS,
+    });
+    let git = Some(git);
+    let runtime = runtime_state(cwd, git.as_ref().unwrap());
     let model_providers = crate::billing::model_provider_map(config.all_models());
 
     ProjectInfo {
@@ -390,11 +563,14 @@ pub async fn gather(
         git,
         context_window,
         compact_threshold,
+        runtime_budget,
+        wiki_pages: nonoclaw_tools::memory::load_wiki_pages(cwd).len(),
         public_url,
         provider_balances,
         model_providers,
         video_tasks_in_flight: video_tasks_in_flight(cwd),
         proxy: nonoclaw_engine::current_proxy_status(),
+        runtime,
     }
 }
 
@@ -445,6 +621,7 @@ mod video_tests {
 fn cli_reference() -> Vec<ReferenceItem> {
     let mut reference = crate::Cli::command()
         .get_arguments()
+        .filter(|argument| !argument.is_hide_set())
         .filter_map(|argument| {
             let id = argument.get_id().as_str();
             let positional = argument.is_positional();
@@ -796,143 +973,6 @@ fn collect_settings_layers(cwd: &Path) -> Vec<PathLayer> {
         "Project · hooks.json",
         cwd.join(".nonoclaw/hooks.json"),
     );
-    out
-}
-
-/// Structured git snapshot. Returns `None` outside a repo. Shells out (no git2
-/// dep) — mirrors `engine::context::git_out`.
-async fn git_info(cwd: &Path) -> Option<GitInfo> {
-    let branch_raw = git_out(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
-    // Empty repo (git init, no commits): rev-parse fails but .git/ exists.
-    // Return is_empty=true instead of None so the UI shows "no commits yet".
-    if branch_raw.is_empty() {
-        if !cwd.join(".git").exists() {
-            return None; // genuinely not a git repo
-        }
-        let user_raw = git_out(cwd, &["config", "user.name"]).await;
-        let user = (!user_raw.is_empty()).then_some(user_raw);
-        return Some(GitInfo {
-            branch: None,
-            ahead: 0,
-            behind: 0,
-            staged: 0,
-            modified: 0,
-            untracked: 0,
-            conflicts: 0,
-            is_empty: true,
-            recent_commits: vec![],
-            user,
-        });
-    }
-    let branch = (branch_raw == "HEAD")
-        .then(|| "HEAD (detached)".to_string())
-        .or(Some(branch_raw));
-
-    let ahead = git_out(cwd, &["rev-list", "--count", "@{upstream}..HEAD"])
-        .await
-        .parse::<u32>()
-        .unwrap_or(0);
-    let behind = git_out(cwd, &["rev-list", "--count", "HEAD..@{upstream}"])
-        .await
-        .parse::<u32>()
-        .unwrap_or(0);
-
-    let porcelain = git_out(cwd, &["status", "--porcelain"]).await;
-    let mut staged = 0u32;
-    let mut modified = 0u32;
-    let mut untracked = 0u32;
-    let mut conflicts = 0u32;
-    for line in porcelain.lines() {
-        let b = line.as_bytes();
-        if b.len() < 2 {
-            continue;
-        }
-        let x = b[0] as char;
-        let y = b[1] as char;
-        if x == '?' && y == '?' {
-            untracked += 1;
-        } else if x == 'U' || y == 'U' {
-            conflicts += 1;
-        } else {
-            if x != ' ' && x != '?' {
-                staged += 1;
-            }
-            if y != ' ' && y != '?' {
-                modified += 1;
-            }
-        }
-    }
-
-    let log = git_out(
-        cwd,
-        &[
-            "log",
-            "-40",
-            "--date=short",
-            "--format=%h%x09%an%x09%ad%x09%s",
-        ],
-    )
-    .await;
-    let recent_commits: Vec<CommitInfo> = log.lines().filter_map(parse_commit_line).collect();
-    let is_empty = recent_commits.is_empty();
-    let user_raw = git_out(cwd, &["config", "user.name"]).await;
-    let user = (!user_raw.is_empty()).then_some(user_raw);
-
-    Some(GitInfo {
-        branch,
-        ahead,
-        behind,
-        staged,
-        modified,
-        untracked,
-        conflicts,
-        is_empty,
-        recent_commits,
-        user,
-    })
-}
-
-async fn git_out(cwd: &Path, args: &[&str]) -> String {
-    let mut cmd = tokio::process::Command::new("git");
-    cmd.arg("-C").arg(cwd).args(args);
-    cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::null());
-    match cmd.output().await {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
-        _ => String::new(),
-    }
-}
-
-/// Parse a `git log --format=%h\t%an\t%ad\t%s` line into a [`CommitInfo`].
-fn parse_commit_line(line: &str) -> Option<CommitInfo> {
-    let mut it = line.splitn(4, '\t');
-    Some(CommitInfo {
-        sha: it.next()?.to_string(),
-        author: it.next()?.to_string(),
-        date: it.next()?.to_string(),
-        subject: it.next().unwrap_or("").to_string(),
-    })
-}
-
-/// `git show` a commit's stat + patch, capped (large diffs truncate). `sha` is
-/// validated to hex 4-40 chars to keep it from being an arbitrary git arg.
-pub async fn git_show(cwd: &Path, sha: &str) -> Option<String> {
-    if sha.is_empty() || sha.len() > 40 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
-        return None;
-    }
-    let out = git_out(cwd, &["show", "--stat", "--patch", "--no-color", sha]).await;
-    if out.is_empty() {
-        return None;
-    }
-    Some(truncate_chars(&out, 6000))
-}
-
-fn truncate_chars(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        return s.to_string();
-    }
-    let mut out: String = s.chars().take(max).collect();
-    out.push('…');
     out
 }
 

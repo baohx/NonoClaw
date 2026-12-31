@@ -10,11 +10,9 @@ CACHE="$REL/runtime-cache"
 PKG="$REL/NonoClawPortable-electron"
 RT="$PKG/runtime"
 SKIP_RUST=0
-INCLUDE_SECRETS=0
 for arg in "$@"; do
   case "$arg" in
     --skip-rust) SKIP_RUST=1 ;;
-    --include-current-secrets) INCLUDE_SECRETS=1 ;;
     *) echo "unknown argument: $arg" >&2; exit 2 ;;
   esac
 done
@@ -137,10 +135,8 @@ EOF
 
 log "[5/5] Create portable settings and verify the ZIP"
 mkdir -p "$PKG/.nonoclaw" "$PKG/workspace"
-SETTINGS_ARGS=()
-[ "$INCLUDE_SECRETS" -eq 1 ] && SETTINGS_ARGS+=(--include-current-secrets)
 python3 "$ROOT/scripts/prepare-portable-settings.py" \
-  "$HOME/.nonoclaw/settings.json" "$PKG/templates/settings.json" "${SETTINGS_ARGS[@]}"
+  "$HOME/.nonoclaw/settings.json" "$PKG/templates/settings.json"
 # Skills are prompt assets and do not start any external MCP server.
 mkdir -p "$PKG/.nonoclaw/skills"
 # Do not ship build-host smoke-test sessions, caches, or Electron window state.
@@ -159,8 +155,7 @@ NonoClaw Windows 10/11 x64 绿色版
 5. 包内包含 Node、Python、Git、ripgrep、Poppler、MarkItDown。
    不包含外部 MCP、插件、Docker 或 Rust 编译工具链。正常运行无需 Rust。
 6. 模型和 OCR 调用仍需要网络、账号额度及服务可用性。
-7. 经构建者明确授权，此包可以包含真实 API 密钥；获得本包的人也能读取
-   和使用这些密钥。只分发给有权使用这些凭证的人。
+7. 模板只保留密钥引用。请在本机设置对应的环境变量后启动。
 8. 可双击“命令行.bat”打开命令行模式；GUI 启动失败时先查看本目录
    .electron-data\log.txt。
 EOF

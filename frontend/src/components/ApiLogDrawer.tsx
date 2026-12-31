@@ -1,5 +1,4 @@
 import { useState, useEffect, useCallback } from "react";
-import { useStore } from "../store";
 import { getBrowserAccessToken } from "../security";
 
 interface RawLogEntry {

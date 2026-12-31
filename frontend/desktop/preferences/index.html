@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'"
+    />
+    <title>NonoClaw · 全局设置</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <aside>
+      <strong>全局设置</strong
+      ><input
+        id="search"
+        type="search"
+        placeholder="搜索配置项"
+        aria-label="搜索配置项"
+      />
+      <nav></nav>
+      <button id="json">编辑 JSON</button>
+    </aside>
+    <main>
+      <header>
+        <h1></h1>
+        <small id="file"></small>
+      </header>
+      <div id="fields"></div>
+      <footer>
+        <span id="status" role="status">正在读取配置…</span
+        ><button id="reload">重新载入</button
+        ><button id="save" disabled>保存更改</button>
+      </footer>
+    </main>
+    <script src="editor.js"></script>
+  </body>
+</html>

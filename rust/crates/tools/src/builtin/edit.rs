@@ -11,7 +11,7 @@ use crate::builtin::read::require_str;
 use crate::environment::Environment;
 use crate::tool::{Tool, ToolCtx, ToolResult};
 
-const PROMPT: &str = "Performs exact string replacements in files.\n\nUsage:\n- You must use your `Read` tool at least once in the conversation before editing. This tool will error if you attempt an edit without reading the file.\n- When editing text from Read tool output, ensure you preserve the exact indentation (tabs/spaces) as it appears AFTER the line number prefix.\n- ALWAYS prefer editing existing files in the codebase. NEVER write new files unless explicitly required.\n- Only use emojis if the user explicitly requests it.\n- The edit will FAIL if `old_string` is not unique in the file. Either provide a larger string with more surrounding context to make it unique or use `replace_all` to change every instance of `old_string`.\n- Use `replace_all` for replacing and renaming strings across the file.";
+const PROMPT: &str = "Performs exact string replacements in files.\n\nUsage:\n- You must use your `Read` tool at least once in the conversation before editing.\n- When editing text from Read tool output, ensure you preserve the exact indentation (tabs/spaces) as it appears AFTER the line number prefix.\n- ALWAYS prefer editing existing files in the codebase. NEVER write new files unless explicitly required.\n- Only use emojis if the user explicitly requests it.\n- The edit will FAIL if `old_string` is not unique in the file. Either provide a larger string with more surrounding context to make it unique or use `replace_all` to change every instance of `old_string`.\n- Use `replace_all` for replacing and renaming strings across the file.";
 
 pub struct EditTool;
 
@@ -39,7 +39,7 @@ impl Tool for EditTool {
         json!({
             "type": "object",
             "properties": {
-                "file_path": {"type":"string","description":"The absolute path to the file to modify"},
+                "file_path": {"type":"string","description":"The file to modify (absolute path or relative to the active workspace)"},
                 "old_string": {"type":"string","description":"The text to replace"},
                 "new_string": {"type":"string","description":"The text to replace it with (must be different from old_string)"},
                 "hash_line": {"type":"string","description":"Hash of the line to replace (alternative to old_string; survives whitespace/indentation drift)"},
@@ -75,6 +75,39 @@ impl Tool for EditTool {
 
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
+        }
+        let mut remote_edit = json!({
+            "op": "edit", "path": file_path,
+            "old_string": input["old_string"].as_str().unwrap_or_default(),
+            "new_string": new_string, "replace_all": input["replace_all"].as_bool().unwrap_or(false)
+        });
+        if let Some(target_hash) = input["hash_line"].as_str() {
+            if let Some(snapshot) = crate::vm::workspace::run(
+                ctx.cwd,
+                json!({
+                    "op": "read", "path": file_path, "snapshot": true, "limit": 0
+                }),
+                &cancel,
+            )
+            .await?
+            {
+                let raw = snapshot["raw"].as_str().unwrap_or_default();
+                let index = raw.lines()
+                    .position(|line| hash_line(line) == target_hash)
+                    .ok_or_else(|| Error::Tool {
+                        tool: "Edit".into(),
+                        message: format!("hash_line '{target_hash}' not found. Re-read the file to get current line hashes."),
+                    })?;
+                remote_edit["line_index"] = serde_json::json!(index);
+                remote_edit["expected_hash"] = snapshot["hash"].clone();
+            }
+        }
+        if let Some(result) = crate::vm::workspace::run(ctx.cwd, remote_edit, &cancel).await? {
+            return Ok(ToolResult::ok(format!(
+                "Successfully edited {} [vm]",
+                result["path"].as_str().unwrap_or(file_path)
+            ))
+            .in_vm());
         }
 
         let bytes = ctx.environment.read_bytes(&path).await?;

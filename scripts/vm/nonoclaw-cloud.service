@@ -1,0 +1,24 @@
+[Unit]
+Description=NonoClaw isolated cloud workspace
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/projects/example
+EnvironmentFile=%h/.config/nonoclaw-cloud/app.env
+Environment=NONOCLAW_VM_GITHUB_AUTH=app
+Environment=NONOCLAW_GITHUB_APP_PROJECT=%h/projects/example
+Environment=NONOCLAW_GITHUB_APP_PRIVATE_KEY=%h/.config/nonoclaw-cloud/app.pem
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/bin/nonoclaw --no-open --serve-http 127.0.0.1:8765
+Restart=on-failure
+RestartSec=10
+KillMode=mixed
+TimeoutStopSec=5min
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

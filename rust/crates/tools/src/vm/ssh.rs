@@ -20,7 +20,7 @@ pub fn ensure_key(_cwd: &Path, _name: &str) -> Result<(), String> {
         return Ok(());
     }
     let out = std::process::Command::new("ssh-keygen")
-        .args(["-t", "ed25519", "-N", "", "-C", &format!("nonoclaw-vm-global"), "-f"])
+        .args(["-t", "ed25519", "-N", "", "-C", "nonoclaw-vm-global", "-f"])
         .arg(&key)
         .output()
         .map_err(|e| format!("ssh-keygen missing: {e}"))?;
@@ -42,7 +42,7 @@ fn known_hosts_path(cwd: &Path, inst: &VmInstance) -> PathBuf {
     instance_dir(cwd, &inst.name).join("known_hosts")
 }
 
-fn base_ssh_args(cwd: &Path, inst: &VmInstance) -> Vec<String> {
+pub(super) fn base_ssh_args(cwd: &Path, inst: &VmInstance) -> Vec<String> {
     let key = vm_assets_dir().join("ssh_key");
     let ip = ssh_host_for(inst);
     vec![
@@ -52,7 +52,10 @@ fn base_ssh_args(cwd: &Path, inst: &VmInstance) -> Vec<String> {
         "-o".into(),
         "StrictHostKeyChecking=accept-new".into(),
         "-o".into(),
-        format!("UserKnownHostsFile={}", known_hosts_path(cwd, inst).to_string_lossy()),
+        format!(
+            "UserKnownHostsFile={}",
+            known_hosts_path(cwd, inst).to_string_lossy()
+        ),
         "-o".into(),
         "LogLevel=ERROR".into(),
         "-o".into(),
@@ -78,7 +81,7 @@ fn scp_opts(cwd: &Path, inst: &VmInstance) -> Vec<String> {
         .collect()
 }
 
-fn ssh_host_for(inst: &VmInstance) -> String {
+pub(super) fn ssh_host_for(inst: &VmInstance) -> String {
     match inst.backend {
         super::backend::VmBackend::Firecracker => guest_ip_for(inst.slot),
         // QEMU hostfwd binds on 127.0.0.1
@@ -86,12 +89,80 @@ fn ssh_host_for(inst: &VmInstance) -> String {
     }
 }
 
-fn ssh_port_for(inst: &VmInstance) -> u16 {
+pub(super) fn ssh_port_for(inst: &VmInstance) -> u16 {
     match inst.backend {
         // direct L3 → guest port 22
         super::backend::VmBackend::Firecracker => 22,
         super::backend::VmBackend::Qemu => inst.ssh_port,
     }
+}
+
+// Never embed host credentials, paths or query parameters in guest commands.
+fn guest_network(
+    backend: &super::backend::VmBackend,
+    route: nonoclaw_api::network::Route,
+) -> (Vec<String>, String) {
+    use nonoclaw_api::network::Route;
+    let mut args = vec![];
+    let blocked = "http://127.0.0.1:0".to_string();
+    let address = match route {
+        Route::Environment => return (args, String::new()),
+        Route::Direct => {
+            return (
+                args,
+                "unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY; ".into(),
+            )
+        }
+        Route::Blocked => blocked,
+        Route::Proxy(url) => {
+            let host = url.host_str().unwrap_or_default();
+            let port = url.port_or_known_default().unwrap_or(0);
+            let local = matches!(host, "localhost" | "127.0.0.1" | "[::1]");
+            if !url.username().is_empty()
+                || url.password().is_some()
+                || port == 0
+                || !host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-_:[]".contains(&b))
+            {
+                blocked
+            } else if !local {
+                format!("{}://{host}:{port}", url.scheme())
+            } else if url.scheme() == "https" {
+                // Rewriting the hostname would invalidate TLS verification.
+                blocked
+            } else if matches!(backend, super::backend::VmBackend::Qemu) && host != "[::1]" {
+                format!("{}://10.0.2.2:{port}", url.scheme())
+            } else {
+                let guest_port = 30000 + (uuid::Uuid::new_v4().as_u128() % 30000);
+                args.extend([
+                    "-o".into(),
+                    "ExitOnForwardFailure=yes".into(),
+                    "-R".into(),
+                    format!("127.0.0.1:{guest_port}:{host}:{port}"),
+                ]);
+                format!("{}://127.0.0.1:{guest_port}", url.scheme())
+            }
+        }
+    };
+    let bypass = "localhost,127.0.0.1,::1";
+    (args,format!("export http_proxy={address} https_proxy={address} all_proxy={address} HTTP_PROXY={address} HTTPS_PROXY={address} ALL_PROXY={address} NO_PROXY={bypass} no_proxy={bypass}; "))
+}
+
+pub(super) fn network_args(cwd: &Path, inst: &VmInstance, script: &str) -> Vec<String> {
+    let (mut args, prefix) = guest_network(&inst.backend, nonoclaw_api::network::route());
+    args.extend(base_ssh_args(cwd, inst));
+    args.push(format!("{prefix}{script}"));
+    args
+}
+
+pub(super) async fn exec_network(
+    cwd: &Path,
+    inst: &VmInstance,
+    command: &str,
+    timeout_secs: u64,
+) -> Result<(i32, String), String> {
+    run(network_args(cwd, inst, command), timeout_secs).await
 }
 
 /// Run a command inside the guest, returning (exit_code, combined_output).
@@ -101,19 +172,21 @@ pub async fn exec(
     command: &str,
     timeout_secs: u64,
 ) -> Result<(i32, String), String> {
+    let mut args = base_ssh_args(cwd, inst);
+    args.push(command.to_owned());
+    run(args, timeout_secs).await
+}
+
+async fn run(args: Vec<String>, timeout_secs: u64) -> Result<(i32, String), String> {
     let mut cmd = Command::new("ssh");
-    cmd.args(base_ssh_args(cwd, inst))
-        .arg(command)
+    cmd.args(args)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    let out = tokio::time::timeout(
-        Duration::from_secs(timeout_secs.max(1)),
-        cmd.output(),
-    )
-    .await
-    .map_err(|_| format!("SSH exec timed out after {timeout_secs}s"))?
-    .map_err(|e| format!("ssh failed: {e}"))?;
+    let out = tokio::time::timeout(Duration::from_secs(timeout_secs.max(1)), cmd.output())
+        .await
+        .map_err(|_| format!("SSH exec timed out after {timeout_secs}s"))?
+        .map_err(|e| format!("ssh failed: {e}"))?;
     let mut text = String::from_utf8_lossy(&out.stdout).to_string();
     if !out.stderr.is_empty() {
         if !text.is_empty() {
@@ -124,13 +197,53 @@ pub async fn exec(
     Ok((out.status.code().unwrap_or(-1), text))
 }
 
-/// Upload a file/dir via `scp -r` (or `ssh cat >` for single small files).
-pub async fn put(
+// Use a private guest temporary file. No shared directory or host path is exposed.
+const SAVE_SCREENSHOT: &str = r#"set -eu
+umask 077
+file=$(mktemp /tmp/nonoclaw-shot-XXXXXXXX.png)
+trap 'rm -f "$file"' EXIT
+cat > "$file"
+test "$(wc -c < "$file")" -eq SIZE
+printf '%s' "$file"
+trap - EXIT"#;
+
+pub(super) async fn save_screenshot(
     cwd: &Path,
     inst: &VmInstance,
-    local: &Path,
-    remote: &str,
-) -> Result<(), String> {
+    bytes: &[u8],
+) -> Result<String, String> {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+    let output = tokio::time::timeout(Duration::from_secs(20), async {
+        let mut child = Command::new("ssh")
+            .args(base_ssh_args(cwd, inst))
+            .arg(SAVE_SCREENSHOT.replace("SIZE", &bytes.len().to_string()))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        child.stdin.take().unwrap().write_all(bytes).await?;
+        child.wait_with_output().await
+    })
+    .await
+    .map_err(|_| "VM screenshot transfer timed out".to_string())?
+    .map_err(|e| e.to_string())?;
+    let path = String::from_utf8(output.stdout).map_err(|e| e.to_string())?;
+    if output.status.success()
+        && path
+            .strip_prefix("/tmp/nonoclaw-shot-")
+            .and_then(|s| s.strip_suffix(".png"))
+            .is_some_and(|id| id.len() == 8 && id.bytes().all(|c| c.is_ascii_alphanumeric()))
+    {
+        Ok(path)
+    } else {
+        Err("Could not save screenshot in VM".into())
+    }
+}
+
+/// Upload a file/dir via `scp -r` (or `ssh cat >` for single small files).
+pub async fn put(cwd: &Path, inst: &VmInstance, local: &Path, remote: &str) -> Result<(), String> {
     let local_str = local.to_string_lossy().to_string();
     let is_dir = local.is_dir();
     let remote_path = if is_dir && !remote.ends_with('/') {
@@ -161,14 +274,14 @@ pub async fn put(
 
 /// Download a file from the guest. Images come back as bytes for the tool
 /// layer to decide text-vs-image presentation.
-pub async fn get(
-    cwd: &Path,
-    inst: &VmInstance,
-    remote: &str,
-    local: &Path,
-) -> Result<(), String> {
+pub async fn get(cwd: &Path, inst: &VmInstance, remote: &str, local: &Path) -> Result<(), String> {
     let mut cmd = Command::new("scp");
-    cmd.args(scp_opts(cwd, inst))
+    // VM workspace sync downloads a project directory. `scp` treats a
+    // directory as a non-regular file unless recursive mode is enabled.
+    // `-r` is also valid for the single-file callers, so keeping it here
+    // makes the helper safe for both forms.
+    cmd.arg("-r")
+        .args(scp_opts(cwd, inst))
         .arg(format!("{VM_USER}@{}:{remote}", ssh_host_for(inst)))
         .arg(local)
         .stdout(std::process::Stdio::piped())
@@ -186,7 +299,9 @@ pub async fn get(
 
 /// Where downloaded files land on the host (per-instance spool).
 pub fn spool_dir(cwd: &Path, name: &str) -> PathBuf {
-    crate::vm::backend::vm_shared_root(cwd).join(name).join("spool")
+    crate::vm::backend::vm_shared_root(cwd)
+        .join(name)
+        .join("spool")
 }
 
 #[cfg(test)]
@@ -210,7 +325,27 @@ mod tests {
             cdp_port: 0,
             vnc_port: 0,
             started_project: None,
+            pending_migration: None,
         }
+    }
+
+    #[test]
+    fn guest_proxy_is_scoped_and_credential_free() {
+        use nonoclaw_api::network::Route;
+        let local = Route::Proxy("http://127.0.0.1:20171".parse().unwrap());
+        let (args, script) = guest_network(&VmBackend::Qemu, local.clone());
+        assert!(args.is_empty() && script.contains("https_proxy=http://10.0.2.2:20171"));
+        let (args, script) = guest_network(&VmBackend::Firecracker, local);
+        assert!(
+            args.last().unwrap().ends_with(":127.0.0.1:20171")
+                && script.contains("https_proxy=http://127.0.0.1:")
+        );
+        let secret = Route::Proxy("http://user:pass@localhost:8080".parse().unwrap());
+        let (args, script) = guest_network(&VmBackend::Qemu, secret);
+        assert!(args.is_empty() && !script.contains("pass") && script.contains("127.0.0.1:0"));
+        assert!(guest_network(&VmBackend::Qemu, Route::Direct)
+            .1
+            .starts_with("unset "));
     }
 
     #[test]
@@ -220,7 +355,10 @@ mod tests {
         let joined = args.join(" ");
         // TOFU: pin on first connect, refuse on mismatch — never blanket-accept.
         assert!(!joined.contains("StrictHostKeyChecking=no"), "{joined}");
-        assert!(joined.contains("StrictHostKeyChecking=accept-new"), "{joined}");
+        assert!(
+            joined.contains("StrictHostKeyChecking=accept-new"),
+            "{joined}"
+        );
         // known_hosts is per-instance, not /dev/null and not the user's file.
         assert!(!joined.contains("/dev/null"), "{joined}");
         let expected = instance_dir(cwd, "inst-3").join("known_hosts");

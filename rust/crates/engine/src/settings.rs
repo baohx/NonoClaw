@@ -19,7 +19,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use nonoclaw_api::{
     ApiFormat, Client, ClientConfig, ClientFactory, ClientPurpose, ThinkingConfig, DEFAULT_BASE_URL,
@@ -34,10 +34,36 @@ use crate::budget::{ContextBudget, ContextBudgetSettings, TokenMode};
 use crate::EngineOptions;
 
 pub const DEFAULT_MODEL: &str = "claude-sonnet-4-5-20250929";
-pub const DEFAULT_MAX_TURNS: u32 = 99_999;
+/// Conservative default for interactive and headless runs. Callers can raise
+/// it explicitly after setting an appropriate budget and wall-clock limit.
+pub const DEFAULT_MAX_TURNS: u32 = 200;
+pub const DEFAULT_WALL_TIME_LIMIT_SECONDS: u64 = 60 * 60;
 pub const DEFAULT_MAX_TOKENS: u32 = 8192;
+// Used only when the provider does not report a context window. Providers
+// with a known window derive a safer limit from that window below.
 pub const DEFAULT_COMPACT_THRESHOLD: usize = 150_000;
-const COMPACT_SAFETY_MARGIN: usize = 2048;
+pub const COMPACT_SAFETY_MARGIN: usize = 2048;
+
+/// An explicit threshold may tighten but never consume the response reserve.
+pub fn compact_limit(window: Option<usize>, output: u32, requested: Option<usize>) -> usize {
+    let safe = window.map(|w| {
+        w.saturating_sub(output as usize)
+            .saturating_sub(COMPACT_SAFETY_MARGIN)
+            .max(1)
+    });
+    match (requested.filter(|n| *n > 0), safe) {
+        (Some(limit), Some(cap)) => limit.min(cap),
+        (limit, cap) => limit.or(cap).unwrap_or(DEFAULT_COMPACT_THRESHOLD),
+    }
+}
+
+#[test]
+fn compact_limit_preserves_headroom_and_tighter_user_limits() {
+    assert_eq!(compact_limit(Some(32768), 8192, Some(150000)), 22528);
+    assert_eq!(compact_limit(Some(32768), 8192, Some(12000)), 12000);
+    assert_eq!(compact_limit(None, 8192, None), 150000);
+    assert_eq!(compact_limit(Some(32768), 8192, Some(0)), 22528);
+}
 
 /// Shared settings metadata used by diagnostics, the Web Insight reference,
 /// and user-facing documentation. Values and credentials are never included.
@@ -54,7 +80,7 @@ pub const CONFIG_REFERENCE: &[ConfigFieldReference] = &[
     },
     ConfigFieldReference {
         name: "maxTurns",
-        description: "Maximum agent turns per run.",
+        description: "Maximum agent turns per run (default 200).",
     },
     ConfigFieldReference {
         name: "maxTokens",
@@ -70,11 +96,11 @@ pub const CONFIG_REFERENCE: &[ConfigFieldReference] = &[
     },
     ConfigFieldReference {
         name: "autoSelectMcpTopK",
-        description: "Legacy MCP relevance cap; toolAutoSelectTopK takes precedence.",
+        description: "Legacy selection limit, ignored by Lean. Use toolAutoSelectTopK to override the profile.",
     },
     ConfigFieldReference {
         name: "toolAutoSelectTopK",
-        description: "Maximum intent-selected non-core tool schemas. Default 5.",
+        description: "Maximum additional intent-selected tools. Defaults to 5 in Full, 3 in Ultra and none in Lean.",
     },
     ConfigFieldReference {
         name: "coreTools",
@@ -138,19 +164,15 @@ pub const CONFIG_REFERENCE: &[ConfigFieldReference] = &[
     },
     ConfigFieldReference {
         name: "promptProfile",
-        description: "System-prompt section profile: \"full\", \"minimal\", or \"ultra\".",
+        description: "Prompt profile. Defaults to lean with standard budgets, ultra with ultra budgets. Explicit values take priority.",
     },
     ConfigFieldReference {
         name: "skillDisclosure",
-        description: "Static skill prompt policy: \"all\", \"index\" (default), or \"search\".",
+        description: "Skill disclosure: all, index, or search. Lean and Ultra default to search.",
     },
     ConfigFieldReference {
         name: "skillIndexMaxTokens",
-        description: "Maximum estimated tokens for the static skill index. Default 500.",
-    },
-    ConfigFieldReference {
-        name: "elevenlabsApiKey",
-        description: "Server-side speech-to-text credential or environment reference.",
+        description: "Legacy limit overridden by contextBudget.skillIndexTokens. Standard 2000, Ultra 500.",
     },
     ConfigFieldReference {
         name: "charsPerToken",
@@ -186,15 +208,15 @@ pub const CONFIG_REFERENCE: &[ConfigFieldReference] = &[
     },
     ConfigFieldReference {
         name: "proxy",
-        description: "Outbound proxy URL (e.g. \"http://127.0.0.1:20171\"). May stay set when unused. Exported as HTTP(S)_PROXY/ALL_PROXY only when proxyMode is on, or auto and the proxy host:port accepts a connection. Loopback bypasses via NO_PROXY. Process proxy variables take precedence.",
+        description: "全局出站代理地址，如 http://127.0.0.1:20171。地址和模式会自动刷新。本机回环地址直连。",
     },
     ConfigFieldReference {
         name: "proxyMode",
-        description: "auto (default when omitted): at process start, probe the proxy host:port and export only if reachable, otherwise direct. on: always export; requests fail if the proxy is down. off: never export. No hot reload.",
+        description: "auto 定期验证代理，失效时直连，恢复后切回。on 强制代理，off 禁用显式代理。保存后对新请求生效。",
     },
     ConfigFieldReference {
         name: "vm",
-        description: "microVM settings consumed by the tools crate: { defaultExecution: \"vm\"|\"host\" (default vm — routes tasks to the microVM and prewarms it at serve start), backend: \"firecracker\"|\"qemu\" override, assetsDir, defaultMemMb, defaultCpus, defaultDiskMb }.",
+        description: "Trusted process-wide VM settings (user file or --settings only): { defaultExecution: \"vm\"|\"host\" (default vm — routes tasks to the microVM and prewarms it at serve start), backend: \"firecracker\"|\"qemu\" override, assetsDir, defaultMemMb, defaultCpus, defaultDiskMb }.",
     },
     ConfigFieldReference {
         name: "jev",
@@ -212,8 +234,10 @@ pub fn config_reference() -> &'static [ConfigFieldReference] {
 
 /// A single settings source file's content. Unknown top-level fields are kept
 /// in `extra` so they can be diagnosed without discarding otherwise-valid data.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Serialize, Deserialize)]
 pub struct SettingsFile {
+    #[serde(default)]
+    pub vm: Option<nonoclaw_tools::vm::VmSettings>,
     pub model: Option<String>,
     #[serde(rename = "maxTurns")]
     pub max_turns: Option<u32>,
@@ -227,7 +251,7 @@ pub struct SettingsFile {
     /// Defaults to true when unset.
     #[serde(rename = "autoSelectMcp", default)]
     pub auto_select_mcp: Option<bool>,
-    /// Cap on advertised MCP tools once narrowing applies.
+    /// Legacy fallback for non-Lean modes when toolAutoSelectTopK is absent.
     #[serde(rename = "autoSelectMcpTopK", default)]
     pub auto_select_mcp_top_k: Option<usize>,
     /// Cap on all intent-selected non-core tool schemas.
@@ -248,7 +272,7 @@ pub struct SettingsFile {
     /// Per-partition token caps. Partial objects merge across settings layers.
     #[serde(rename = "contextBudget", default)]
     pub context_budget: Option<ContextBudgetSettings>,
-    /// System-prompt section profile: full, minimal, or ultra.
+    /// System-prompt section profile: full, minimal, ultra, or lean.
     #[serde(rename = "promptProfile", default)]
     pub prompt_profile: Option<String>,
     /// Static skill prompt policy: all (legacy), index (default), or search.
@@ -288,19 +312,13 @@ pub struct SettingsFile {
     /// Default true.
     #[serde(rename = "localHistoryRedaction", default)]
     pub local_history_redaction: Option<bool>,
-    #[serde(rename = "elevenlabsApiKey", default)]
-    pub elevenlabs_api_key: Option<String>,
     /// Jev (TypeSafe AI System One) decision-model settings. Off unless a
     /// key is present and enabled; powers calibrated classification of run
     /// outcomes (Level-1 reward labels) with the heuristic path as fallback.
     #[serde(default)]
     pub jev: Option<JevSettings>,
-    /// Outbound proxy URL (e.g. "http://127.0.0.1:20171"). Kept even when
-    /// unused. Exported as HTTP_PROXY/HTTPS_PROXY/ALL_PROXY only when
-    /// [`Self::proxy_mode`] resolves to `on`, or to `auto` and the proxy
-    /// endpoint accepts a TCP connection. Loopback bypasses via NO_PROXY.
-    /// Process proxy variables take precedence. The value may contain
-    /// userinfo; startup logs and Insight show host:port only.
+    /// Trusted global or explicit proxy. The network monitor never exports
+    /// credentials to Insight or modifies process environment variables.
     #[serde(default)]
     pub proxy: Option<String>,
     /// `auto` (default when absent), `on`, or `off`. See `proxy`.
@@ -332,7 +350,7 @@ pub struct SettingsFile {
 }
 
 /// Jev (TypeSafe AI System One) integration settings.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Default, Serialize, Deserialize)]
 pub struct JevSettings {
     /// API key from console.typesafe.ai. Absent ⇒ Jev disabled.
     #[serde(rename = "apiKey", default)]
@@ -352,7 +370,7 @@ pub struct JevSettings {
 }
 
 impl JevSettings {
-    /// Debug form with the API key redacted (mirrors elevenlabs handling).
+    /// Debug form with the API key redacted.
     fn redacted_debug(&self) -> String {
         format!(
             "JevSettings {{ enabled: {:?}, base_url: {:?}, model: {:?}, api_key: {} }}",
@@ -374,7 +392,7 @@ impl JevSettings {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ExecutableEntrySetting {
     #[serde(default)]
     pub path: Option<String>,
@@ -382,7 +400,7 @@ pub struct ExecutableEntrySetting {
     pub version: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RustExecutableSettings {
     #[serde(default)]
     pub rustc: Option<ExecutableEntrySetting>,
@@ -392,7 +410,7 @@ pub struct RustExecutableSettings {
     pub rustup: Option<ExecutableEntrySetting>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NodeExecutableSettings {
     #[serde(default)]
     pub node: Option<ExecutableEntrySetting>,
@@ -404,7 +422,7 @@ pub struct NodeExecutableSettings {
     pub corepack: Option<ExecutableEntrySetting>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PythonExecutableSettings {
     #[serde(default)]
     pub python: Option<ExecutableEntrySetting>,
@@ -414,7 +432,7 @@ pub struct PythonExecutableSettings {
     pub require_virtual_env: Option<bool>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ExecutableSettings {
     #[serde(default)]
     pub rust: Option<RustExecutableSettings>,
@@ -512,10 +530,6 @@ impl fmt::Debug for SettingsFile {
                 }),
             )
             .field("compact_model", &self.compact_model)
-            .field(
-                "elevenlabs_api_key",
-                &self.elevenlabs_api_key.as_ref().map(|_| "[REDACTED]"),
-            )
             .field("jev", &self.jev.as_ref().map(|j| j.redacted_debug()))
             .field("proxy_mode", &self.proxy_mode)
             .field("chars_per_token", &self.chars_per_token)
@@ -541,6 +555,7 @@ impl fmt::Debug for SettingsFile {
 impl Default for SettingsFile {
     fn default() -> Self {
         Self {
+            vm: None,
             model: None,
             max_turns: None,
             max_tokens: None,
@@ -569,7 +584,6 @@ impl Default for SettingsFile {
             dream_enabled: None,
             dream_idle_minutes: None,
             local_history_redaction: None,
-            elevenlabs_api_key: None,
             jev: None,
             proxy: None,
             proxy_mode: None,
@@ -584,53 +598,16 @@ impl Default for SettingsFile {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum DocModelSetting {
     Full(DocModelConfig),
     Name(String),
 }
 
-/// Configuration for task-based video generation models (e.g. Doubao
-/// Seedance). These are asynchronous content-generation APIs, not chat
-/// models, so they live outside `models[]` and are consumed by the video
-/// service rather than the chat registry.
-#[derive(Clone, Serialize, Deserialize)]
-pub struct VideoModelProfile {
-    /// Generation model ID sent to the provider (must be the versioned full
-    /// name, e.g. `doubao-seedance-2-0-mini-260615`).
-    pub name: String,
-    #[serde(default)]
-    pub label: Option<String>,
-    #[serde(rename = "baseUrl")]
-    pub base_url: String,
-    /// API key (or `$ENV_VAR` reference).
-    #[serde(rename = "apiKey")]
-    pub api_key: String,
-    /// Mark this profile as the default for the video module.
-    #[serde(default)]
-    pub default: bool,
-    /// Human-facing capability hints for the wizard UI (JSON kept loose on
-    /// purpose: capabilities evolve faster than this struct).
-    #[serde(default)]
-    pub capabilities: Option<Value>,
-}
+pub use nonoclaw_tools::builtin::video_generate::VideoModelProfile;
 
-impl fmt::Debug for VideoModelProfile {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("VideoModelProfile")
-            .field("name", &self.name)
-            .field("label", &self.label)
-            .field("base_url", &self.base_url)
-            .field("api_key", &"[REDACTED]")
-            .field("default", &self.default)
-            .field("capabilities", &self.capabilities)
-            .finish()
-    }
-}
-
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Serialize, Deserialize)]
 pub struct ModelProfile {
     pub name: String,
     #[serde(default)]
@@ -756,7 +733,7 @@ fn deserialize_roles<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Strin
     d.deserialize_any(RoleVisitor)
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Serialize, Deserialize)]
 pub struct DocModelConfig {
     pub provider: String,
     pub model: String,
@@ -813,13 +790,13 @@ impl DocModelConfig {
 
 /// Configuration for querying API balances from LLM providers.
 /// Each entry maps a provider key to its balance-check endpoint + credentials.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProviderBilling {
     /// Named provider billing entries (e.g. "kimi", "deepseek", "glm", "jiekou").
     pub providers: Option<HashMap<String, ProviderBillingEntry>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderBillingEntry {
     /// URL for the provider's balance/usage query endpoint.
     #[serde(rename = "balanceUrl")]
@@ -843,7 +820,7 @@ pub struct ProviderBalance {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PermissionsSection {
     #[serde(default)]
     pub allow: Option<Vec<String>>,
@@ -1094,8 +1071,28 @@ pub struct ResolvedConfig {
     client_factory: Arc<ClientFactory>,
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HarnessMode {
+    Lean,
+    Ultra,
+    Full,
+}
+
+impl HarnessMode {
+    fn resolve(self) -> (TokenMode, crate::prompt::PromptProfile) {
+        use crate::prompt::PromptProfile;
+        match self {
+            Self::Lean => (TokenMode::Standard, PromptProfile::Lean),
+            Self::Ultra => (TokenMode::Ultra, PromptProfile::Ultra),
+            Self::Full => (TokenMode::Standard, PromptProfile::Full),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RunConfigOverrides {
+    pub harness_mode: Option<HarnessMode>,
     pub source: ConfigSource,
     pub model: Option<String>,
     pub max_turns: Option<u32>,
@@ -1122,6 +1119,7 @@ impl Default for RunConfigOverrides {
     fn default() -> Self {
         Self {
             source: ConfigSource::BuiltIn,
+            harness_mode: None,
             model: None,
             max_turns: None,
             max_tokens: None,
@@ -1250,11 +1248,14 @@ impl ResolvedConfig {
     pub fn doc_model(&self) -> Option<DocModelConfig> {
         let config = match &self.settings.doc_model {
             Some(DocModelSetting::Full(config)) => config.clone(),
-            Some(DocModelSetting::Name(name)) => {
-                let profile = self
-                    .all_models()
-                    .iter()
-                    .find(|profile| &profile.name == name)?;
+            setting => {
+                let profile = self.all_models().iter().find(|profile| {
+                    if let Some(DocModelSetting::Name(name)) = setting {
+                        &profile.name == name
+                    } else {
+                        profile.has_role("doc")
+                    }
+                })?;
                 DocModelConfig {
                     provider: profile.infer_doc_provider().into(),
                     model: profile.name.clone(),
@@ -1263,14 +1264,16 @@ impl ResolvedConfig {
                     api_secret: None,
                 }
             }
-            None => return None,
         };
         Some(DocModelConfig {
             provider: config.provider,
             model: config.model,
             base_url: self.resolve_reference(&config.base_url),
             api_key: self.resolve_reference(&config.api_key),
-            api_secret: config.api_secret.clone(),
+            api_secret: config
+                .api_secret
+                .as_deref()
+                .map(|v| self.resolve_reference(v)),
         })
     }
 
@@ -1305,13 +1308,6 @@ impl ResolvedConfig {
                 )
             })
             .collect()
-    }
-
-    pub fn elevenlabs_api_key(&self) -> Option<String> {
-        self.settings
-            .elevenlabs_api_key
-            .as_deref()
-            .map(|value| self.resolve_reference(value))
     }
 
     /// Resolved video generation model profiles (task-based APIs, not chat).
@@ -1475,16 +1471,18 @@ impl ResolvedConfig {
         let context_window = profile
             .and_then(|profile| profile.context_window)
             .or(self.settings.context_window);
-        let threshold = self
-            .settings
-            .compact_threshold
-            .or_else(|| {
-                context_window.map(|window| {
-                    window.saturating_sub(max_tokens as usize + COMPACT_SAFETY_MARGIN)
-                })
-            })
-            .unwrap_or(DEFAULT_COMPACT_THRESHOLD);
+        let threshold = compact_limit(context_window, max_tokens, self.settings.compact_threshold);
         (context_window, threshold)
+    }
+
+    pub fn configured_profile(&self) -> (TokenMode, crate::prompt::PromptProfile) {
+        let mode = self
+            .settings
+            .token_mode
+            .as_deref()
+            .map(TokenMode::parse)
+            .unwrap_or_default();
+        (mode, configured_prompt(&self.settings, mode))
     }
 
     /// Derive all run modes from one resolved snapshot. Runtime-only handles
@@ -1530,15 +1528,13 @@ impl ResolvedConfig {
                 "contextWindow",
             );
         }
-        let compact_threshold_tokens = overrides
-            .compact_threshold
-            .or(self.settings.compact_threshold)
-            .or_else(|| {
-                context_window.map(|window| {
-                    window.saturating_sub(max_tokens as usize + COMPACT_SAFETY_MARGIN)
-                })
-            })
-            .unwrap_or(DEFAULT_COMPACT_THRESHOLD);
+        let compact_threshold_tokens = compact_limit(
+            context_window,
+            max_tokens,
+            overrides
+                .compact_threshold
+                .or(self.settings.compact_threshold),
+        );
         if overrides.compact_threshold.is_some() {
             set_scalar_source(&mut sources, "compactThreshold", overrides.source.clone());
         } else if self.settings.compact_threshold.is_none() && context_window.is_some() {
@@ -1623,17 +1619,18 @@ impl ResolvedConfig {
             }
             None => None,
         };
-        let token_mode = self
-            .settings
-            .token_mode
-            .as_deref()
-            .map(TokenMode::parse)
-            .unwrap_or_default();
+        let (token_mode, prompt_profile) = overrides
+            .harness_mode
+            .map(HarnessMode::resolve)
+            .unwrap_or_else(|| self.configured_profile());
         let context_budget = ContextBudget::resolve(
             token_mode,
             self.settings.context_budget.as_ref(),
             self.settings.skill_index_max_tokens,
-        );
+        )
+        .fit_within_context_window(context_window, max_tokens);
+        let (prompt_profile, core_tools, selection_limit, skill_disclosure) =
+            profile_options(&self.settings, token_mode, prompt_profile);
         let mut options = EngineOptions {
             model: model.clone(),
             max_tokens,
@@ -1644,26 +1641,10 @@ impl ResolvedConfig {
                 .settings
                 .auto_select_mcp
                 .unwrap_or(true),
-            auto_select_mcp_top_k: self
-                .settings
-                .auto_select_mcp_top_k
-                .unwrap_or(crate::tool_selector::DEFAULT_TOP_K),
-            tool_auto_select_top_k: self
-                .settings
-                .tool_auto_select_top_k
-                .or(self.settings.auto_select_mcp_top_k)
-                .unwrap_or(if token_mode.is_ultra() {
-                    3
-                } else {
-                    crate::tool_selector::DEFAULT_TOP_K
-                }),
-            core_tools: self.settings.core_tools.clone().unwrap_or_else(|| {
-                if token_mode.is_ultra() {
-                    crate::tool_selector::ultra_core_tools()
-                } else {
-                    crate::tool_selector::default_core_tools()
-                }
-            }),
+
+            video_models: self.video_models().into(),
+            tool_auto_select_top_k: selection_limit,
+            core_tools,
             mcp_no_match_policy: self
                 .settings
                 .mcp_no_match_policy
@@ -1711,30 +1692,14 @@ impl ResolvedConfig {
             chars_per_token,
             context_window,
             max_budget_usd: overrides.max_budget_usd,
-            wall_time_limit_seconds: overrides.wall_time_limit_seconds,
+            wall_time_limit_seconds: overrides
+                .wall_time_limit_seconds
+                .or(Some(DEFAULT_WALL_TIME_LIMIT_SECONDS)),
             environment: None,
             token_mode,
             context_budget,
-            prompt_profile: self
-                .settings
-                .prompt_profile
-                .as_deref()
-                .map(crate::prompt::PromptProfile::parse)
-                .unwrap_or(if token_mode.is_ultra() {
-                    crate::prompt::PromptProfile::Ultra
-                } else {
-                    crate::prompt::PromptProfile::Full
-                }),
-            skill_disclosure: self
-                .settings
-                .skill_disclosure
-                .as_deref()
-                .map(crate::skills::SkillDisclosure::parse)
-                .unwrap_or(if token_mode.is_ultra() {
-                    crate::skills::SkillDisclosure::Search
-                } else {
-                    crate::skills::SkillDisclosure::default()
-                }),
+            prompt_profile,
+            skill_disclosure,
             skill_index_max_tokens: context_budget.skill_index_tokens,
             startup_events: self
                 .diagnostics
@@ -1853,7 +1818,25 @@ fn parse_thinking(value: &Value) -> Option<ThinkingConfig> {
     match value {
         Value::Bool(true) => Some(ThinkingConfig::adaptive()),
         Value::Bool(false) | Value::Null => None,
-        _ => serde_json::from_value(value.clone()).ok(),
+        Value::Object(obj) => {
+            match obj
+                .get("type")
+                .or_else(|| value.pointer("/type_field/type"))
+                .map(Value::as_str)
+            {
+                Some(Some("adaptive")) if !obj.contains_key("budget_tokens") => {
+                    Some(ThinkingConfig::adaptive())
+                }
+                Some(Some("enabled")) | None => obj
+                    .get("budget_tokens")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|n| *n > 0)
+                    .map(ThinkingConfig::enabled),
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 
@@ -1910,46 +1893,49 @@ fn merge_settings_value(
             .map(|fields| fields.contains(field))
             .unwrap_or(fallback)
     };
-    if present("model", overlay.model.is_some()) {
-        base.model.clone_from(&overlay.model);
+    // Explicit null clears an inherited value. For programmatic overlays
+    // without a JSON presence map, only Some values override the base.
+    macro_rules! replace_present {
+        ($key:literal, $field:ident) => {
+            if present($key, overlay.$field.is_some()) {
+                base.$field.clone_from(&overlay.$field);
+            }
+        };
     }
-    if present("maxTurns", overlay.max_turns.is_some()) {
-        base.max_turns = overlay.max_turns;
+    if present("vm", overlay.vm.is_some()) {
+        match &overlay.vm {
+            None => base.vm = None,
+            Some(vm) => {
+                let base = base.vm.get_or_insert_with(Default::default);
+                macro_rules! vm_field {
+                    ($key:literal, $field:ident) => {
+                        if present(concat!("vm.", $key), vm.$field.is_some()) {
+                            base.$field.clone_from(&vm.$field);
+                        }
+                    };
+                }
+                vm_field!("backend", backend);
+                vm_field!("assetsDir", assets_dir);
+                vm_field!("workspaceMode", workspace_mode);
+                vm_field!("defaultExecution", default_execution);
+                vm_field!("defaultMemMb", default_mem_mb);
+                vm_field!("defaultCpus", default_cpus);
+                vm_field!("defaultDiskMb", default_disk_mb);
+            }
+        }
     }
-    if present("maxTokens", overlay.max_tokens.is_some()) {
-        base.max_tokens = overlay.max_tokens;
-    }
-    if present("autoCompact", overlay.auto_compact.is_some()) {
-        base.auto_compact = overlay.auto_compact;
-    }
-    if present("compactThreshold", overlay.compact_threshold.is_some()) {
-        base.compact_threshold = overlay.compact_threshold;
-    }
-    if present("autoSelectMcp", overlay.auto_select_mcp.is_some()) {
-        base.auto_select_mcp = overlay.auto_select_mcp;
-    }
-    if present("autoSelectMcpTopK", overlay.auto_select_mcp_top_k.is_some()) {
-        base.auto_select_mcp_top_k = overlay.auto_select_mcp_top_k;
-    }
-    if present(
-        "toolAutoSelectTopK",
-        overlay.tool_auto_select_top_k.is_some(),
-    ) {
-        base.tool_auto_select_top_k = overlay.tool_auto_select_top_k;
-    }
-    if present("coreTools", overlay.core_tools.is_some()) {
-        base.core_tools.clone_from(&overlay.core_tools);
-    }
-    if present("mcpNoMatchPolicy", overlay.mcp_no_match_policy.is_some()) {
-        base.mcp_no_match_policy
-            .clone_from(&overlay.mcp_no_match_policy);
-    }
-    if present("mcpSafeTools", overlay.mcp_safe_tools.is_some()) {
-        base.mcp_safe_tools.clone_from(&overlay.mcp_safe_tools);
-    }
-    if present("tokenMode", overlay.token_mode.is_some()) {
-        base.token_mode.clone_from(&overlay.token_mode);
-    }
+    replace_present!("model", model);
+    replace_present!("maxTurns", max_turns);
+    replace_present!("maxTokens", max_tokens);
+    replace_present!("autoCompact", auto_compact);
+    replace_present!("compactThreshold", compact_threshold);
+    replace_present!("autoSelectMcp", auto_select_mcp);
+    replace_present!("autoSelectMcpTopK", auto_select_mcp_top_k);
+    replace_present!("toolAutoSelectTopK", tool_auto_select_top_k);
+    replace_present!("coreTools", core_tools);
+    replace_present!("mcpNoMatchPolicy", mcp_no_match_policy);
+    replace_present!("mcpSafeTools", mcp_safe_tools);
+    replace_present!("tokenMode", token_mode);
     if present("contextBudget", overlay.context_budget.is_some()) {
         if let Some(overlay_budget) = &overlay.context_budget {
             base.context_budget
@@ -1959,45 +1945,17 @@ fn merge_settings_value(
             base.context_budget = None;
         }
     }
-    if present("promptProfile", overlay.prompt_profile.is_some()) {
-        base.prompt_profile = overlay.prompt_profile.clone();
-    }
-    if present("skillDisclosure", overlay.skill_disclosure.is_some()) {
-        base.skill_disclosure = overlay.skill_disclosure.clone();
-    }
-    if present("proxy", overlay.proxy.is_some()) {
-        base.proxy = overlay.proxy.clone();
-    }
-    if present("proxyMode", overlay.proxy_mode.is_some()) {
-        base.proxy_mode.clone_from(&overlay.proxy_mode);
-    }
-    if present(
-        "localHistoryRedaction",
-        overlay.local_history_redaction.is_some(),
-    ) {
-        base.local_history_redaction = overlay.local_history_redaction;
-    }
-    if present("dreamEnabled", overlay.dream_enabled.is_some()) {
-        base.dream_enabled = overlay.dream_enabled;
-    }
-    if present("dreamIdleMinutes", overlay.dream_idle_minutes.is_some()) {
-        base.dream_idle_minutes = overlay.dream_idle_minutes;
-    }
-    if present(
-        "skillIndexMaxTokens",
-        overlay.skill_index_max_tokens.is_some(),
-    ) {
-        base.skill_index_max_tokens = overlay.skill_index_max_tokens;
-    }
-    if present("compactMaxTokens", overlay.compact_max_tokens.is_some()) {
-        base.compact_max_tokens = overlay.compact_max_tokens;
-    }
-    if present("contextWindow", overlay.context_window.is_some()) {
-        base.context_window = overlay.context_window;
-    }
-    if present("thinking", overlay.thinking.is_some()) {
-        base.thinking.clone_from(&overlay.thinking);
-    }
+    replace_present!("promptProfile", prompt_profile);
+    replace_present!("skillDisclosure", skill_disclosure);
+    replace_present!("proxy", proxy);
+    replace_present!("proxyMode", proxy_mode);
+    replace_present!("localHistoryRedaction", local_history_redaction);
+    replace_present!("dreamEnabled", dream_enabled);
+    replace_present!("dreamIdleMinutes", dream_idle_minutes);
+    replace_present!("skillIndexMaxTokens", skill_index_max_tokens);
+    replace_present!("compactMaxTokens", compact_max_tokens);
+    replace_present!("contextWindow", context_window);
+    replace_present!("thinking", thinking);
     if let Some(hooks) = &overlay.hooks {
         base.hooks = Some(deep_merge_values(base.hooks.as_ref(), hooks));
     }
@@ -2021,16 +1979,8 @@ fn merge_settings_value(
         let merged = base.mcp_servers.get_or_insert_with(Default::default);
         merged.extend(servers.clone());
     }
-    if present("models", overlay.models.is_some()) {
-        base.models.clone_from(&overlay.models);
-    }
-    if present("compactModel", overlay.compact_model.is_some()) {
-        base.compact_model.clone_from(&overlay.compact_model);
-    }
-    if present("elevenlabsApiKey", overlay.elevenlabs_api_key.is_some()) {
-        base.elevenlabs_api_key
-            .clone_from(&overlay.elevenlabs_api_key);
-    }
+    replace_present!("models", models);
+    replace_present!("compactModel", compact_model);
     if present("jev", overlay.jev.is_some()) {
         // Deep-merge like executables: a partial overlay (e.g. only
         // "enabled": false) must not wipe a key set at the base layer.
@@ -2052,19 +2002,9 @@ fn merge_settings_value(
     ) {
         base.chars_per_token = overlay.chars_per_token;
     }
-    if present("docModel", overlay.doc_model.is_some()) {
-        base.doc_model.clone_from(&overlay.doc_model);
-    }
-    if present("videoModels", overlay.video_models.is_some()) {
-        base.video_models.clone_from(&overlay.video_models);
-    }
-    if present(
-        "attachmentConverter",
-        overlay.attachment_converter.is_some(),
-    ) {
-        base.attachment_converter
-            .clone_from(&overlay.attachment_converter);
-    }
+    replace_present!("docModel", doc_model);
+    replace_present!("videoModels", video_models);
+    replace_present!("attachmentConverter", attachment_converter);
     if let Some(executables) = &overlay.executables {
         base.executables = Some(match &base.executables {
             Some(existing) => {
@@ -2077,9 +2017,7 @@ fn merge_settings_value(
             None => executables.clone(),
         });
     }
-    if present("providerBilling", overlay.provider_billing.is_some()) {
-        base.provider_billing.clone_from(&overlay.provider_billing);
-    }
+    replace_present!("providerBilling", provider_billing);
     base.extra.extend(overlay.extra.clone());
 }
 
@@ -2143,6 +2081,37 @@ pub fn resolve_layers(
     let mut diagnostics = Vec::new();
 
     for layer in layers {
+        let mut filtered;
+        let layer = if matches!(
+            layer.source,
+            ConfigSource::Project { .. } | ConfigSource::Local { .. }
+        ) && (layer.has("vm") || layer.has("env.NONOCLAW_VM_DIR"))
+        {
+            filtered = layer.clone();
+            filtered.present_fields.remove("vm");
+            filtered.settings.vm = None;
+            filtered.present_fields.remove("env.NONOCLAW_VM_DIR");
+            if let Some(env) = &mut filtered.settings.env {
+                env.remove("NONOCLAW_VM_DIR");
+            }
+            diagnostics.push(ConfigDiagnostic::warning(
+                "project_vm_ignored",
+                "项目文件不能覆盖执行位置、虚拟机配置或镜像目录。",
+                Some(
+                    if layer.has("vm") {
+                        "vm"
+                    } else {
+                        "env.NONOCLAW_VM_DIR"
+                    }
+                    .into(),
+                ),
+                layer.source.clone(),
+                "请在全局设置或可信的 --settings 文件中配置 vm。",
+            ));
+            &filtered
+        } else {
+            layer
+        };
         diagnose_overrides(&settings, layer, &field_sources, &mut diagnostics);
         merge_settings_value(&mut settings, &layer.settings, Some(&layer.present_fields));
         record_layer_sources(layer, &mut field_sources);
@@ -2444,6 +2413,22 @@ fn load_agent_profiles(resolved: &mut ResolvedConfig) {
     }
 }
 
+/// Validate an isolated draft without applying environment variables or launching tools.
+pub fn draft_diagnostics(settings: &SettingsFile) -> Vec<ConfigDiagnostic> {
+    let mut diagnostics = Vec::new();
+    let mut environment = ConfigEnvironment::capture();
+    if let Some(defaults) = &settings.env {
+        for (key, value) in defaults {
+            environment
+                .values
+                .entry(key.clone())
+                .or_insert_with(|| value.clone());
+        }
+    }
+    validate_settings(settings, &environment, &BTreeMap::new(), &mut diagnostics);
+    diagnostics
+}
+
 fn validate_settings(
     settings: &SettingsFile,
     environment: &ConfigEnvironment,
@@ -2456,6 +2441,26 @@ fn validate_settings(
             .and_then(|sources| sources.last())
             .cloned()
     };
+    if let Some(value) = &settings.thinking {
+        if !matches!(value, Value::Bool(false) | Value::Null) && parse_thinking(value).is_none() {
+            diagnostics.push(ConfigDiagnostic::error(
+                "invalid_thinking",
+                "thinking 应为布尔值、自适应配置或带正整数 budget_tokens 的预算配置。",
+                Some("thinking".into()),
+                source("thinking"),
+                "例如 true 或 {\"type\":\"enabled\",\"budget_tokens\":4096}。",
+            ));
+        }
+    }
+    if settings.compact_threshold == Some(0) {
+        diagnostics.push(ConfigDiagnostic::error(
+            "invalid_compact_threshold",
+            "compactThreshold must be greater than zero",
+            Some("compactThreshold".into()),
+            source("compactThreshold"),
+            "Use autoCompact=false to disable automatic compaction.",
+        ));
+    }
     if settings.chars_per_token == 0 {
         diagnostics.push(ConfigDiagnostic::error(
             "invalid_chars_per_token",
@@ -2493,14 +2498,14 @@ fn validate_settings(
     if let Some(profile) = settings.prompt_profile.as_deref() {
         if !matches!(
             profile.to_ascii_lowercase().as_str(),
-            "full" | "minimal" | "ultra"
+            "full" | "minimal" | "ultra" | "lean"
         ) {
             diagnostics.push(ConfigDiagnostic::error(
                 "invalid_prompt_profile",
                 format!("unknown prompt profile `{profile}`"),
                 Some("promptProfile".into()),
                 source("promptProfile"),
-                "Use full, minimal, or ultra.",
+                "Use full, minimal, ultra, or lean.",
             ));
         }
     }
@@ -2613,7 +2618,7 @@ fn validate_settings(
                 "Give every model profile a unique name.",
             ));
         }
-        if model.default {
+        if model.default && model.is_conversation_model() {
             defaults.push(model.name.as_str());
         }
         for role in &model.role {
@@ -2662,6 +2667,32 @@ fn validate_settings(
             diagnostics,
         );
     }
+    if let Some(selected) = settings.model.as_deref() {
+        if !defaults.is_empty() {
+            diagnostics.push(ConfigDiagnostic::warning(
+                "default_model_shadowed",
+                format!(
+                    "model 已指定 {selected}，将覆盖 models 中的默认标记（{}）。",
+                    defaults.join(", ")
+                ),
+                Some("model".into()),
+                source("model"),
+                "请只保留一种默认模型设置。",
+            ));
+        }
+    } else if defaults.is_empty() {
+        if let Some(first) = models.iter().find(|m| m.is_conversation_model()) {
+            diagnostics.push(ConfigDiagnostic {
+                severity: DiagnosticSeverity::Info,
+                code: "no_default_model".into(),
+                message: format!("未指定默认模型，使用首个对话模型 {}。", first.name),
+                field: Some("models".into()),
+                source: source("models"),
+                related_source: None,
+                suggestion: "可以设置 model，或在一个对话模型上设置 default。".into(),
+            });
+        }
+    }
     if defaults.len() > 1 {
         diagnostics.push(ConfigDiagnostic::warning(
             "multiple_default_models",
@@ -2671,7 +2702,7 @@ fn validate_settings(
             ),
             Some("models.default".into()),
             source("models"),
-            "Keep exactly one default model; the first currently wins.",
+            "Keep one default flag, or remove the flags when model is set.",
         ));
     }
     if let Some(model) = settings.model.as_deref() {
@@ -2725,15 +2756,6 @@ fn validate_settings(
             );
         }
         _ => {}
-    }
-    if let Some(key) = &settings.elevenlabs_api_key {
-        diagnose_missing_env_reference(
-            key,
-            "elevenlabsApiKey",
-            source("elevenlabsApiKey"),
-            environment,
-            diagnostics,
-        );
     }
     if let Some(servers) = &settings.mcp_servers {
         for (name, server) in servers {
@@ -2898,13 +2920,7 @@ fn record_environment_reference_sources(
         // field attributed to its settings file.
         if let Some((variable, true)) = environment_reference_names(raw).into_iter().next() {
             if environment.get(&variable).is_some() {
-                set_scalar_source(
-                    sources,
-                    &field,
-                    ConfigSource::Environment {
-                        variable: variable.into(),
-                    },
-                );
+                set_scalar_source(sources, &field, ConfigSource::Environment { variable });
             }
         }
     };
@@ -2924,9 +2940,6 @@ fn record_environment_reference_sources(
     if let Some(DocModelSetting::Full(config)) = &settings.doc_model {
         record(&config.base_url, "docModel.baseUrl".into(), sources);
         record(&config.api_key, "docModel.apiKey".into(), sources);
-    }
-    if let Some(key) = &settings.elevenlabs_api_key {
-        record(key, "elevenlabsApiKey".into(), sources);
     }
     if let Some(servers) = &settings.mcp_servers {
         for (name, server) in servers {
@@ -3009,6 +3022,22 @@ fn built_in_sources() -> BTreeMap<String, Vec<ConfigSource>> {
     .collect()
 }
 
+const MODEL_FIELDS: &[&str] = &[
+    "name",
+    "label",
+    "baseUrl",
+    "apiKey",
+    "default",
+    "role",
+    "contextWindow",
+    "maxTokens",
+    "charsPerToken",
+    "profile",
+    "apiFormat",
+    "billingProvider",
+    "reasoningEfforts",
+];
+
 fn record_layer_sources(layer: &ConfigLayer, sources: &mut BTreeMap<String, Vec<ConfigSource>>) {
     for field in [
         "model",
@@ -3031,7 +3060,6 @@ fn record_layer_sources(layer: &ConfigLayer, sources: &mut BTreeMap<String, Vec<
         "thinking",
         "compactModel",
         "compactMaxTokens",
-        "elevenlabsApiKey",
         "charsPerToken",
         "docModel",
         "attachmentConverter",
@@ -3050,21 +3078,7 @@ fn record_layer_sources(layer: &ConfigLayer, sources: &mut BTreeMap<String, Vec<
                     &format!("models.{}", model.name),
                     layer.source.clone(),
                 );
-                for field in [
-                    "name",
-                    "label",
-                    "baseUrl",
-                    "apiKey",
-                    "default",
-                    "role",
-                    "contextWindow",
-                    "maxTokens",
-                    "charsPerToken",
-                    "profile",
-                    "apiFormat",
-                    "billingProvider",
-                    "reasoningEfforts",
-                ] {
+                for field in MODEL_FIELDS {
                     if layer.has(&format!("models[{index}].{field}")) {
                         set_scalar_source(
                             sources,
@@ -3118,19 +3132,10 @@ fn record_layer_sources(layer: &ConfigLayer, sources: &mut BTreeMap<String, Vec<
             }
         }
     }
-    for field in layer
-        .present_fields
-        .iter()
-        .filter(|field| field.starts_with("contextBudget."))
-    {
-        set_scalar_source(sources, field, layer.source.clone());
-    }
-    for field in layer
-        .present_fields
-        .iter()
-        .filter(|field| field.starts_with("executables."))
-    {
-        set_scalar_source(sources, field, layer.source.clone());
+    for field in &layer.present_fields {
+        if field.starts_with("contextBudget.") || field.starts_with("executables.") {
+            set_scalar_source(sources, field, layer.source.clone());
+        }
     }
     for field in layer.settings.extra.keys() {
         set_scalar_source(sources, field, layer.source.clone());
@@ -3168,50 +3173,33 @@ fn diagnose_overrides(
     sources: &BTreeMap<String, Vec<ConfigSource>>,
     diagnostics: &mut Vec<ConfigDiagnostic>,
 ) {
-    let scalar_conflict = |field: &str, differs: bool, diagnostics: &mut Vec<ConfigDiagnostic>| {
-        if layer.has(field) && differs {
-            diagnostics.push(ConfigDiagnostic {
-                severity: DiagnosticSeverity::Info,
-                code: "value_overridden".into(),
-                message: format!("higher-precedence source overrides `{field}`"),
-                field: Some(field.into()),
-                source: Some(layer.source.clone()),
-                related_source: sources.get(field).and_then(|items| items.last()).cloned(),
-                suggestion: "Remove one value if the override is unintended.".into(),
-            });
-        }
+    let mut report_override = |field: &str| {
+        diagnostics.push(ConfigDiagnostic {
+            severity: DiagnosticSeverity::Info,
+            code: "value_overridden".into(),
+            message: format!("higher-precedence source overrides `{field}`"),
+            field: Some(field.into()),
+            source: Some(layer.source.clone()),
+            related_source: sources.get(field).and_then(|items| items.last()).cloned(),
+            suggestion: "Remove one value if the override is unintended.".into(),
+        });
     };
-    scalar_conflict(
-        "model",
-        current.model.is_some() && current.model != layer.settings.model,
-        diagnostics,
-    );
-    scalar_conflict(
-        "maxTurns",
-        current.max_turns.is_some() && current.max_turns != layer.settings.max_turns,
-        diagnostics,
-    );
-    scalar_conflict(
-        "maxTokens",
-        current.max_tokens.is_some() && current.max_tokens != layer.settings.max_tokens,
-        diagnostics,
-    );
-    scalar_conflict(
-        "autoCompact",
-        current.auto_compact.is_some() && current.auto_compact != layer.settings.auto_compact,
-        diagnostics,
-    );
-    scalar_conflict(
-        "compactThreshold",
-        current.compact_threshold.is_some()
-            && current.compact_threshold != layer.settings.compact_threshold,
-        diagnostics,
-    );
-    scalar_conflict(
-        "contextWindow",
-        current.context_window.is_some() && current.context_window != layer.settings.context_window,
-        diagnostics,
-    );
+    macro_rules! check_override {
+        ($key:literal, $field:ident) => {
+            if layer.has($key)
+                && current.$field.is_some()
+                && current.$field != layer.settings.$field
+            {
+                report_override($key);
+            }
+        };
+    }
+    check_override!("model", model);
+    check_override!("maxTurns", max_turns);
+    check_override!("maxTokens", max_tokens);
+    check_override!("autoCompact", auto_compact);
+    check_override!("compactThreshold", compact_threshold);
+    check_override!("contextWindow", context_window);
     if let (Some(current_servers), Some(new_servers)) =
         (&current.mcp_servers, &layer.settings.mcp_servers)
     {
@@ -3287,24 +3275,12 @@ fn diagnose_unknown_fields(
         unknown_field(key, source, diagnostics);
     }
     if let Some(context_budget) = object.get("contextBudget").and_then(Value::as_object) {
-        const CONTEXT_BUDGET_FIELDS: &[&str] = &[
-            "systemPromptTokens",
-            "toolSchemaTokens",
-            "skillIndexTokens",
-            "projectRulesTokens",
-            "memoryTokens",
-            "memoryBeadsTokens",
-            "memoryFactsTokens",
-            "memoryWikiTokens",
-            "memoryIndexTokens",
-            "gitTokens",
-            "singleToolResultTokens",
-            "historyTokens",
-            "attachmentTokens",
-        ];
+        let known = ContextBudgetSettings::default()
+            .fields()
+            .map(|(name, _)| name);
         for key in context_budget
             .keys()
-            .filter(|key| !CONTEXT_BUDGET_FIELDS.contains(&key.as_str()))
+            .filter(|key| !known.contains(&key.as_str()))
         {
             unknown_field(&format!("contextBudget.{key}"), source, diagnostics);
         }
@@ -3318,21 +3294,6 @@ fn diagnose_unknown_fields(
         }
     }
     if let Some(models) = object.get("models").and_then(Value::as_array) {
-        const MODEL_FIELDS: &[&str] = &[
-            "name",
-            "label",
-            "baseUrl",
-            "apiKey",
-            "default",
-            "role",
-            "contextWindow",
-            "maxTokens",
-            "charsPerToken",
-            "profile",
-            "apiFormat",
-            "billingProvider",
-            "reasoningEfforts",
-        ];
         for (index, model) in models.iter().filter_map(Value::as_object).enumerate() {
             for key in model
                 .keys()
@@ -3473,302 +3434,6 @@ pub fn load_mcp_json(cwd: &Path) -> Option<HashMap<String, McpServerConfig>> {
     layers.pop()?.settings.mcp_servers
 }
 
-/// Readonly outcome of [`apply_proxy_env`]. Safe to show in logs and Insight:
-/// `endpoint` is host:port only and never includes proxy userinfo.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ProxyStatus {
-    /// Effective mode: `auto`, `on`, or `off`. Unknown config values become `auto`.
-    pub mode: String,
-    /// True when `HTTP_PROXY`, `HTTPS_PROXY`, or `ALL_PROXY` is non-empty after the decision.
-    pub active: bool,
-    /// `none`, `skipped`, `ok`, `failed`, or `invalid`.
-    pub probe: String,
-    /// Proxy host:port when the URL parsed. No userinfo.
-    pub endpoint: Option<String>,
-    /// One-line explanation. No proxy credentials.
-    pub message: String,
-}
-
-impl ProxyStatus {
-    pub fn pending() -> Self {
-        Self {
-            mode: "auto".into(),
-            active: false,
-            probe: "none".into(),
-            endpoint: None,
-            message: "proxy settings have not been applied yet".into(),
-        }
-    }
-}
-
-static PROXY_STATUS: Mutex<Option<ProxyStatus>> = Mutex::new(None);
-
-/// Startup decision recorded by the most recent [`apply_proxy_env`] call.
-pub fn current_proxy_status() -> ProxyStatus {
-    PROXY_STATUS
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .clone()
-        .unwrap_or_else(ProxyStatus::pending)
-}
-
-fn store_proxy_status(status: &ProxyStatus) {
-    *PROXY_STATUS.lock().unwrap_or_else(|err| err.into_inner()) = Some(status.clone());
-}
-
-const PROXY_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(800);
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ProxyMode {
-    Auto,
-    On,
-    Off,
-}
-
-impl ProxyMode {
-    fn parse(raw: Option<&str>) -> (Self, bool) {
-        match raw.map(str::trim).filter(|value| !value.is_empty()) {
-            None => (Self::Auto, true),
-            Some(value) => match value.to_ascii_lowercase().as_str() {
-                "auto" => (Self::Auto, true),
-                "on" => (Self::On, true),
-                "off" => (Self::Off, true),
-                _ => (Self::Auto, false),
-            },
-        }
-    }
-
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::On => "on",
-            Self::Off => "off",
-        }
-    }
-}
-
-/// Export `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` (and a default `NO_PROXY`
-/// excluding loopback) from `settings.proxy`, subject to `proxyMode`.
-///
-/// Must run before any reqwest client is built — reqwest snapshots proxy env
-/// vars at `Client::builder().build()` time. The shared factory client is
-/// lazy so a later `http_client()` call still observes this decision.
-/// Process-provided proxy variables take precedence and are never overwritten.
-/// An empty or unparseable URL is not exported. `auto` probes the proxy
-/// host:port itself (short TCP timeout, no external URL) and skips the export
-/// when that connection fails.
-pub fn apply_proxy_env(settings: &SettingsFile) -> ProxyStatus {
-    let status = resolve_proxy_status(settings);
-    store_proxy_status(&status);
-    log_proxy_status(&status);
-    status
-}
-
-fn log_proxy_status(status: &ProxyStatus) {
-    let forced = status.mode == "on" && status.endpoint.is_some();
-    let trouble = status.probe == "failed" || status.probe == "invalid" || forced;
-    if trouble {
-        tracing::warn!(
-            mode = %status.mode,
-            active = status.active,
-            probe = %status.probe,
-            endpoint = status.endpoint.as_deref().unwrap_or("-"),
-            "{}",
-            status.message
-        );
-    } else {
-        tracing::info!(
-            mode = %status.mode,
-            active = status.active,
-            probe = %status.probe,
-            endpoint = status.endpoint.as_deref().unwrap_or("-"),
-            "{}",
-            status.message
-        );
-    }
-}
-
-fn resolve_proxy_status(settings: &SettingsFile) -> ProxyStatus {
-    let (mode, mode_ok) = ProxyMode::parse(settings.proxy_mode.as_deref());
-    let note = unknown_mode_note(settings.proxy_mode.as_deref(), mode_ok);
-    let url = configured_proxy_url(settings);
-    let preexisting = proxy_env_is_set();
-    let finish = |probe: &str, endpoint: Option<String>, detail: String| ProxyStatus {
-        mode: mode.as_str().to_string(),
-        active: proxy_env_is_set(),
-        probe: probe.to_string(),
-        endpoint,
-        message: format!("{note}{detail}"),
-    };
-
-    if mode == ProxyMode::Off {
-        let detail = match (url.is_some(), preexisting) {
-            (true, true) => "proxyMode off: settings proxy not exported. Process environment proxy takes precedence.",
-            (true, false) => "proxyMode off: settings proxy not exported.",
-            (false, true) => "proxyMode off: direct from settings. Process environment proxy takes precedence.",
-            (false, false) => "proxyMode off: direct.",
-        };
-        return finish("skipped", None, detail.to_string());
-    }
-
-    let Some(url) = url else {
-        let detail = if preexisting {
-            "no settings proxy; process environment proxy takes precedence."
-        } else {
-            "no proxy configured; direct."
-        };
-        return finish("none", None, detail.to_string());
-    };
-
-    let Some((host, port)) = proxy_endpoint(url) else {
-        let detail = if preexisting {
-            "proxy URL is invalid; not exported. Process environment proxy takes precedence."
-        } else {
-            "proxy URL is invalid; not exported. Using direct connections."
-        };
-        return finish("invalid", None, detail.to_string());
-    };
-    let endpoint = format_endpoint(&host, port);
-
-    if mode == ProxyMode::On {
-        export_settings_proxy(url);
-        let detail = if preexisting {
-            format!("proxyMode on: forcing proxy {endpoint} for variables the process has not set. Process environment proxy variables take precedence. Requests fail if the proxy is down.")
-        } else {
-            format!("proxyMode on: forcing proxy {endpoint}. Requests fail if the proxy is down.")
-        };
-        return finish("skipped", Some(endpoint), detail);
-    }
-
-    if !proxy_env_gap() {
-        let detail = if preexisting {
-            format!("process environment proxy takes precedence over settings proxy {endpoint}.")
-        } else {
-            "process proxy variables are set; settings proxy not exported.".to_string()
-        };
-        return finish("skipped", Some(endpoint), detail);
-    }
-
-    if probe_proxy(&host, port) {
-        export_settings_proxy(url);
-        let detail = if preexisting {
-            format!("proxy {endpoint} reachable; exported where process environment did not already set a proxy.")
-        } else {
-            format!("proxy {endpoint} reachable; enabled.")
-        };
-        finish("ok", Some(endpoint), detail)
-    } else if preexisting {
-        finish(
-            "failed",
-            Some(endpoint.clone()),
-            format!(
-                "configured but not enabled (probe failed). {endpoint} Process environment proxy takes precedence."
-            ),
-        )
-    } else {
-        finish(
-            "failed",
-            Some(endpoint.clone()),
-            format!("configured but not enabled (probe failed). {endpoint}"),
-        )
-    }
-}
-
-fn unknown_mode_note(raw: Option<&str>, valid: bool) -> String {
-    if valid {
-        return String::new();
-    }
-    let shown: String = raw
-        .unwrap_or("")
-        .chars()
-        .filter(|ch| !ch.is_control())
-        .take(40)
-        .collect();
-    format!("unknown proxyMode `{shown}`; using auto. ")
-}
-
-fn configured_proxy_url(settings: &SettingsFile) -> Option<&str> {
-    settings
-        .proxy
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-}
-
-fn proxy_env_is_set() -> bool {
-    ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"]
-        .into_iter()
-        .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()))
-}
-
-fn proxy_env_gap() -> bool {
-    ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"]
-        .into_iter()
-        .any(|key| std::env::var_os(key).is_none())
-}
-
-fn export_settings_proxy(proxy: &str) {
-    for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
-        if std::env::var_os(key).is_none() {
-            std::env::set_var(key, proxy);
-        }
-    }
-    if std::env::var_os("NO_PROXY").is_none() && std::env::var_os("no_proxy").is_none() {
-        std::env::set_var("NO_PROXY", "localhost,127.0.0.1,::1");
-    }
-}
-
-fn proxy_endpoint(raw: &str) -> Option<(String, u16)> {
-    let url = reqwest::Url::parse(raw).ok()?;
-    match url.scheme() {
-        "http" | "https" | "socks5" | "socks5h" | "socks4" | "socks4a" | "socks" => {}
-        _ => return None,
-    }
-    let host = url.host_str()?.to_string();
-    if host.is_empty() {
-        return None;
-    }
-    let port = url.port_or_known_default()?;
-    Some((host, port))
-}
-
-fn format_endpoint(host: &str, port: u16) -> String {
-    if host.contains(':') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    }
-}
-
-/// TCP connect to the proxy endpoint. Does not dial an external site.
-/// The whole attempt is capped by [`PROXY_PROBE_TIMEOUT`], including DNS.
-fn probe_proxy(host: &str, port: u16) -> bool {
-    let host = host.to_string();
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    let spawned = std::thread::Builder::new()
-        .name("nonoclaw-proxy-probe".into())
-        .spawn(move || {
-            let target = if host.contains(':') {
-                format!("[{host}]:{port}")
-            } else {
-                format!("{host}:{port}")
-            };
-            let ok = match std::net::ToSocketAddrs::to_socket_addrs(target.as_str()) {
-                Ok(addrs) => addrs.take(8).any(|addr| {
-                    std::net::TcpStream::connect_timeout(&addr, PROXY_PROBE_TIMEOUT).is_ok()
-                }),
-                Err(_) => false,
-            };
-            let _ = tx.send(ok);
-        });
-    // Slack past the connect timeout so a late success is still observed.
-    let wait = PROXY_PROBE_TIMEOUT + std::time::Duration::from_millis(200);
-    match spawned {
-        Ok(_) => rx.recv_timeout(wait).unwrap_or(false),
-        Err(_) => false,
-    }
-}
-
 /// Export the `settings.env` block into the process environment as a
 /// fallback for values not already present. Configuration resolution
 /// itself stays side-effect free (captured in [`ResolvedConfig`]) — this
@@ -3780,9 +3445,50 @@ pub fn apply_settings_env(settings: &SettingsFile) {
     let Some(environment) = &settings.env else {
         return;
     };
+    let mut applied = applied_settings_env().lock().unwrap();
     for (key, value) in environment {
         if !value.is_empty() && std::env::var_os(key).is_none() {
             std::env::set_var(key, value);
+            applied.insert(key.clone(), value.clone());
+        }
+    }
+}
+
+// `settings.env` is exported for subprocesses that only read process env. Keep
+// a record of values that this compatibility bridge injected so a project
+// switch can remove them before resolving the next project's settings. Without
+// this, process-wide env precedence makes the first project's credentials win
+// for every later project in the same server process.
+static APPLIED_SETTINGS_ENV: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+fn applied_settings_env() -> &'static Mutex<HashMap<String, String>> {
+    APPLIED_SETTINGS_ENV.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Remove values previously injected by [`apply_settings_env`]. Explicit
+/// process values and values changed by a caller are preserved. The returned
+/// entries can be restored if preparing a replacement project fails.
+pub fn clear_applied_settings_env() -> Vec<(String, String)> {
+    let mut applied = applied_settings_env().lock().unwrap();
+    let entries = std::mem::take(&mut *applied);
+    let mut removed = Vec::new();
+    for (key, value) in entries {
+        if std::env::var(&key).ok().as_deref() == Some(value.as_str()) {
+            std::env::remove_var(&key);
+            removed.push((key, value));
+        }
+    }
+    removed
+}
+
+/// Restore settings env values after a failed project preparation, while
+/// preserving any value supplied by another caller in the meantime.
+pub fn restore_applied_settings_env(values: &[(String, String)]) {
+    let mut applied = applied_settings_env().lock().unwrap();
+    for (key, value) in values {
+        if std::env::var_os(key).is_none() {
+            std::env::set_var(key, value);
+            applied.insert(key.clone(), value.clone());
         }
     }
 }
@@ -3800,109 +3506,69 @@ pub fn apply_env(settings: &SettingsFile) {
     }
 }
 
-/// Legacy compatibility only. Canonical callers use `ResolvedConfig::resolve_run`.
-#[deprecated(note = "use ResolvedConfig::resolve_run")]
-pub fn apply_settings(options: &mut EngineOptions, settings: &SettingsFile) {
-    if let Some(model) = &settings.model {
-        options.model.clone_from(model);
-    }
-    if let Some(value) = settings.max_turns {
-        options.max_turns = value;
-    }
-    if let Some(value) = settings.max_tokens {
-        options.max_tokens = value;
-    }
-    if let Some(value) = settings.auto_compact {
-        options.auto_compact = value;
-    }
-    if let Some(value) = settings.compact_threshold {
-        options.compact_threshold_tokens = value;
-    }
-    options.compact_model.clone_from(&settings.compact_model);
-    options.chars_per_token = settings.chars_per_token.max(1);
-    options.thinking = settings.thinking.as_ref().and_then(parse_thinking);
-    if let Some(mode) = settings.token_mode.as_deref() {
-        options.token_mode = TokenMode::parse(mode);
-        if options.token_mode.is_ultra() {
-            if settings.tool_auto_select_top_k.is_none() && settings.auto_select_mcp_top_k.is_none()
-            {
-                options.tool_auto_select_top_k = 3;
+fn configured_prompt(settings: &SettingsFile, mode: TokenMode) -> crate::prompt::PromptProfile {
+    use crate::prompt::PromptProfile;
+    settings
+        .prompt_profile
+        .as_deref()
+        .map(PromptProfile::parse)
+        .unwrap_or_else(|| {
+            if mode.is_ultra() {
+                PromptProfile::Ultra
+            } else {
+                PromptProfile::default()
             }
-            if settings.core_tools.is_none() {
-                options.core_tools = crate::tool_selector::ultra_core_tools();
+        })
+}
+
+// Keep the prompt, tool selection and skill disclosure defaults together.
+fn profile_options(
+    settings: &SettingsFile,
+    mode: TokenMode,
+    profile: crate::prompt::PromptProfile,
+) -> (
+    crate::prompt::PromptProfile,
+    Vec<String>,
+    usize,
+    crate::skills::SkillDisclosure,
+) {
+    use crate::{prompt::PromptProfile, skills::SkillDisclosure, tool_selector};
+    let lean = profile == PromptProfile::Lean;
+    let core = settings.core_tools.clone().unwrap_or_else(|| {
+        if lean {
+            tool_selector::lean_core_tools()
+        } else if mode.is_ultra() {
+            tool_selector::ultra_core_tools()
+        } else {
+            tool_selector::default_core_tools()
+        }
+    });
+    // A legacy MCP limit must not opt Lean into replaying prior prompts.
+    let limit = settings.tool_auto_select_top_k.unwrap_or_else(|| {
+        if lean {
+            0
+        } else {
+            settings
+                .auto_select_mcp_top_k
+                .unwrap_or(if mode.is_ultra() {
+                    3
+                } else {
+                    tool_selector::DEFAULT_TOP_K
+                })
+        }
+    });
+    let disclosure = settings
+        .skill_disclosure
+        .as_deref()
+        .map(SkillDisclosure::parse)
+        .unwrap_or_else(|| {
+            if lean || mode.is_ultra() {
+                SkillDisclosure::Search
+            } else {
+                SkillDisclosure::default()
             }
-            if settings.prompt_profile.is_none() {
-                options.prompt_profile = crate::prompt::PromptProfile::Ultra;
-            }
-            if settings.skill_disclosure.is_none() {
-                options.skill_disclosure = crate::skills::SkillDisclosure::Search;
-            }
-        }
-    }
-    if settings.token_mode.is_some()
-        || settings.context_budget.is_some()
-        || settings.skill_index_max_tokens.is_some()
-    {
-        options.context_budget = ContextBudget::resolve(
-            options.token_mode,
-            settings.context_budget.as_ref(),
-            settings.skill_index_max_tokens,
-        );
-        options.skill_index_max_tokens = options.context_budget.skill_index_tokens;
-    }
-    if let Some(value) = settings.auto_select_mcp {
-        options.auto_select_mcp = value;
-    }
-    if let Some(value) = settings.auto_select_mcp_top_k {
-        options.auto_select_mcp_top_k = value;
-    }
-    if let Some(value) = settings
-        .tool_auto_select_top_k
-        .or(settings.auto_select_mcp_top_k)
-    {
-        options.tool_auto_select_top_k = value;
-    }
-    if let Some(core) = &settings.core_tools {
-        options.core_tools.clone_from(core);
-    }
-    if let Some(policy) = settings.mcp_no_match_policy.as_deref() {
-        options.mcp_no_match_policy = crate::tool_selector::McpNoMatchPolicy::parse(policy);
-    }
-    if let Some(safe) = &settings.mcp_safe_tools {
-        options.mcp_safe_tools.clone_from(safe);
-    }
-    if let Some(profile) = settings.prompt_profile.as_deref() {
-        options.prompt_profile = crate::prompt::PromptProfile::parse(profile);
-    }
-    if let Some(disclosure) = settings.skill_disclosure.as_deref() {
-        options.skill_disclosure = crate::skills::SkillDisclosure::parse(disclosure);
-    }
-    if let Some(limit) = settings.skill_index_max_tokens {
-        if settings
-            .context_budget
-            .as_ref()
-            .and_then(|budget| budget.skill_index_tokens)
-            .is_none()
-        {
-            options.skill_index_max_tokens = limit;
-            options.context_budget.skill_index_tokens = limit;
-        }
-    }
-    if let Some(permissions) = &settings.permissions {
-        if let Some(mode) = permissions
-            .default_mode
-            .as_deref()
-            .and_then(PermissionMode::from_kebab)
-        {
-            options.permission_mode = mode;
-        }
-        if let Some(allow) = &permissions.allow {
-            options.allowed_tools.clone_from(allow);
-        }
-        if let Some(deny) = &permissions.deny {
-            options.disallowed_tools.clone_from(deny);
-        }
-    }
+        });
+    (profile, core, limit, disclosure)
 }
 
 #[cfg(test)]
@@ -3917,6 +3583,34 @@ mod tests {
 
     fn layer(name: &str, json: Value) -> ConfigLayer {
         ConfigLayer::from_json(source(name), json).unwrap()
+    }
+
+    #[test]
+    fn model_context_window_drives_default_compact_threshold() {
+        let config = resolve_layers(
+            &[layer(
+                "settings.json",
+                serde_json::json!({
+                    "models": [{
+                        "name": "glm",
+                        "baseUrl": "https://example.invalid",
+                        "apiKey": "key",
+                        "default": true,
+                        "contextWindow": 1_048_576,
+                        "maxTokens": 32_768
+                    }]
+                }),
+            )],
+            &ConfigEnvironment::default(),
+            Path::new("/project"),
+        );
+        let options = config.resolve_run(RunConfigOverrides::default()).options;
+        assert_eq!(options.context_window, Some(1_048_576));
+        assert_eq!(options.compact_threshold_tokens, 1_013_760);
+        assert_eq!(
+            crate::loop_::prefire_limit(options.compact_threshold_tokens),
+            811_008
+        );
     }
 
     #[test]
@@ -4075,10 +3769,9 @@ mod tests {
             "typed SettingsFile fields missing from CONFIG_REFERENCE: {undocumented:?}"
         );
 
-        let known_extra = BTreeSet::from(["vm".to_string()]);
         let unbacked = reference_names
             .iter()
-            .filter(|name| !struct_names.contains(*name) && !known_extra.contains(*name))
+            .filter(|name| !struct_names.contains(*name))
             .cloned()
             .collect::<Vec<_>>();
         assert!(
@@ -4363,6 +4056,224 @@ mod tests {
     }
 
     #[test]
+    fn project_env_cannot_redirect_vm_assets() {
+        let key = "NONOCLAW_VM_DIR";
+        for source in [
+            ConfigSource::Project {
+                path: "project".into(),
+            },
+            ConfigSource::Local {
+                path: "local".into(),
+            },
+        ] {
+            let trusted = layer(
+                "trusted",
+                serde_json::json!({"env":{"NONOCLAW_VM_DIR":"trusted"}}),
+            );
+            let project = ConfigLayer::from_json(
+                source,
+                serde_json::json!({
+                    "env":{"NONOCLAW_VM_DIR":"project","OTHER":"ok"}
+                }),
+            )
+            .unwrap();
+            let config = resolve_layers(
+                &[trusted, project],
+                &ConfigEnvironment::default(),
+                Path::new("/p"),
+            );
+            assert_eq!(config.environment_value(key), Some("trusted"));
+            assert_eq!(config.environment_value("OTHER"), Some("ok"));
+            assert!(config
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "project_vm_ignored"
+                    && d.field.as_deref() == Some("env.NONOCLAW_VM_DIR")));
+        }
+    }
+
+    #[test]
+    fn thinking_accepts_current_and_legacy_forms_and_rejects_invalid_values() {
+        use serde_json::json;
+        for value in [
+            json!(true),
+            json!({"type":"adaptive"}),
+            json!({"type_field":{"type":"adaptive"}}),
+        ] {
+            assert!(matches!(
+                parse_thinking(&value),
+                Some(ThinkingConfig::Adaptive { .. })
+            ));
+        }
+        for value in [
+            json!({"budget_tokens":4096}),
+            json!({"type":"enabled","budget_tokens":4096}),
+        ] {
+            assert!(matches!(
+                parse_thinking(&value),
+                Some(ThinkingConfig::Enabled {
+                    budget_tokens: 4096
+                })
+            ));
+        }
+        assert!(parse_thinking(&json!(false)).is_none());
+        for bad in [
+            json!("true"),
+            json!({"type":"enabled"}),
+            json!({"budget_tokens":0}),
+            json!({"type":"other","budget_tokens":42}),
+        ] {
+            let settings = SettingsFile {
+                thinking: Some(bad),
+                ..Default::default()
+            };
+            assert!(draft_diagnostics(&settings)
+                .iter()
+                .any(|d| d.code == "invalid_thinking"));
+        }
+    }
+
+    #[test]
+    fn defaults_and_vm_trust_follow_the_same_resolved_snapshot() {
+        let json = serde_json::json!({"vm":{"defaultExecution":"vm","backend":"firecracker"},
+            "models":[{"name":"doc","role":"doc","baseUrl":"x","apiKey":"k"},
+                      {"name":"chat","baseUrl":"x","apiKey":"k"}]});
+        let mut user = layer("user", json);
+        user.source = ConfigSource::User {
+            path: "user".into(),
+        };
+        let mut project = layer(
+            "project",
+            serde_json::json!({"vm":{"defaultExecution":"host"}}),
+        );
+        project.source = ConfigSource::Project {
+            path: "project".into(),
+        };
+        let flag = layer("flag", serde_json::json!({"vm":{"defaultCpus":4}}));
+        let c = resolve_layers(
+            &[user, project, flag],
+            &ConfigEnvironment::default(),
+            Path::new("/p"),
+        );
+        let vm = c.settings().vm.as_ref().unwrap();
+        assert!(vm.vm_mode());
+        assert_eq!(vm.default_cpus, Some(4));
+        assert_eq!(vm.backend.as_deref(), Some("firecracker"));
+        assert_eq!(c.active_model.value, "chat");
+        assert_eq!(c.doc_model().unwrap().model, "doc");
+        assert!(c.diagnostics.iter().any(|d| d.code == "project_vm_ignored"));
+        assert!(c
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "no_default_model" && d.severity == DiagnosticSeverity::Info));
+        let draft = serde_json::from_value(serde_json::json!({"model":"b","models":[
+            {"name":"a","baseUrl":"x","apiKey":"k","default":true},{"name":"b","baseUrl":"x","apiKey":"k"}]})).unwrap();
+        let diagnostics = draft_diagnostics(&draft);
+        assert!(diagnostics
+            .iter()
+            .any(|d| d.code == "default_model_shadowed"));
+        assert!(!diagnostics.iter().any(|d| d.code == "no_default_model"));
+    }
+
+    #[test]
+    fn chat_presets_apply_to_one_run_without_mutating_project_settings() {
+        use crate::prompt::PromptProfile;
+        let config = resolve_layers(
+            &[layer(
+                "chat.json",
+                serde_json::json!({"promptProfile":"minimal","tokenMode":"ultra"}),
+            )],
+            &ConfigEnvironment::default(),
+            Path::new("/project"),
+        );
+        for (preset, mode, profile, limit) in [
+            (
+                Some(HarnessMode::Lean),
+                TokenMode::Standard,
+                PromptProfile::Lean,
+                0,
+            ),
+            (
+                Some(HarnessMode::Ultra),
+                TokenMode::Ultra,
+                PromptProfile::Ultra,
+                3,
+            ),
+            (
+                Some(HarnessMode::Full),
+                TokenMode::Standard,
+                PromptProfile::Full,
+                crate::tool_selector::DEFAULT_TOP_K,
+            ),
+            (None, TokenMode::Ultra, PromptProfile::Minimal, 3),
+        ] {
+            let options = config
+                .resolve_run(RunConfigOverrides {
+                    harness_mode: preset,
+                    ..Default::default()
+                })
+                .options;
+            assert_eq!(options.token_mode, mode);
+            assert_eq!(options.prompt_profile, profile);
+            assert_eq!(options.tool_auto_select_top_k, limit);
+            assert_eq!(
+                options.context_budget,
+                ContextBudget::resolve(mode, None, None)
+            );
+        }
+    }
+
+    #[test]
+    fn lean_profile_preserves_explicit_settings_and_context_budget() {
+        let resolve = |json| {
+            let config = resolve_layers(
+                &[layer("lean.json", json)],
+                &ConfigEnvironment::default(),
+                Path::new("/project"),
+            );
+            assert!(!config
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "invalid_prompt_profile"));
+            config.resolve_run(RunConfigOverrides::default()).options
+        };
+        let lean = resolve(serde_json::json!({"autoSelectMcpTopK":15}));
+        assert_eq!(lean.prompt_profile, crate::prompt::PromptProfile::Lean);
+        let full = resolve(serde_json::json!({"promptProfile":"full"}));
+        assert_eq!(full.core_tools, crate::tool_selector::default_core_tools());
+        assert_eq!(
+            full.tool_auto_select_top_k,
+            crate::tool_selector::DEFAULT_TOP_K
+        );
+        for profile in ["full", "ultra"] {
+            let options =
+                resolve(serde_json::json!({"promptProfile":profile,"autoSelectMcpTopK":15}));
+            assert_eq!(options.tool_auto_select_top_k, 15);
+        }
+        assert_eq!(
+            lean.context_budget,
+            resolve(serde_json::json!({})).context_budget
+        );
+        assert_eq!(
+            lean.core_tools,
+            ["ToolSearch", "Read", "Edit", "Bash", "Grep", "Glob"]
+        );
+        assert_eq!(lean.tool_auto_select_top_k, 0);
+        assert_eq!(
+            lean.skill_disclosure,
+            crate::skills::SkillDisclosure::Search
+        );
+        let custom = resolve(serde_json::json!({
+            "promptProfile":"lean", "tokenMode":"ultra", "coreTools":["Read"],
+            "autoSelectMcpTopK":15, "toolAutoSelectTopK":2, "skillDisclosure":"all"
+        }));
+        assert_eq!(custom.core_tools, ["Read"]);
+        assert_eq!(custom.tool_auto_select_top_k, 2);
+        assert_eq!(custom.skill_disclosure, crate::skills::SkillDisclosure::All);
+        assert_eq!(custom.context_budget, ContextBudget::ultra());
+    }
+
+    #[test]
     fn ultra_mode_sets_low_payload_defaults_and_explicit_values_win() {
         let ultra_only = resolve_layers(
             &[layer(
@@ -4540,6 +4451,27 @@ mod tests {
     }
 
     #[test]
+    fn draft_validates_model_keys_against_edited_env_without_exporting_them() {
+        let mut draft: SettingsFile = serde_json::from_value(serde_json::json!({
+            "env": {"NONOCLAW_TEST_DRAFT_MODEL_KEY": "draft-value"},
+            "models": [{
+                "name": "test",
+                "baseUrl": "https://example",
+                "apiKey": "$NONOCLAW_TEST_DRAFT_MODEL_KEY"
+            }]
+        }))
+        .unwrap();
+        let missing = |settings: &SettingsFile| {
+            draft_diagnostics(settings)
+                .iter()
+                .any(|d| d.code == "environment_reference_missing")
+        };
+        assert!(!missing(&draft));
+        draft.env = None;
+        assert!(missing(&draft));
+    }
+
+    #[test]
     fn environment_is_an_explicit_input_and_process_value_has_precedence() {
         let layers = vec![layer(
             "settings.json",
@@ -4687,8 +4619,7 @@ mod tests {
             &[layer(
                 "secrets.json",
                 serde_json::json!({
-                    "elevenlabsApiKey":"eleven-secret",
-                    "env":{"PRIVATE_TOKEN":"environment-secret"},
+                    "env":{"PRIVATE_TOKEN":"environment-secret","ELEVENLABS_API_KEY":"eleven-secret"},
                     "models":[{
                         "name":"safe-model",
                         "baseUrl":"http://localhost",
@@ -4787,13 +4718,20 @@ mod tests {
                 }]
             }),
         );
-        let project = layer("project.json", serde_json::json!({ "maxTurns": 64 }));
+        let project = layer(
+            "project.json",
+            serde_json::json!({ "maxTurns": 64, "env":{"ARK_PAY_KEY":"fixture-key"} }),
+        );
         let resolved = resolve_layers(
             &[user, project],
             &ConfigEnvironment::default(),
             Path::new("/project"),
         );
         let profiles = resolved.video_models();
+        let options = resolved.resolve_run(RunConfigOverrides::default()).options;
+        assert_eq!(options.video_models.len(), 1);
+        assert_eq!(options.video_models[0].api_key, "fixture-key");
+        assert!(!format!("{:?}", options.video_models).contains("fixture-key"));
         assert_eq!(profiles.len(), 1);
         assert_eq!(profiles[0].name, "doubao-seedance-2-0-mini-260615");
         assert_eq!(profiles[0].base_url, "https://ark.cn-beijing.volces.com");
@@ -4917,9 +4855,11 @@ mod tests {
 
     #[test]
     fn apply_settings_env_exports_as_fallback() {
+        let _guard = crate::TEST_ENV_LOCK.lock().unwrap();
         // Use unlikely-to-collide keys and restore whatever was there.
         let key = "NONOCLAW_TEST_ENV_FALLBACK_KEY";
         let saved = std::env::var_os(key);
+        clear_applied_settings_env();
         unsafe { std::env::remove_var(key) };
 
         // No env block → no-op.
@@ -4934,9 +4874,21 @@ mod tests {
         apply_settings_env(&settings);
         assert_eq!(std::env::var(key).unwrap(), "from-file");
 
+        let removed = clear_applied_settings_env();
+        assert_eq!(removed, vec![(key.to_string(), "from-file".to_string())]);
+        assert!(std::env::var_os(key).is_none());
+
+        let next_settings = serde_json::from_str::<SettingsFile>(&format!(
+            r#"{{"env": {{"{key}": "from-next-project"}}}}"#
+        ))
+        .unwrap();
+        apply_settings_env(&next_settings);
+        assert_eq!(std::env::var(key).unwrap(), "from-next-project");
+
         unsafe { std::env::set_var(key, "from-process") };
-        apply_settings_env(&settings);
+        apply_settings_env(&next_settings);
         assert_eq!(std::env::var(key).unwrap(), "from-process");
+        clear_applied_settings_env();
 
         match saved {
             Some(v) => unsafe { std::env::set_var(key, v) },
@@ -5003,201 +4955,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    fn assert_direct() {
-        for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"] {
-            assert!(std::env::var_os(key).is_none(), "{key} should be unset");
-        }
-    }
-
-    #[test]
-    fn apply_proxy_env_exports_proxy_variables() {
-        let _lock = crate::TEST_ENV_LOCK.lock().unwrap();
-        let _env = ProxyEnvGuard::clear();
-
-        // No proxy configured → no-op.
-        let status = apply_proxy_env(&SettingsFile::default());
-        assert_direct();
-        assert_eq!(status.mode, "auto");
-        assert!(!status.active);
-        assert_eq!(status.probe, "none");
-        assert_eq!(current_proxy_status(), status);
-
-        // Empty / whitespace proxy is not exported, including in forced mode.
-        for json in [
-            r#"{"proxy":"","proxyMode":"on"}"#,
-            r#"{"proxy":"   ","proxyMode":"auto"}"#,
-        ] {
-            let settings = serde_json::from_str::<SettingsFile>(json).unwrap();
-            let status = apply_proxy_env(&settings);
-            assert_direct();
-            assert!(!status.active);
-            assert_eq!(status.probe, "none");
-        }
-
-        // Invalid URL is not exported and does not crash.
-        for json in [
-            r#"{"proxy":"not a url","proxyMode":"auto"}"#,
-            r#"{"proxy":"ftp://127.0.0.1:9","proxyMode":"on"}"#,
-        ] {
-            let settings = serde_json::from_str::<SettingsFile>(json).unwrap();
-            let status = apply_proxy_env(&settings);
-            assert_direct();
-            assert!(!status.active);
-            assert_eq!(status.probe, "invalid");
-            assert!(status.message.contains("invalid"));
-        }
-
-        // `on` exports even when the proxy would fail a probe (TEST-NET, no listener).
-        let started = std::time::Instant::now();
-        let forced = serde_json::from_str::<SettingsFile>(
-            r#"{"proxy":"http://203.0.113.1:9","proxyMode":"on"}"#,
-        )
-        .unwrap();
-        let status = apply_proxy_env(&forced);
-        assert!(
-            started.elapsed() < PROXY_PROBE_TIMEOUT / 2,
-            "proxyMode on must export without waiting for a probe"
-        );
-        assert_eq!(status.mode, "on");
-        assert_eq!(status.probe, "skipped");
-        assert!(status.active);
-        assert_eq!(status.endpoint.as_deref(), Some("203.0.113.1:9"));
-        assert!(status.message.contains("forcing"));
-        assert_eq!(std::env::var("HTTP_PROXY").unwrap(), "http://203.0.113.1:9");
-        assert_eq!(
-            std::env::var("HTTPS_PROXY").unwrap(),
-            "http://203.0.113.1:9"
-        );
-        assert_eq!(std::env::var("ALL_PROXY").unwrap(), "http://203.0.113.1:9");
-        assert_eq!(
-            std::env::var("NO_PROXY").unwrap(),
-            "localhost,127.0.0.1,::1"
-        );
-
-        // Process-provided variables win over the settings file.
-        std::env::set_var("HTTPS_PROXY", "http://corporate:3128");
-        std::env::remove_var("HTTP_PROXY");
-        std::env::remove_var("ALL_PROXY");
-        let settings = serde_json::from_str::<SettingsFile>(
-            r#"{"proxy":"http://127.0.0.1:20171","proxyMode":"on"}"#,
-        )
-        .unwrap();
-        apply_proxy_env(&settings);
-        assert_eq!(
-            std::env::var("HTTPS_PROXY").unwrap(),
-            "http://corporate:3128"
-        );
-        assert_eq!(
-            std::env::var("HTTP_PROXY").unwrap(),
-            "http://127.0.0.1:20171"
-        );
-        assert_eq!(
-            std::env::var("ALL_PROXY").unwrap(),
-            "http://127.0.0.1:20171"
-        );
-    }
-
-    #[test]
-    fn apply_proxy_env_off_does_not_export() {
-        let _lock = crate::TEST_ENV_LOCK.lock().unwrap();
-        let _env = ProxyEnvGuard::clear();
-        let settings = serde_json::from_str::<SettingsFile>(
-            r#"{"proxy":"http://127.0.0.1:20171","proxyMode":"off"}"#,
-        )
-        .unwrap();
-        let status = apply_proxy_env(&settings);
-        assert_direct();
-        assert_eq!(status.mode, "off");
-        assert!(!status.active);
-        assert_eq!(status.probe, "skipped");
-        assert!(status.message.contains("not exported"));
-    }
-
-    #[test]
-    fn apply_proxy_env_auto_exports_when_probe_succeeds() {
-        let _lock = crate::TEST_ENV_LOCK.lock().unwrap();
-        let _env = ProxyEnvGuard::clear();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        // Absent proxyMode is auto, so existing configs gain probe behavior.
-        let settings = serde_json::from_str::<SettingsFile>(&format!(
-            r#"{{"proxy":"http://127.0.0.1:{port}"}}"#
-        ))
-        .unwrap();
-        let status = apply_proxy_env(&settings);
-        assert_eq!(status.mode, "auto");
-        assert_eq!(status.probe, "ok");
-        assert!(status.active);
-        assert_eq!(
-            std::env::var("HTTP_PROXY").unwrap(),
-            format!("http://127.0.0.1:{port}")
-        );
-        assert_eq!(
-            std::env::var("HTTPS_PROXY").unwrap(),
-            format!("http://127.0.0.1:{port}")
-        );
-        assert_eq!(
-            std::env::var("ALL_PROXY").unwrap(),
-            format!("http://127.0.0.1:{port}")
-        );
-        assert_eq!(
-            std::env::var("NO_PROXY").unwrap(),
-            "localhost,127.0.0.1,::1"
-        );
-        drop(listener);
-    }
-
-    #[test]
-    fn apply_proxy_env_auto_skips_export_when_probe_fails() {
-        let _lock = crate::TEST_ENV_LOCK.lock().unwrap();
-        let _env = ProxyEnvGuard::clear();
-        let settings = serde_json::from_str::<SettingsFile>(
-            r#"{"proxy":"http://127.0.0.1:1","proxyMode":"auto"}"#,
-        )
-        .unwrap();
-        let status = apply_proxy_env(&settings);
-        assert_direct();
-        assert_eq!(status.mode, "auto");
-        assert_eq!(status.probe, "failed");
-        assert!(!status.active);
-        assert!(status
-            .message
-            .contains("configured but not enabled (probe failed)"));
-        assert!(!status.message.contains("http://"));
-
-        // A preset process proxy is left alone; the dead settings proxy is not filled in.
-        std::env::set_var("HTTPS_PROXY", "http://corporate:3128");
-        let status = apply_proxy_env(&settings);
-        assert_eq!(
-            std::env::var("HTTPS_PROXY").unwrap(),
-            "http://corporate:3128"
-        );
-        assert!(std::env::var_os("HTTP_PROXY").is_none());
-        assert!(std::env::var_os("ALL_PROXY").is_none());
-        assert!(status.active);
-        assert_eq!(status.probe, "failed");
-        assert!(status.message.contains("Process environment proxy"));
-    }
-
-    #[test]
-    fn apply_proxy_env_status_redacts_proxy_userinfo() {
-        let _lock = crate::TEST_ENV_LOCK.lock().unwrap();
-        let _env = ProxyEnvGuard::clear();
-        let secret = "s3cret-proxy-pass";
-        let settings = serde_json::from_str::<SettingsFile>(&format!(
-            r#"{{"proxy":"http://user:{secret}@127.0.0.1:9","proxyMode":"on"}}"#
-        ))
-        .unwrap();
-        let status = apply_proxy_env(&settings);
-        assert_eq!(status.endpoint.as_deref(), Some("127.0.0.1:9"));
-        assert!(!status.message.contains(secret));
-        assert!(!format!("{status:?}").contains(secret));
-        assert_eq!(
-            std::env::var("HTTP_PROXY").unwrap(),
-            format!("http://user:{secret}@127.0.0.1:9")
-        );
     }
 
     #[test]

@@ -55,7 +55,13 @@ async fn boots_qemu_vm_and_execs_over_ssh() {
     let cwd = std::env::temp_dir().join("nc-vm-boot-test");
     std::fs::create_dir_all(&cwd).unwrap();
     let cancel = CancellationToken::new();
-    let options = ToolOptions { model: "test".into(), permission_mode: PermissionMode::default(), is_non_interactive: true, max_budget_usd: None };
+    let options = ToolOptions {
+        video_models: Default::default(),
+        model: "test".into(),
+        permission_mode: PermissionMode::default(),
+        is_non_interactive: true,
+        max_budget_usd: None,
+    };
 
     // ensure: create + start (QEMU backend, hvf)
     let ensure = VmTool
@@ -95,7 +101,10 @@ async fn boots_qemu_vm_and_execs_over_ssh() {
         }
     }
     let out = booted.expect("VM never became SSH-reachable");
-    assert!(out.contains("Linux x86_64"), "unexpected uname output: {out}");
+    assert!(
+        out.contains("Linux x86_64"),
+        "unexpected uname output: {out}"
+    );
     assert!(out.contains("12."), "not Debian 12: {out}");
 
     // persistence across execs (same instance disk)

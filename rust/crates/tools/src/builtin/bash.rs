@@ -85,13 +85,23 @@ impl Tool for BashTool {
     ) -> Result<ToolResult> {
         let raw_command = require_command(&input)?;
 
-        // Route to the microVM when the user asked for VM-default execution and
-        // a running instance exists. The guest sees the project at /workspace
-        // (NFS), so relative paths and git work the same as on the host.
+        // Only local projects may fall through to the host shell.
         if let Some(result) =
-            crate::vm::maybe_run_in_vm(ctx.cwd, &raw_command, &input, &cancel).await
+            crate::vm::maybe_run_in_vm(ctx.cwd, raw_command, &input, &cancel).await
         {
             return result;
+        }
+
+        // A sandbox permission mode is a security contract, not merely a
+        // classifier setting. Never run a host shell when the requested OS
+        // sandbox is unavailable on this platform or kernel.
+        if is_sandbox_mode(ctx.options.permission_mode)
+            && !sandbox_available(ctx.options.permission_mode)
+        {
+            return Err(Error::Tool {
+                tool: "Bash".into(),
+                message: "requested sandbox is unavailable; refusing to run the host shell".into(),
+            });
         }
 
         // sudo reads from the terminal by default — but stdin is closed and
@@ -194,6 +204,7 @@ impl Tool for BashTool {
             cmd.arg(arg).arg(command);
             cmd
         };
+        nonoclaw_api::network::configure_command(&mut cmd);
         // Close stdin so interactive commands (sudo, ssh, passwd, etc.)
         // fail-fast with EOF instead of hanging until the timeout. The agent
         // should use non-interactive flags (-n, --yes, --non-interactive) or
@@ -338,8 +349,8 @@ fn find_on_path(program: &str) -> bool {
 }
 
 /// Install a Linux Landlock ruleset in the Bash child when the run is in a
-/// sandboxed permission mode. No-op when the kernel lacks Landlock (falls
-/// back to approval-only gating).
+/// sandboxed permission mode. Unsupported kernels are rejected by the caller
+/// before spawning the host shell.
 #[cfg(target_os = "linux")]
 fn apply_sandbox(cmd: &mut Command, mode: PermissionMode, cwd: &Path) {
     use crate::sandbox::{self, SandboxMode};
@@ -352,7 +363,7 @@ fn apply_sandbox(cmd: &mut Command, mode: PermissionMode, cwd: &Path) {
     let Some(sandbox_mode) = sandbox_mode else {
         return;
     };
-    if !sandbox::probe() {
+    if !sandbox::probe(sandbox_mode) {
         return;
     }
     let workspace = cwd.to_path_buf();
@@ -366,7 +377,7 @@ fn apply_sandbox(cmd: &mut Command, mode: PermissionMode, cwd: &Path) {
 /// of configuring `cmd` we rewrite the child argv to
 /// `sandbox-exec -f <profile> -- bash -c <command>`. Returns the wrapper
 /// argv (for profile cleanup after the child exits) or None when Seatbelt
-/// is unavailable (falls back to approval-only gating).
+/// is unavailable. The caller rejects that case before spawning the shell.
 fn seatbelt_argv(
     mode: PermissionMode,
     cwd: &Path,
@@ -381,7 +392,7 @@ fn seatbelt_argv(
         PermissionMode::SandboxStrict => Some(SandboxMode::Strict),
         _ => None,
     }?;
-    if !sandbox::probe() {
+    if !sandbox::probe(sandbox_mode) {
         return None;
     }
     sandbox::wrap_argv(
@@ -416,11 +427,49 @@ fn classify_readonly(cmd: &str) -> bool {
         return false;
     }
 
+    // The dedicated Read/Grep tools deny credential-bearing paths. Bash's
+    // read-only fast path must not become a bypass for the same denylist.
+    if trimmed.split_whitespace().any(|token| {
+        let token = token.trim_matches(['\'', '"']);
+        let value = token
+            .split_once('=')
+            .map(|(_, value)| value)
+            .unwrap_or(token);
+        crate::sensitive::is_sensitive_path(Path::new(value))
+    }) {
+        return false;
+    }
+
     let head = trimmed.split_whitespace().next().unwrap_or("");
     matches!(
         head,
         "pwd" | "ls" | "cat" | "head" | "tail" | "wc" | "grep" | "echo"
     )
+}
+
+fn is_sandbox_mode(mode: PermissionMode) -> bool {
+    matches!(
+        mode,
+        PermissionMode::SandboxWorkspaceWrite
+            | PermissionMode::SandboxReadOnly
+            | PermissionMode::SandboxStrict
+    )
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn sandbox_available(mode: PermissionMode) -> bool {
+    let sandbox_mode = match mode {
+        PermissionMode::SandboxWorkspaceWrite => crate::sandbox::SandboxMode::WorkspaceWrite,
+        PermissionMode::SandboxReadOnly => crate::sandbox::SandboxMode::ReadOnly,
+        PermissionMode::SandboxStrict => crate::sandbox::SandboxMode::Strict,
+        _ => return true,
+    };
+    crate::sandbox::probe(sandbox_mode)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn sandbox_available(_mode: PermissionMode) -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -440,6 +489,10 @@ mod tests {
         assert!(!classify_readonly("rm -rf /"));
         assert!(!classify_readonly("echo hi | sudo tee /etc/x"));
         assert!(!classify_readonly("cat $HOME/.ssh/id_rsa"));
+        assert!(!classify_readonly("cat ~/.ssh/id_rsa"));
+        assert!(!classify_readonly("grep token /tmp/.env.production"));
+        assert!(!classify_readonly("head --file=/tmp/private.pem"));
+        assert!(classify_readonly("cat README.md"));
         assert!(classify_readonly(""));
     }
 
@@ -481,6 +534,7 @@ mod tests {
     #[tokio::test]
     async fn runs_inline_when_background_registry_is_unavailable() {
         let options = crate::tool::ToolOptions {
+            video_models: Default::default(),
             model: "test".into(),
             permission_mode: PermissionMode::Default,
             is_non_interactive: true,

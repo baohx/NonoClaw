@@ -70,11 +70,13 @@ pub async fn query_balances(entries: &[(String, ProviderBillingEntry)]) -> Vec<P
     // Bounded: "silent on failure" requires the failure to actually happen —
     // a hung billing endpoint would otherwise park the balance request (and
     // every UI surface awaiting it) forever.
-    let client = reqwest::Client::builder()
+    let Ok(client) = nonoclaw_api::network::builder()
         .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(30))
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+    else {
+        return Vec::new();
+    };
     let mut futures = Vec::new();
 
     for (provider, entry) in entries {
@@ -89,9 +91,8 @@ pub async fn query_balances(entries: &[(String, ProviderBillingEntry)]) -> Vec<P
 
     let mut results = Vec::new();
     for future in futures {
-        match future.await {
-            Ok(balance) => results.push(balance),
-            Err(_) => {} // spawn panic — skip
+        if let Ok(balance) = future.await {
+            results.push(balance);
         }
     }
     results
@@ -189,14 +190,14 @@ fn parse_provider_balance(provider: &str, body: &serde_json::Value) -> ProviderB
     };
 
     match provider {
-        "kimi" => parse_kimi(body).unwrap_or_else(|e| fail(e)),
-        "deepseek" => parse_deepseek(body).unwrap_or_else(|e| fail(e)),
-        "glm" | "glm-api" => parse_glm_api(body).unwrap_or_else(|e| fail(e)),
-        "glm-coding" => parse_glm_coding(body).unwrap_or_else(|e| fail(e)),
-        "jiekou" => parse_jiekou(body).unwrap_or_else(|e| fail(e)),
+        "kimi" => parse_kimi(body).unwrap_or_else(&fail),
+        "deepseek" => parse_deepseek(body).unwrap_or_else(&fail),
+        "glm" | "glm-api" => parse_glm_api(body).unwrap_or_else(&fail),
+        "glm-coding" => parse_glm_coding(body).unwrap_or_else(&fail),
+        "jiekou" => parse_jiekou(body).unwrap_or_else(&fail),
         _ => {
             // Generic: try to find a "balance" field anywhere
-            find_generic_balance(body).unwrap_or_else(|e| fail(e))
+            find_generic_balance(body).unwrap_or_else(fail)
         }
     }
 }
@@ -377,10 +378,10 @@ fn parse_deepseek(body: &serde_json::Value) -> Result<ProviderBalance, String> {
         .ok_or_else(|| "deepseek: missing balance_infos".to_string())?;
     let parts: Vec<String> = infos
         .iter()
-        .filter_map(|info| {
+        .map(|info| {
             let currency = info.currency.as_deref().unwrap_or("?");
             let balance = info.total_balance.as_deref().unwrap_or("?");
-            Some(format!("{currency} {balance}"))
+            format!("{currency} {balance}")
         })
         .collect();
     if parts.is_empty() {

@@ -157,6 +157,7 @@ mod tests {
         let store = fixture_store();
         let tool = TodoWriteTool::new(Arc::clone(&store));
         let options = crate::tool::ToolOptions {
+            video_models: Default::default(),
             model: "x".into(),
             permission_mode: nonoclaw_core::PermissionMode::Default,
             is_non_interactive: true,

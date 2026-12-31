@@ -1,4 +1,42 @@
 {
+  "sdd_action": {
+    "type": "sdd_action", "cwd": "/demo", "request_id": 3,
+    "action": { "kind": "save", "id": "F001", "version": "v1", "doc": "tasks", "text": "- [ ] test" }
+  },
+  "create_project": {
+    "type": "create_project",
+    "mode": "native",
+    "name": "demo",
+    "source": "https://github.com/octocat/demo.git",
+    "branch": "main"
+  },
+  "projects_list": {
+    "type": "projects_list",
+    "created_path": "/demo",
+    "projects": [{ "path": "/demo", "name": "demo", "mode": "native", "added_at": "" }]
+  },
+  "migrate_workspace": {
+    "type": "migrate_workspace",
+    "cwd": "/home/me/course",
+    "action": "migrate"
+  },
+  "workspace_migration": {
+    "type": "workspace_migration",
+    "cwd": "/home/me/course",
+    "mode": "native",
+    "archive": "/data/projects/course/vm/default/rootfs.img"
+  },
+  "provider_balance_check": {
+    "type": "provider_balance_check",
+    "force": false
+  },
+  "file_tree_expand": { "type": "file_tree_expand", "path": "src" },
+  "tool_schema": { "type": "tool_schema", "name": "Read" },
+  "provider_balances": {
+    "type": "provider_balances",
+    "balances": [],
+    "fetched_at_ms": 1700000000004
+  },
   "event": {
     "type": "event",
     "protocol_version": 1,

@@ -212,7 +212,10 @@ fn bind_project_watcher(
 }
 
 /// Spawn one long-lived watcher that rebinds whenever ProjectContext changes.
-pub fn spawn_project_skill_watcher(projects: ProjectContextStore) -> tokio::task::JoinHandle<()> {
+pub fn spawn_project_skill_watcher(
+    projects: ProjectContextStore,
+    stop: tokio_util::sync::CancellationToken,
+) -> tokio::task::JoinHandle<()> {
     tokio::task::spawn_blocking(move || {
         let (event_tx, event_rx) = std::sync::mpsc::channel::<WatchEvent>();
         let initial = projects.snapshot();
@@ -222,7 +225,7 @@ pub fn spawn_project_skill_watcher(projects: ProjectContextStore) -> tokio::task
         let mut pending_dirs: Vec<PathBuf> = Vec::new();
         let mut last_event = std::time::Instant::now();
 
-        loop {
+        while !stop.is_cancelled() {
             let current = projects.snapshot();
             if current.generation() != generation {
                 generation = current.generation();
@@ -307,7 +310,10 @@ pub fn spawn_project_skill_watcher(projects: ProjectContextStore) -> tokio::task
 
 /// Static watcher retained for non-Web CLI/ACP sessions, whose project cannot
 /// change after startup.
-pub fn spawn_skill_watcher(skills_manager: Arc<RwLock<SkillsManager>>, cwd: PathBuf) -> std::thread::JoinHandle<()> {
+pub fn spawn_skill_watcher(
+    skills_manager: Arc<RwLock<SkillsManager>>,
+    cwd: PathBuf,
+) -> std::thread::JoinHandle<()> {
     // Detached OS thread, not `tokio::task::spawn_blocking`: the watcher loop
     // only exits when its channel is disconnected, which never happens for a
     // static watcher. A spawn_blocking task that never returns blocks the

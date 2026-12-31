@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use super::backend::{guest_ip_for, VmInstance, VmBackend};
+use super::backend::{guest_ip_for, VmBackend, VmInstance};
 
 /// Per-instance CDP endpoint.
 fn cdp_endpoint(inst: &VmInstance) -> String {
@@ -28,7 +28,11 @@ fn ws_target_url(inst: &VmInstance, page_ws: &str) -> String {
         VmBackend::Firecracker => {
             // rewrite guest IP to ws://host:port
             let ip = guest_ip_for(inst.slot);
-            page_ws.replacen("localhost", &ip, 1).replacen("(192.168.\\d+\\.\\d+|10\\.0\\.2\\.15)", &ip, 1)
+            page_ws.replacen("localhost", &ip, 1).replacen(
+                "(192.168.\\d+\\.\\d+|10\\.0\\.2\\.15)",
+                &ip,
+                1,
+            )
         }
         VmBackend::Qemu => {
             let port = inst.cdp_port;
@@ -111,11 +115,15 @@ pub struct WsConn {
 impl WsConn {
     /// Send a CDP command and await its matching response (single inflight).
     pub async fn send(&mut self, method: &str, params: Value) -> Result<Value, String> {
-        let id = self.next_id.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let id = self
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let msg = json!({ "id": id, "method": method, "params": params });
         use futures::{SinkExt, StreamExt};
         self.ws
-            .send(tokio_tungstenite::tungstenite::Message::Text(msg.to_string()))
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                msg.to_string(),
+            ))
             .await
             .map_err(|e| format!("cdp send: {e}"))?;
         let deadline = Duration::from_secs(20);
@@ -155,11 +163,7 @@ impl WsConn {
 
 pub async fn navigate(inst: &VmInstance, url: &str) -> Result<Value, String> {
     let mut c = ws_connect(inst).await?;
-    c.send(
-        "Page.navigate",
-        json!({ "url": url }),
-    )
-    .await
+    c.send("Page.navigate", json!({ "url": url })).await
 }
 
 pub async fn screenshot(inst: &VmInstance, full_page: bool) -> Result<String, String> {
@@ -272,18 +276,18 @@ pub async fn eval(inst: &VmInstance, expr: &str) -> Result<Value, String> {
 /// Open a new tab (via HTTP endpoint — simpler than Target domain on WS).
 pub async fn new_tab(inst: &VmInstance, url: &str) -> Result<Value, String> {
     http_get(
-        &format!(
-            "{}/json/new?{}",
-            cdp_endpoint(inst),
-            urlencode(url)
-        ),
+        &format!("{}/json/new?{}", cdp_endpoint(inst), urlencode(url)),
         Duration::from_secs(5),
     )
     .await
 }
 
 pub async fn list_tabs(inst: &VmInstance) -> Result<Value, String> {
-    http_get(&format!("{}/json/list", cdp_endpoint(inst)), Duration::from_secs(5)).await
+    http_get(
+        &format!("{}/json/list", cdp_endpoint(inst)),
+        Duration::from_secs(5),
+    )
+    .await
 }
 
 /// Minimal %-encoder for the /json/new query string.

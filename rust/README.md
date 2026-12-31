@@ -41,7 +41,7 @@ cargo run -p nonoclaw -- --serve-http 127.0.0.1:8765
 
 配置来源按 user → project → local → explicit settings 合并，独立/显式 MCP 作为对应来源进入同一 `ResolvedConfig`。CLI/Web/remote/subagent/compact/document client 都从该快照派生；环境引用作为输入解析，不通过模型切换修改进程环境。顶层配置参考来自 `settings::CONFIG_REFERENCE`，并与 unknown-field diagnostics 共用。
 
-`proxy` 可以一直留在 settings 里。`proxyMode` 缺省为 `auto`：进程启动时只对代理 host:port 做短超时 TCP 探测，连通才导出 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`，不通则直连，并在日志和 Insight 里写明（例如 configured but not enabled (probe failed)）。`on` 强制导出，代理挂了请求会失败；`off` 即使填了 URL 也不导出。进程里已有的代理环境变量优先。共享 HTTP 客户端在首次使用时才创建，所以上传 OCR 和语音识别跟这次决定一致。没有热更新。
+全局 settings.json 或 --settings 中的 `proxyMode` 和 `proxy` 会动态生效。未配置地址时依次读取 HTTPS_PROXY、ALL_PROXY、HTTP_PROXY（含小写）。`auto` 默认通过代理向默认模型服务的 HTTPS 根地址发送不带模型密钥的 HEAD，不跟随重定向。约每 2 秒检查本地端口，每 15 秒复测转发，失败后直连并约每 4 秒重试探测。`on` 强制代理，`off` 禁用显式代理。Insight 显示当前路径和探测结果。切换只影响后续请求和新启动的命令，不会重放任务。VM 命令不接收宿主代理凭证，不支持带认证的代理或本机 HTTPS 代理。已启动的 stdio MCP、桌面应用和系统透明代理由各自环境控制。
 
 数据与扩展路径统一使用 `.nonoclaw`：
 

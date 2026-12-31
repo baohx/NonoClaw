@@ -1,0 +1,74 @@
+.sdd-panel {
+  padding: 0; margin: auto; width: min(920px, 95vw); max-width: none; max-height: 92dvh;
+  color: var(--text); background: var(--bg); font: 13px/1.55 var(--font-sans);
+  border-radius: 16px; border: 1px solid var(--border); box-shadow: var(--shadow-dialog);
+}
+.sdd-panel::backdrop { background: #0005; backdrop-filter: blur(6px); }
+.sdd-panel :is(header, footer, .sdd-title, .sdd-progress, .sdd-tabs, .sdd-add) {
+  display: flex; align-items: center; gap: 8px;
+}
+.sdd-panel :is(header, footer) { flex-wrap: wrap; }
+.sdd-panel header { padding: 15px 20px; border-bottom: 1px solid var(--border); }
+.sdd-panel strong, .sdd-panel h3 { font-size: 16px; font-weight: 600; }
+.sdd-panel :is(header, footer) span { flex: 1; font-size: 12px; color: var(--faint); }
+.sdd-panel button {
+  color: var(--text); background: var(--accent-soft); font: inherit; padding: 6px 11px;
+  border: 0; cursor: pointer; border-radius: 8px;
+}
+.sdd-panel button:disabled { opacity: .55; cursor: default; }
+.sdd-panel button:not(:disabled):hover { background: var(--border); }
+.sdd-panel .sdd-primary { background: var(--accent); color: var(--bg); }
+.sdd-panel .sdd-primary:not(:disabled):hover { background: var(--accent-hover); }
+.sdd-panel [role=alert] {
+  color: var(--rose); margin: 10px 20px; max-height: 15vh; overflow: auto; overflow-wrap: anywhere;
+}
+.sdd-empty { text-align: center; margin: auto; padding: 60px 24px; max-width: 400px; }
+.sdd-empty h3 { margin: 12px 0 6px; }
+.sdd-empty p { color: var(--muted); margin: 0 0 22px; }
+.sdd-layout { display: grid; grid-template-columns: minmax(190px, 25%) 1fr; min-height: 400px; height: min(65dvh, 640px); }
+.sdd-layout nav {
+  overflow: auto; padding: 12px; background: var(--bg-deep); border-right: 1px solid var(--border);
+}
+.sdd-layout nav button { width: 100%; background: none; text-align: left; padding: 9px 10px; overflow-wrap: anywhere; }
+.sdd-layout nav .sdd-add { background: var(--bg); box-shadow: inset 0 0 0 1px var(--border); margin-bottom: 10px; }
+.sdd-layout nav button[aria-current=true] { background: var(--accent-soft); }
+.sdd-layout nav span { display: block; font-size: 11px; color: var(--muted); margin-bottom: 2px; }
+.sdd-work, .sdd-create { display: flex; flex-direction: column; min-width: 0; gap: 14px; padding: 20px; overflow: auto; }
+.sdd-title strong { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sdd-title span { color: var(--mint); }
+.sdd-progress { color: var(--muted); font-size: 12px; }
+.sdd-progress progress { accent-color: var(--mint); height: 6px; flex: 1; }
+.sdd-tabs { border-bottom: 1px solid var(--border); overflow-x: auto; }
+.sdd-tabs button {
+  background: transparent; color: var(--muted); padding: 6px 8px 9px; border-radius: 0; white-space: nowrap;
+}
+.sdd-tabs button[aria-pressed=true] { color: var(--text); box-shadow: inset 0 -2px var(--accent); }
+.sdd-panel :is(textarea, input:not([type=checkbox])) {
+  display: block; box-sizing: border-box; padding: 10px 12px; font: inherit; width: 100%;
+  background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 10px;
+}
+.sdd-panel textarea { min-height: 120px; resize: none; flex: 1; }
+.sdd-work textarea { font: 13px/1.7 var(--font-mono); }
+.sdd-create label { display: flex; flex-direction: column; gap: 8px; }
+.sdd-create label:nth-child(2) { flex: 1; }
+.sdd-create footer { justify-content: flex-end; }
+.sdd-checklist { max-height: 28%; overflow: auto; flex: none; }
+.sdd-checklist label { display: flex; gap: 8px; padding: 4px; overflow-wrap: anywhere; }
+.sdd-checklist input { accent-color: var(--mint); align-self: start; margin: 4px 0; }
+.sdd-checklist input:checked + bdi { color: var(--faint); text-decoration: line-through; }
+@media (max-width: 680px) {
+  .sdd-layout { display: flex; flex-direction: column; height: 74dvh; }
+  .sdd-layout nav { display: flex; flex: none; gap: 6px; border: none; padding: 8px; }
+  .sdd-layout nav button { flex: none; max-width: 175px; width: auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sdd-layout nav .sdd-add { margin: 0; }
+  .sdd-work, .sdd-create { padding: 12px; flex: 1; gap: 10px; }
+  .sdd-tabs { gap: 0; flex: none; }
+  .sdd-tabs button { padding-inline: 6px; }
+  .sdd-panel footer span { flex-basis: 100%; }
+}
+.sdd-actions, .sdd-run { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.sdd-actions:empty { display: none; }
+.sdd-run { padding: 8px 20px; overflow-wrap: anywhere; }
+.sdd-panel .sdd-checklist strong, .sdd-work small { font-size: 12px; color: var(--muted); }
+.sdd-checklist div { overflow-wrap: anywhere; }
+.sdd-work .sdd-tabs { flex: none; }

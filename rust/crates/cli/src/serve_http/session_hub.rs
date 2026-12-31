@@ -21,13 +21,20 @@ pub(super) struct SessionHandle {
 pub(super) type SharedHandle = Arc<Mutex<Option<SessionHandle>>>;
 
 struct SharedEntry {
+    feed: super::live::RunFeed,
     handle: SharedHandle,
     peers: Vec<Tx>,
 }
 
 struct ActiveRun {
     lease_id: u64,
+    /// Human-readable work label shown when an exclusive operation is blocked.
+    description: String,
     controller: Option<RunController>,
+    /// A stop can arrive during run startup, before the controller has been
+    /// attached. Keep it until `set_controller` makes cancellation visible to
+    /// the engine instead of returning a false no-op.
+    pending_cancel: Option<String>,
     done: watch::Receiver<bool>,
 }
 
@@ -51,7 +58,7 @@ pub(super) struct RunLease {
     lease_id: u64,
     controller: Option<RunController>,
     done_tx: Option<watch::Sender<bool>>,
-    /// Woken whenever this session's run lease finishes, so connections can
+    /// Woken whenever this session's run lease finishes, so the server can
     /// drain queued runs. Per session: a global notify would let a waiter for
     /// session B consume the wakeup meant for session A's queue.
     drain_notify: Option<Arc<Notify>>,
@@ -59,6 +66,12 @@ pub(super) struct RunLease {
 }
 
 impl RunLease {
+    pub(super) fn terminal_status(&self) -> Option<nonoclaw_engine::RunTerminalStatus> {
+        self.controller
+            .as_ref()
+            .and_then(|controller| controller.terminal().map(|terminal| terminal.status))
+    }
+
     /// Attach the controller after reserving the session but before starting
     /// the engine. This lets callers take a consistent session snapshot while
     /// already owning the one-writer slot.
@@ -71,8 +84,28 @@ impl RunLease {
             return Err(());
         }
         run.controller = Some(controller.clone());
+        let pending_cancel = run.pending_cancel.take();
         self.controller = Some(controller);
+        drop(active);
+        if let Some(reason) = pending_cancel {
+            self.controller
+                .as_ref()
+                .expect("controller was just attached")
+                .cancel(reason);
+        }
         Ok(())
+    }
+
+    /// Set the user-facing label once the run request is known. The generic
+    /// session label remains in place for short internal work such as compact.
+    pub(super) async fn set_description(&self, description: impl Into<String>) {
+        let description = description.into();
+        let mut active = self.active_runs.lock().await;
+        if let Some(run) = active.get_mut(&self.session_id) {
+            if run.lease_id == self.lease_id && !description.trim().is_empty() {
+                run.description = description;
+            }
+        }
     }
 
     pub(super) async fn finish(mut self) {
@@ -191,16 +224,31 @@ pub(super) struct QueuedRun {
     pub prompt: String,
     pub model: Option<String>,
     pub reasoning_effort: Option<String>,
+    pub harness_mode: Option<nonoclaw_engine::settings::HarnessMode>,
     pub max_turns: Option<u32>,
     pub append_system_prompt: Option<String>,
     pub arguments: Option<String>,
     pub attachments: Option<Vec<super::protocol::AttachmentRef>>,
     pub project_generation: u64,
+    pub operation_id: Option<String>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum QueueError {
     Full,
+}
+
+fn compact_work_label(value: &str) -> String {
+    let mut text = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() {
+        text = "后台任务".into();
+    }
+    const LIMIT: usize = 96;
+    if text.chars().count() > LIMIT {
+        text = text.chars().take(LIMIT).collect::<String>();
+        text.push('…');
+    }
+    text
 }
 
 impl SessionHub {
@@ -228,7 +276,9 @@ impl SessionHub {
             session_id.to_string(),
             ActiveRun {
                 lease_id,
+                description: format!("会话 {}", session_id.chars().take(8).collect::<String>()),
                 controller,
+                pending_cancel: None,
                 done,
             },
         );
@@ -244,7 +294,11 @@ impl SessionHub {
     }
 
     pub(super) async fn has_active_runs(&self) -> bool {
-        !self.active_runs.lock().await.is_empty()
+        self.active_run_count().await > 0
+    }
+
+    pub(super) async fn active_run_count(&self) -> usize {
+        self.active_runs.lock().await.len()
     }
 
     /// Park a Run that arrived while its session was busy. Returns the new
@@ -275,7 +329,6 @@ impl SessionHub {
     }
 
     /// Depth of `session_id`'s queue (None when it has no queue at all).
-    #[cfg(test)]
     pub(super) async fn queue_len(&self, session_id: &str) -> Option<usize> {
         self.queued_runs
             .lock()
@@ -310,42 +363,40 @@ impl SessionHub {
         )
     }
 
-    /// Pop the next queued run iff `session_id` has one and no active run
-    /// holds its slot. Returns None otherwise — callers loop back to waiting
-    /// on the per-session notify. Popping only when idle keeps FIFO order
-    /// intact: a run popped while the slot is still taken would have to be
-    /// re-queued behind later arrivals. The notify is not consumed here, so a
-    /// wakeup that arrives while the caller is busy stays pending until its
-    /// next check.
-    pub(super) async fn next_dispatchable(&self, session_id: &str) -> Option<QueuedRun> {
-        let queues = self.queued_runs.lock().await;
-        if queues.get(session_id).is_none_or(VecDeque::is_empty) {
-            return None;
+    /// Called under the project transition lock. Reserve the writer slot
+    /// before removing a prompt so a competing run cannot reorder the FIFO.
+    pub(super) async fn next_dispatchable(
+        &self,
+        session_id: &str,
+    ) -> Option<(RunLease, QueuedRun)> {
+        let lease = self.try_acquire_run(session_id, None).await.ok()?;
+        match self.pop_queued(session_id).await {
+            Some(run) => Some((lease, run)),
+            None => {
+                lease.finish().await;
+                None
+            }
         }
-        // Fast path under the queue lock: the slot is free, so the head is
-        // dispatchable. Drop the queue guard before the active-run lock to
-        // keep the hub's lock order (queue -> active) deadlock-free.
-        if !self
-            .active_runs
-            .try_lock()
-            .is_ok_and(|active| !active.contains_key(session_id))
-        {
-            return None;
-        }
-        drop(queues);
-        self.pop_queued(session_id).await
     }
 
     pub(super) async fn cancel_run(&self, session_id: &str, reason: &str) -> CancelRunResult {
+        // Stopping a run is also a user request to discard prompts that were
+        // submitted while the run was busy. Otherwise the active run would
+        // stop, its lease would drain, and every queued prompt would start in
+        // turn, which makes the Stop button appear ineffective.
+        self.clear_queue(session_id).await;
         let controller = {
-            let active = self.active_runs.lock().await;
-            let Some(run) = active.get(session_id) else {
+            let mut active = self.active_runs.lock().await;
+            let Some(run) = active.get_mut(session_id) else {
                 return CancelRunResult::NotFound;
             };
+            if run.controller.is_none() {
+                run.pending_cancel = Some(reason.to_owned());
+            }
             run.controller.clone()
         };
         let Some(controller) = controller else {
-            return CancelRunResult::NotCancellable;
+            return CancelRunResult::Cancelling;
         };
         controller.cancel(reason);
         CancelRunResult::Cancelling
@@ -356,6 +407,7 @@ impl SessionHub {
         session_id: &str,
         reason: &str,
     ) -> CancelRunResult {
+        self.clear_queue(session_id).await;
         let (controller, mut done) = {
             let active = self.active_runs.lock().await;
             let Some(run) = active.get(session_id) else {
@@ -381,32 +433,39 @@ impl SessionHub {
     /// switch path after the user confirmed a `force` switch. Returns the
     /// number of runs that were still registered when the deadline hit.
     pub(super) async fn cancel_all_runs_and_wait(&self, reason: &str) -> Result<(), usize> {
+        // The caller holds the transition gate. An explicit stop must also
+        // discard parked prompts, even if the later VM flush needs a retry.
+        self.queued_runs.lock().await.clear();
         let deadline = tokio::time::Instant::now() + RUN_CANCEL_WAIT_TIMEOUT;
         loop {
-            let (controller, mut done) = {
-                let active = self.active_runs.lock().await;
-                let Some(run) = active.values().next() else {
-                    return Ok(());
-                };
-                (run.controller.clone(), run.done.clone())
-            };
-            if let Some(controller) = controller.as_ref() {
-                controller.cancel(reason);
+            let tasks: Vec<_> = self
+                .active_runs
+                .lock()
+                .await
+                .values()
+                .map(|task| (task.controller.clone(), task.done.clone()))
+                .collect();
+            if tasks.is_empty() {
+                return Ok(());
             }
-            if !*done.borrow() {
-                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                if remaining.is_zero() {
-                    return Err(self.active_runs.lock().await.len());
+            // Signal all sessions before waiting on any one slow task.
+            for (controller, _) in &tasks {
+                if let Some(controller) = controller {
+                    controller.cancel(reason);
                 }
-                match tokio::time::timeout(remaining, done.changed()).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(_)) | Err(_) => {
-                        // done sender dropped without signaling: fall through
-                        // and re-check the registry once before giving up.
-                        if deadline <= tokio::time::Instant::now() {
-                            return Err(self.active_runs.lock().await.len());
-                        }
-                    }
+            }
+            for (_, mut done) in tasks {
+                if !*done.borrow()
+                    && tokio::time::timeout_at(deadline, done.changed())
+                        .await
+                        .is_err()
+                {
+                    let remaining = self.active_run_count().await;
+                    return if remaining == 0 {
+                        Ok(())
+                    } else {
+                        Err(remaining)
+                    };
                 }
             }
         }
@@ -441,6 +500,7 @@ impl SessionHub {
                 SharedEntry {
                     handle: Arc::new(Mutex::new(handle)),
                     peers: vec![tx.clone()],
+                    feed: Default::default(),
                 },
             );
         }
@@ -461,22 +521,10 @@ impl SessionHub {
         tx: &Tx,
     ) {
         let next_session_id = handle.session.id();
-        let mut entries = self.entries.lock().await;
-        let mut abandoned = None;
         if let Some(previous) = previous_session_id.filter(|id| *id != next_session_id) {
-            let remove = if let Some(entry) = entries.get_mut(previous) {
-                entry.peers.retain(|peer| !Arc::ptr_eq(peer, tx));
-                entry.peers.is_empty()
-            } else {
-                false
-            };
-            if remove {
-                entries.remove(previous);
-                // No peer is left viewing this session, so nothing will ever
-                // drain its queued runs; drop them instead of leaking slots.
-                abandoned = Some(previous.to_string());
-            }
+            self.disconnect(previous, tx).await;
         }
+        let mut entries = self.entries.lock().await;
         if let Some(entry) = entries.get_mut(next_session_id) {
             if !entry.peers.iter().any(|peer| Arc::ptr_eq(peer, tx)) {
                 entry.peers.push(tx.clone());
@@ -487,12 +535,9 @@ impl SessionHub {
                 SharedEntry {
                     handle: Arc::new(Mutex::new(Some(handle.clone()))),
                     peers: vec![tx.clone()],
+                    feed: Default::default(),
                 },
             );
-        }
-        drop(entries);
-        if let Some(previous) = abandoned {
-            self.clear_queue(&previous).await;
         }
     }
 
@@ -540,37 +585,78 @@ impl SessionHub {
         }
     }
 
-    pub(super) async fn peers(&self, session_id: &str) -> Vec<Tx> {
+    pub(super) async fn feed(&self, sid: &str) -> super::live::RunFeed {
         self.entries
             .lock()
             .await
-            .get(session_id)
-            .map(|entry| entry.peers.clone())
+            .get(sid)
+            .map(|e| e.feed.clone())
             .unwrap_or_default()
     }
-
-    pub(super) async fn remove_dead(&self, session_id: &str, dead: &[Tx]) {
+    pub(super) async fn prune(&self, sid: &str) {
         let mut entries = self.entries.lock().await;
-        if let Some(entry) = entries.get_mut(session_id) {
-            entry
-                .peers
-                .retain(|peer| !dead.iter().any(|closed| Arc::ptr_eq(peer, closed)));
+        if entries.get(sid).is_some_and(|e| e.peers.is_empty())
+            && !self.active_runs.lock().await.contains_key(sid)
+            && self.queue_len(sid).await.is_none()
+        {
+            entries.remove(sid);
         }
     }
-
-    pub(super) async fn disconnect(&self, session_id: &str, tx: &Tx) {
-        let mut entries = self.entries.lock().await;
-        let remove = if let Some(entry) = entries.get_mut(session_id) {
+    pub(super) async fn disconnect(&self, sid: &str, tx: &Tx) {
+        self.feed(sid).await.detach(tx).await;
+        if let Some(entry) = self.entries.lock().await.get_mut(sid) {
             entry.peers.retain(|peer| !Arc::ptr_eq(peer, tx));
-            entry.peers.is_empty()
-        } else {
-            false
-        };
-        if remove {
-            entries.remove(session_id);
         }
+        self.prune(sid).await;
+    }
+    // Done is sent before project refresh and lease release. Wait for only
+    // that session's current lease, never a queued successor.
+    pub(super) async fn wait_for_release(&self, sid: &str) -> bool {
+        let done = self
+            .active_runs
+            .lock()
+            .await
+            .get(sid)
+            .map(|run| run.done.clone());
+        let Some(mut done) = done else { return true };
+        let result =
+            tokio::time::timeout(RUN_CANCEL_WAIT_TIMEOUT, done.wait_for(|finished| *finished))
+                .await;
+        matches!(result, Ok(Ok(_)))
     }
 
+    /// A compact explanation for UI guards. Keep this in the server so every
+    /// client sees the same global queue, including work from another tab.
+    pub(super) async fn outstanding_summary(&self) -> Option<String> {
+        let active = self.active_runs.lock().await;
+        let queued = self.queued_runs.lock().await;
+        let mut items = Vec::new();
+        for run in active.values() {
+            items.push(format!("执行中：{}", compact_work_label(&run.description)));
+        }
+        for (session_id, runs) in queued.iter() {
+            let sid = session_id.chars().take(8).collect::<String>();
+            for run in runs {
+                items.push(format!(
+                    "排队中：会话 {} · {}",
+                    sid,
+                    compact_work_label(&run.prompt)
+                ));
+            }
+        }
+        (!items.is_empty()).then(|| items.join("；"))
+    }
+
+    pub(super) async fn outstanding_count(&self) -> usize {
+        self.active_run_count().await
+            + self
+                .queued_runs
+                .lock()
+                .await
+                .values()
+                .map(VecDeque::len)
+                .sum::<usize>()
+    }
     /// Accumulate real API token usage for a session (called when a run completes).
     /// Updates the in-memory cache and persists to the session JSONL file so the
     /// value survives server restarts.
@@ -683,7 +769,6 @@ pub(super) fn resume_session(
 /// the frontend expects, with OpenAI-style embedded cache tokens peeled out
 /// of `input_tokens` so `base = input + read + write` counts the true prompt
 /// exactly once (#43/#44). See that helper's docs for the rationale.
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -700,11 +785,13 @@ mod tests {
             prompt: format!("prompt-{id}"),
             model: None,
             reasoning_effort: None,
+            harness_mode: None,
             max_turns: None,
             append_system_prompt: None,
             arguments: None,
             attachments: None,
             project_generation: 7,
+            operation_id: None,
         }
     }
 
@@ -737,6 +824,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn explicit_stop_also_drops_waiting_work() {
+        let hub = SessionHub::new();
+        hub.queue_run("s1", queued("a")).await.unwrap();
+        assert_eq!(hub.outstanding_count().await, 1);
+        hub.cancel_all_runs_and_wait("shutdown").await.unwrap();
+        assert_eq!(hub.outstanding_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn stopping_active_run_drops_queued_successors() {
+        let hub = SessionHub::new();
+        let controller = RunController::new(nonoclaw_engine::RunContext::new(
+            "s1",
+            "/fixture".into(),
+            "model",
+            Default::default(),
+        ));
+        let lease = hub
+            .try_acquire_run("s1", Some(controller.clone()))
+            .await
+            .unwrap();
+        hub.queue_run("s1", queued("a")).await.unwrap();
+        hub.queue_run("s1", queued("b")).await.unwrap();
+
+        assert_eq!(
+            hub.cancel_run("s1", "user requested cancellation").await,
+            CancelRunResult::Cancelling
+        );
+        assert_eq!(hub.queue_len("s1").await, None);
+        assert_eq!(
+            controller.context().cancellation_reason().as_deref(),
+            Some("user requested cancellation")
+        );
+        lease.finish().await;
+    }
+
+    #[tokio::test]
+    async fn stop_during_run_startup_is_applied_when_controller_attaches() {
+        let hub = SessionHub::new();
+        let mut lease = hub.try_acquire_run("s1", None).await.unwrap();
+        assert_eq!(
+            hub.cancel_run("s1", "user requested cancellation").await,
+            CancelRunResult::Cancelling
+        );
+        let controller = RunController::new(nonoclaw_engine::RunContext::new(
+            "s1",
+            "/fixture".into(),
+            "model",
+            Default::default(),
+        ));
+        lease.set_controller(controller.clone()).await.unwrap();
+        assert!(controller.context().cancel.is_cancelled());
+        assert_eq!(
+            controller.context().cancellation_reason().as_deref(),
+            Some("user requested cancellation")
+        );
+        lease.finish().await;
+    }
+
+    #[tokio::test]
     async fn clear_queue_drops_every_pending_run() {
         let hub = SessionHub::new();
         hub.queue_run("s1", queued("a")).await.unwrap();
@@ -744,6 +891,59 @@ mod tests {
         assert_eq!(hub.clear_queue("s1").await, 2);
         assert!(hub.pop_queued("s1").await.is_none());
         assert_eq!(hub.clear_queue("s1").await, 0, "clearing twice is a no-op");
+    }
+
+    #[tokio::test]
+    async fn project_switch_signals_every_session_before_waiting_for_release() {
+        let hub = SessionHub::new();
+        let mut runs = Vec::new();
+        for id in ["first", "second"] {
+            let controller = RunController::new(nonoclaw_engine::RunContext::new(
+                id,
+                "/fixture".into(),
+                "model",
+                Default::default(),
+            ));
+            let lease = hub
+                .try_acquire_run(id, Some(controller.clone()))
+                .await
+                .unwrap();
+            runs.push((controller, lease));
+        }
+        assert_eq!(hub.active_run_count().await, 2);
+        let cancel = hub.cancel_all_runs_and_wait("switching projects");
+        tokio::pin!(cancel);
+        tokio::select! {
+            biased;
+            _ = &mut cancel => panic!("switch must wait for release"),
+            _ = tokio::task::yield_now() => {}
+        }
+        for (controller, lease) in runs {
+            assert_eq!(
+                controller.context().cancellation_reason().as_deref(),
+                Some("switching projects")
+            );
+            lease.finish().await;
+        }
+        assert_eq!(cancel.await, Ok(()));
+        assert!(!hub.has_active_runs().await);
+    }
+
+    #[tokio::test]
+    async fn delivery_waits_for_lease_release_without_cancelling_other_runs() {
+        let hub = SessionHub::new();
+        let lease = hub.try_acquire_run("s1", None).await.unwrap();
+        let other = hub.try_acquire_run("s2", None).await.unwrap();
+        let wait = hub.wait_for_release("s1");
+        tokio::pin!(wait);
+        assert!(tokio::time::timeout(Duration::from_millis(10), &mut wait)
+            .await
+            .is_err());
+        lease.finish().await;
+        assert!(wait.await);
+        assert_eq!(hub.outstanding_count().await, 1);
+        other.finish().await;
+        assert!(hub.wait_for_release("s1").await);
     }
 
     /// A finished run must wake the drain path exactly once per completion.
@@ -828,19 +1028,19 @@ mod tests {
         );
 
         lease.finish().await;
-        let first = hub.next_dispatchable("s1").await.unwrap();
+        let (successor, first) = hub.next_dispatchable("s1").await.unwrap();
         assert_eq!(first.prompt, "prompt-a", "FIFO head must dispatch first");
 
         // The dispatching path acquires the slot before draining again; with
         // the successor run active the remaining entry must stay parked.
-        let successor = hub.try_acquire_run("s1", None).await.unwrap();
+
         assert!(
             hub.next_dispatchable("s1").await.is_none(),
             "must not pop while the dispatched successor holds the slot"
         );
         assert_eq!(hub.queue_len("s1").await, Some(1));
         successor.finish().await;
-        let second = hub.next_dispatchable("s1").await.unwrap();
+        let (_lease, second) = hub.next_dispatchable("s1").await.unwrap();
         assert_eq!(second.prompt, "prompt-b", "remaining entry dispatches next");
         assert_eq!(
             hub.queue_len("s1").await,

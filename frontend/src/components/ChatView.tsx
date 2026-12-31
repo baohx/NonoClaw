@@ -1,9 +1,10 @@
-import { memo, useEffect, useRef, useState } from "react";
+import { Fragment, memo, useEffect, useMemo, useRef, useState } from "react";
 import type { ChatMessage, ClientMsg, SubagentRun, SubagentTool } from "../types";
 import { useStore } from "../store";
 import Markdown from "./Markdown";
 import { createRenderedExportArtifact, type ExportFormat } from "../export";
 import { formatToolInput } from "../format";
+import { changeTotals, collectFileChanges, type FileChangeSummary } from "../changeSummary";
 
 /** F3 Message Fork: branch the session before this user message via the
  * REST fork endpoint, then switch to the new session. */
@@ -26,9 +27,7 @@ async function forkAtMessage(msg: ChatMessage, send: (m: ClientMsg) => void) {
       throw new Error(body.error || `fork failed (${res.status})`);
     }
     const body = await res.json() as { session_id: string };
-    state.prepareSessionSwitch(body.session_id);
-    // Same resume path as the session rail; messages arrive via MessagesLoaded.
-    send({ type: "resume_session", id: body.session_id });
+    state.requestResume(body.session_id, send);
   } catch (reason) {
     window.alert(reason instanceof Error ? reason.message : "fork failed");
   }
@@ -43,18 +42,22 @@ export default function ChatView({ toolsHidden, send }: Props) {
   // ChatView owns the message subscription: App.tsx stays out of the
   // streaming hot path entirely (one re-rendering subtree per frame).
   const messages = useStore((s) => s.messages);
+  const projectRoot = useStore((s) => s.fileTreeRoot);
+  const summariesAfterIndex = useMemo(() => buildTurnSummaries(messages, projectRoot), [messages, projectRoot]);
 
   if (!toolsHidden) {
     return (
       <div>
         {messages.length === 0 && <WelcomeMessage />}
-        {messages.map((msg) => (
-          <MessageCard
-            key={msg.id}
-            msg={msg}
-            send={send}
-            isLastAssistant={msg.role === "assistant" && !msg.streaming && msg.content.trim().length > 0}
-          />
+        {messages.map((msg, index) => (
+          <Fragment key={msg.id}>
+            <MessageCard
+              msg={msg}
+              send={send}
+              isLastAssistant={msg.role === "assistant" && !msg.streaming && msg.content.trim().length > 0}
+            />
+            {summariesAfterIndex.get(index)?.map((changes) => <ChangeSummary key={`changes-${index}`} changes={changes} />)}
+          </Fragment>
         ))}
       </div>
     );
@@ -71,12 +74,14 @@ export default function ChatView({ toolsHidden, send }: Props) {
       toolGroupCount = 0;
       toolGroupFirstId = "";
       rendered.push(
-        <MessageCard
-          key={msg.id}
-          msg={msg}
-          send={send}
-          isLastAssistant={msg.role === "assistant" && !msg.streaming && msg.content.trim().length > 0}
-        />
+        <Fragment key={msg.id}>
+          <MessageCard
+            msg={msg}
+            send={send}
+            isLastAssistant={msg.role === "assistant" && !msg.streaming && msg.content.trim().length > 0}
+          />
+          {summariesAfterIndex.get(i)?.map((changes) => <ChangeSummary key={`changes-${i}`} changes={changes} />)}
+        </Fragment>
       );
       continue;
     }
@@ -88,18 +93,14 @@ export default function ChatView({ toolsHidden, send }: Props) {
     if (nextMsg && nextMsg.role === "tool") continue;
     // This is the last tool in a consecutive group — render a single placeholder.
     rendered.push(
-      <div
-        id={`msg-${toolGroupFirstId}`}
-        className="msg msg-enter tool-hidden-placeholder"
-        key={`tool-group-${groupKeyIndex++}`}
-      >
-        <span className="tool-hidden-placeholder__icon">◇</span>
-        <span className="tool-hidden-placeholder__text">
-          {toolGroupCount === 1
-            ? "tool box hidden"
-            : `${toolGroupCount} tool boxes hidden`}
-        </span>
-      </div>
+      <Fragment key={`tool-group-${groupKeyIndex++}`}>
+        <div id={`msg-${toolGroupFirstId}`} className="msg msg-enter tool-hidden-placeholder">
+          <button onClick={() => useStore.getState().setToolsHidden(false)}>
+            查看工具调用 · {toolGroupCount} ›
+          </button>
+        </div>
+        {summariesAfterIndex.get(i)?.map((changes) => <ChangeSummary key={`changes-${i}`} changes={changes} />)}
+      </Fragment>
     );
   }
 
@@ -111,23 +112,128 @@ export default function ChatView({ toolsHidden, send }: Props) {
   );
 }
 
+function buildTurnSummaries(messages: ChatMessage[], projectRoot: string): Map<number, FileChangeSummary[][]> {
+  const result = new Map<number, FileChangeSummary[][]>();
+  let turnStart = -1;
+  const flush = (endIndex: number) => {
+    if (turnStart < 0 || endIndex < turnStart) return;
+    const changes = collectFileChanges(messages.slice(turnStart, endIndex + 1), projectRoot);
+    if (changes.length > 0) result.set(endIndex, [changes]);
+  };
+  for (let index = 0; index < messages.length; index++) {
+    if (messages[index].role !== "user") continue;
+    flush(index - 1);
+    turnStart = index + 1;
+  }
+  flush(messages.length - 1);
+  return result;
+}
+
 function WelcomeMessage() {
+  return <h1 className="desk-welcome">今天想做什么？</h1>;
+}
+
+/**
+ * A Codex-like turn summary. It is derived from successful Edit/Write tool
+ * calls, so reads, searches and shell commands never inflate the change list.
+ */
+function ChangeSummary({ changes }: { changes: FileChangeSummary[] }) {
+  const [showAll, setShowAll] = useState(false);
+  const [reviewOpen, setReviewOpen] = useState(false);
+  const totals = changeTotals(changes);
+  const visible = showAll ? changes : changes.slice(0, 3);
   return (
-    <section className="welcome" aria-labelledby="welcome-title">
-      <div className="welcome__eyebrow">
-        <span className="welcome__eyebrow-line" />
-        Your engineering workspace
+    <section className="change-summary" aria-label="本轮文件变更">
+      <div className="change-summary__head">
+        <span className="change-summary__icon" aria-hidden="true">⊞</span>
+        <div className="change-summary__title">
+          <strong>已编辑 {changes.length} 个文件</strong>
+          <span><b className="change-summary__add">+{formatCount(totals.additions)}</b> <b className="change-summary__del">-{formatCount(totals.deletions)}</b></span>
+        </div>
+        <div className="change-summary__actions">
+          <button type="button" onClick={() => setReviewOpen(true)}>查看变更</button>
+        </div>
       </div>
-      <h1 className="welcome__mark" id="welcome-title">Make something<span>.</span></h1>
-      <p className="welcome__sub">
-        Ask a question, explore your codebase, or ship your next change.
-      </p>
-      <div className="welcome__actions">
-        <span className="welcome__hint"><kbd>Ctrl</kbd><span>+</span><kbd>Enter</kbd> to send</span>
-        <span className="welcome__context">Current directory · NonoClaw</span>
+      <div className="change-summary__files">
+        {visible.map((change) => (
+          <button type="button" className="change-summary__file" key={change.path} onClick={() => setReviewOpen(true)}>
+            <span title={change.path}>{change.path}</span>
+            <b><em>+{formatCount(change.additions)}</em> <i>-{formatCount(change.deletions)}</i></b>
+          </button>
+        ))}
       </div>
+      {changes.length > 3 && (
+        <button type="button" className="change-summary__more" onClick={() => setShowAll((value) => !value)}>
+          {showAll ? "收起文件" : `再显示 ${changes.length - 3} 个文件`} <span aria-hidden="true">›</span>
+        </button>
+      )}
+      {reviewOpen && <ChangeReview changes={changes} onClose={() => setReviewOpen(false)} />}
     </section>
   );
+}
+
+function ChangeReview({ changes, onClose }: { changes: FileChangeSummary[]; onClose: () => void }) {
+  const [selectedPath, setSelectedPath] = useState(changes[0]?.path || "");
+  const selected = changes.find((change) => change.path === selectedPath) || changes[0];
+  const totals = changeTotals(changes);
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
+  return (
+    <div className="change-review" role="dialog" aria-modal="true" aria-label="文件变更">
+      <button className="change-review__backdrop" aria-label="关闭变更查看" onClick={onClose} />
+      <div className="change-review__panel">
+        <header className="change-review__header">
+          <div>
+            <strong>本轮变更</strong>
+            <span>{changes.length} 个文件 · <b className="change-summary__add">+{formatCount(totals.additions)}</b> <b className="change-summary__del">-{formatCount(totals.deletions)}</b></span>
+          </div>
+          <button type="button" onClick={onClose}>关闭</button>
+        </header>
+        <div className="change-review__body">
+          <nav className="change-review__files" aria-label="变更文件列表">
+            {changes.map((change) => (
+              <button
+                type="button"
+                key={change.path}
+                className={change.path === selected?.path ? "is-selected" : ""}
+                onClick={() => setSelectedPath(change.path)}
+              >
+                <span title={change.path}>{change.path}</span>
+                <b><em>+{formatCount(change.additions)}</em> <i>-{formatCount(change.deletions)}</i></b>
+              </button>
+            ))}
+          </nav>
+          <section className="change-review__diff" aria-label={selected?.path || "代码差异"}>
+            {selected && (
+              <>
+                <div className="change-review__diff-head">
+                  <code>{selected.path}</code>
+                  {selected.approximate && <small>部分行数为估算值</small>}
+                </div>
+                <pre>
+                  {selected.patch.length > 0
+                    ? selected.patch.map((line, index) => (
+                      <span key={`${index}-${line}`} className={line.startsWith("+") ? "is-add" : line.startsWith("-") ? "is-del" : ""}>{line}{"\n"}</span>
+                    ))
+                    : <span className="is-empty">没有可展开的文本差异</span>}
+                </pre>
+                {selected.truncated && <small className="change-review__note">差异过长，已限制显示范围。</small>}
+              </>
+            )}
+          </section>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function formatCount(value: number | null): string {
+  return value === null ? "?" : value.toLocaleString();
 }
 
 // ── Clipboard helper ────────────────────────────────────────────────────────
@@ -186,6 +292,7 @@ const MessageCard = memo(function MessageCard({
   const [showExport, setShowExport] = useState(false);
   const [exporting, setExporting] = useState<ExportFormat | null>(null);
   const renderedRef = useRef<HTMLDivElement>(null);
+  const located = useStore((s) => s.locatedMessageId === msg.id);
 
   if (msg.role === "system") {
     return (
@@ -195,7 +302,6 @@ const MessageCard = memo(function MessageCard({
     );
   }
   if (msg.role === "tool") {
-    const located = useStore((s) => s.locatedMessageId === msg.id);
     return (
       <div id={`msg-${msg.id}`} className={`msg msg-enter${located ? " msg--located" : ""}`}>
         <ToolCard msg={msg} />
@@ -216,12 +322,11 @@ const MessageCard = memo(function MessageCard({
   })();
 
   const isUser = msg.role === "user";
-  const located = useStore((s) => s.locatedMessageId === msg.id);
   return (
     <div id={`msg-${msg.id}`} className={`msg msg-enter msg--${isUser ? "user" : "assistant"}${located ? " msg--located" : ""}`}>
       <div className={`msg__role msg__role--${isUser ? "user" : "assistant"}`}>
         <span className="msg__role-mark" />
-        {isUser ? "you" : "Nono"}
+        {isUser ? "你" : "NonoClaw"}
         {time && <span className="msg__time">{time}</span>}
         {/* User message: copy + fork buttons */}
         {isUser && (

@@ -1,3 +1,4 @@
+import { useStore } from "../store.ts";
 import type { ClientMsg, EngineEvent, QuestionRequired, ScopedSubagentEvent } from "../types.ts";
 import { createDialogSlice, engineMessagesToChat } from "./slices.ts";
 import { checkTraceStateInvariants } from "../trace.test.ts";
@@ -33,6 +34,41 @@ function connection(): ConnectionState {
     outboundQueue: [],
     nextOutboundId: 1,
   };
+}
+
+{
+  const state = connection();
+  let refused = false;
+  try {
+    enqueueClientMessage(state, { type: "git_action", cwd: "/one", action: { kind: "push", version: "old", remote: "", branch: "main", sha: "old" } });
+  } catch {
+    refused = true;
+  }
+  assert(refused && state.outboundQueue.length === 0, "never replay Git writes after reconnect");
+  refused = false;
+  try {
+    enqueueClientMessage(state, { type: "sdd_action", cwd: "/one", request_id: 1, action: { kind: "approve", version: "old", id: "F001" } });
+  } catch {
+    refused = true;
+  }
+  assert(refused && state.outboundQueue.length === 0, "never replay SDD approval after reconnect");
+  refused = false;
+  try {
+    enqueueClientMessage(state, { type: "create_project", mode: "native", name: "demo" });
+  } catch {
+    refused = true;
+  }
+  assert(refused && state.outboundQueue.length === 0, "never replay project creation after reconnect");
+  for (const action of ["migrate", "rollback"] as const) {
+    refused = false;
+    try {
+      enqueueClientMessage(state, { type: "migrate_workspace", cwd: "/one", action });
+    } catch {
+      refused = true;
+    }
+    assert(refused && state.outboundQueue.length === 0, "never replay a workspace transition after reconnect");
+  }
+  assert(enqueueClientMessage(state, { type: "file_tree" }).added, "file reads still queue");
 }
 
 function ordering(): SessionOrderingState {
@@ -303,7 +339,6 @@ subagentTransitionChecks();
 scopedEnvelopeGateChecks();
 questionQueueRegression();
 checkTraceStateInvariants();
-console.log("frontend transition checks passed");
 
 function scopedEnvelopeGateChecks(): void {
   const gate = {
@@ -401,3 +436,30 @@ function questionQueueRegression() {
   slice.setPendingQuestion(null);
   assert(get().pendingQuestions.length === 0, "null must clear the question queue");
 }
+
+function resumeKeepsHistoryUntilConfirmed() {
+  const state = useStore.getState;
+  useStore.setState(useStore.getInitialState(), true);
+  state().acceptSnapshot("A", 4);
+  state().loadMessages([{ role: "user", content: "original" }]);
+  const commands: ClientMsg[] = [];
+  const send = (command: ClientMsg) => commands.push(command);
+
+  state().requestResume("A", send);
+  assert(state().messages[0]?.content === "original" && !state().awaitingSnapshot,
+    "selecting the current conversation keeps it readable");
+  assert(!commands.length, "selecting the current conversation sends no request");
+
+  state().requestResume("B", send);
+  assert(commands[0]?.type === "resume_session" && commands[0].id === "B", "requests the chosen conversation");
+  assert(state().sessionId === "A" && state().messages[0]?.content === "original" && !state().awaitingSnapshot,
+    "an unconfirmed resume leaves the active conversation usable");
+  assert(state().acceptSnapshot("B", 1), "a different session can start at an earlier revision");
+  state().loadMessages([{ role: "user", content: "replacement" }]);
+  state().setInfo({ type: "info", model: "model", session_id: "B", available_models: [] });
+  assert(state().sessionId === "B" && state().messages[0]?.content === "replacement",
+    "the confirmed snapshot replaces history and survives the following info frame");
+}
+
+resumeKeepsHistoryUntilConfirmed();
+console.log("frontend transition checks passed");

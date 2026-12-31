@@ -276,7 +276,7 @@ pub fn normalize_usage_to_anthropic_shape(
     format: ApiFormat,
 ) -> nonoclaw_core::Usage {
     match format {
-        ApiFormat::Anthropic => usage.clone(),
+        ApiFormat::Anthropic => *usage,
         _ => {
             let read = usage.cache_read_input_tokens;
             let creation = usage.cache_creation_input_tokens;
@@ -294,10 +294,7 @@ pub fn normalize_usage_to_anthropic_shape(
 /// mid-stream parts (`Option<u64>` fields). Anthropic parts pass through
 /// unchanged — its `message_start` legitimately reports input, read, and
 /// creation as sibling fields where input already excludes the cache shares.
-pub fn normalize_usage_part_to_anthropic_shape(
-    part: &UsagePart,
-    format: ApiFormat,
-) -> UsagePart {
+pub fn normalize_usage_part_to_anthropic_shape(part: &UsagePart, format: ApiFormat) -> UsagePart {
     match format {
         ApiFormat::Anthropic => part.clone(),
         _ => {
@@ -403,13 +400,19 @@ fn validate_base_url(base_url: &str) -> Result<()> {
 }
 
 pub struct Client {
-    http: reqwest::Client,
+    http: crate::network::RoutedClient,
     api_key: Option<String>,
     auth_token: Option<String>,
     base_url: String,
     retry: RetryConfig,
     format: ApiFormat,
 }
+
+/// Maximum idle time between provider stream chunks. Long reasoning turns and
+/// proxy buffering can legitimately pause an SSE response for several
+/// minutes. A shorter value surfaces as a false "streaming response
+/// interrupted" warning even though the provider is still working.
+const STREAM_READ_TIMEOUT_SECS: u64 = 900;
 
 impl Client {
     pub fn new(
@@ -423,16 +426,16 @@ impl Client {
             ));
         }
         validate_base_url(&base_url)?;
-        let http = reqwest::Client::builder()
-            .user_agent(concat!("nonoclaw/", env!("CARGO_PKG_VERSION")))
-            .connect_timeout(std::time::Duration::from_secs(30))
-            // Read (inactivity) timeout, not a total request deadline: an
-            // SSE stream with a long native-thinking phase can legitimately
-            // run well past 300s while chunks keep arriving; a total timeout
-            // kills it mid-flight ("error decoding response body").
-            .read_timeout(std::time::Duration::from_secs(300))
-            .build()
-            .map_err(|e| Error::Network(e.to_string()))?;
+        let http = crate::network::RoutedClient::new(|builder| {
+            builder
+                .user_agent(concat!("nonoclaw/", env!("CARGO_PKG_VERSION")))
+                .connect_timeout(std::time::Duration::from_secs(30))
+                // Read (inactivity) timeout, not a total request deadline: an
+                // SSE stream with a long native-thinking phase can legitimately
+                // run well past 300s while chunks keep arriving; a total timeout
+                // kills it mid-flight ("error decoding response body").
+                .read_timeout(std::time::Duration::from_secs(STREAM_READ_TIMEOUT_SECS))
+        });
         Ok(Client {
             http,
             api_key,
@@ -492,7 +495,7 @@ impl Client {
             m.contains("v4-pro") || m.contains("v4_pro")
         } {
             capabilities.images = CapabilityStatus::Unsupported {
-                reason: "DeepSeek V4-Pro is text-only; use deepseek-flash for images".into(),
+                reason: "DeepSeek V4-Pro is text-only; use deepseek-flash for images",
             };
         }
         capabilities
@@ -534,50 +537,42 @@ impl Client {
         self
     }
 
-    fn build_request(
-        &self,
-        params: &RequestParams,
-    ) -> Result<(reqwest::RequestBuilder, Option<RawApiLogger>)> {
-        let (url, body) = match self.format {
-            ApiFormat::Anthropic => {
-                let body = serialize_body_anthropic(params)?;
-                dump_prompt_anthropic(params, &body);
-                let url = endpoint_url(&self.base_url, "v1/messages");
-                (url, body)
-            }
-            ApiFormat::OpenAI => {
-                let body = serialize_body_openai(params)?;
-                dump_prompt_openai(params, &body);
-                let url = endpoint_url(&self.base_url, "v1/chat/completions");
-                (url, body)
-            }
-            ApiFormat::Responses => {
-                let body = serialize_body_responses(params)?;
-                dump_prompt_openai(params, &body);
-                let url = endpoint_url(&self.base_url, "v1/responses");
-                (url, body)
-            }
+    fn endpoint(&self, model: &str, stream: bool) -> String {
+        match self.format {
+            ApiFormat::Anthropic => endpoint_url(&self.base_url, "v1/messages"),
+            ApiFormat::OpenAI => endpoint_url(&self.base_url, "v1/chat/completions"),
+            ApiFormat::Responses => endpoint_url(&self.base_url, "v1/responses"),
             ApiFormat::Gemini => {
-                let body = serialize_body_gemini(params)?;
-                dump_prompt_openai(params, &body);
-                // Gemini native: POST /v1/models/<model>:streamGenerateContent
                 let base = self.base_url.trim().trim_end_matches('/');
-                let url = if base.contains("streamGenerateContent") {
-                    base.to_string()
-                } else if base.ends_with("/v1") || base.ends_with("/v1beta") || base.contains("/v1/") || base.contains("/v1beta/") {
-                    format!("{}/models/{}:streamGenerateContent", base, params.model)
+                if base.contains("streamGenerateContent")
+                    || (!stream && base.contains("generateContent"))
+                {
+                    return base.to_string();
+                }
+                let version = if base.ends_with("/v1")
+                    || base.ends_with("/v1beta")
+                    || base.contains("/v1/")
+                    || base.contains("/v1beta/")
+                {
+                    ""
                 } else {
-                    format!("{}/v1/models/{}:streamGenerateContent", base, params.model)
+                    "/v1"
                 };
-                (url, body)
+                let method = if stream {
+                    "streamGenerateContent"
+                } else {
+                    "generateContent"
+                };
+                format!("{base}{version}/models/{model}:{method}")
             }
-        };
-        // Write full raw context to .nonoclaw/logs/ for inspection.
-        write_prompt_log(params, &body, &url);
-        // Raw API logging is a separate, unredacted, opt-in channel.
-        let logger = RawApiLogger::create(params, &url, &body, self.format.label());
+        }
+    }
+
+    /// Liveness probes have no turn parameters.
+    fn request(&self, url: String, params: Option<&RequestParams>) -> reqwest::RequestBuilder {
         let mut req = self
             .http
+            .current()
             .post(url)
             .header("content-type", "application/json");
         match self.format {
@@ -589,17 +584,14 @@ impl Client {
                 if let Some(token) = &self.auth_token {
                     req = req.header("authorization", format!("Bearer {token}"));
                 }
-                if !params.betas.is_empty() {
+                if let Some(params) = params.filter(|p| !p.betas.is_empty()) {
                     req = req.header("anthropic-beta", params.betas.join(","));
                 }
             }
-            ApiFormat::OpenAI => {
-                if let Some(key) = &self.api_key {
-                    req = req.header("Authorization", format!("Bearer {key}"));
-                }
-            }
-            ApiFormat::Responses => {
-                if let Some(key) = &self.api_key {
+            ApiFormat::OpenAI | ApiFormat::Responses => {
+                // Only probes historically allow a token in place of the API key.
+                let fallback = self.auth_token.as_ref().filter(|_| params.is_none());
+                if let Some(key) = self.api_key.as_ref().or(fallback) {
                     req = req.header("Authorization", format!("Bearer {key}"));
                 }
             }
@@ -611,101 +603,64 @@ impl Client {
         }
         // OpenCode Go endpoints hard-require a stable per-conversation id
         // (`x-opencode-session`) for routing; other providers ignore it.
-        if self.base_url.contains("opencode.ai/zen/go") || self.base_url.contains("opencode.ai/inference/go") {
-            let session = params.session_id.as_deref().unwrap_or("nonoclaw");
+        if self.base_url.contains("opencode.ai/zen/go")
+            || self.base_url.contains("opencode.ai/inference/go")
+        {
+            let session = params
+                .and_then(|p| p.session_id.as_deref())
+                .unwrap_or("nonoclaw");
             req = req.header("x-opencode-session", session);
         }
-        Ok((req.body(body), logger))
+        req
     }
 
-    /// Build + send one streaming request, returning the live response on 2xx
-    /// or a classified [`Error`] otherwise. Retried by [`Self::run_turn`].
-    /// On success, an optional raw-API logger is attached (only when
-    /// `NONOCLAW_RAW_API_LOG` is enabled) so the stream fold can capture the
-    /// raw SSE frames and final usage.
+    fn build_request(
+        &self,
+        params: &RequestParams,
+    ) -> Result<(reqwest::RequestBuilder, Option<RawApiLogger>)> {
+        let body = match self.format {
+            ApiFormat::Anthropic => serialize_body_anthropic(params)?,
+            ApiFormat::OpenAI => serialize_body_openai(params)?,
+            ApiFormat::Responses => serialize_body_responses(params)?,
+            ApiFormat::Gemini => serialize_body_gemini(params)?,
+        };
+        if self.format == ApiFormat::Anthropic {
+            dump_prompt_anthropic(params);
+        } else {
+            dump_prompt_openai(params);
+        }
+        let url = self.endpoint(&params.model, true);
+        // Write full raw context to .nonoclaw/logs/ for inspection.
+        write_prompt_log(params, &body, &url);
+        // Raw API logging is a separate, unredacted, opt-in channel.
+        let logger = RawApiLogger::create(params, &url, &body, self.format.label());
+        Ok((self.request(url, Some(params)).body(body), logger))
+    }
+
     /// Send one tiny liveness request and return the raw HTTP status plus a
     /// short provider snippet. Used by model health probes: no SSE parsing,
     /// no retry, and the original status code (401/402/404/429/…) and
     /// provider message survive to the caller.
     pub async fn probe_liveness(&self, model: &str, max_tokens: u32) -> Result<(u16, String)> {
-        let (url, body) = match self.format {
-            ApiFormat::Anthropic => (
-                endpoint_url(&self.base_url, "v1/messages"),
-                serde_json::to_string(&serde_json::json!({
-                    "model": model,
-                    "max_tokens": max_tokens,
-                    "messages": [{"role": "user", "content": "hi"}],
-                }))?,
-            ),
-            ApiFormat::OpenAI => (
-                endpoint_url(&self.base_url, "v1/chat/completions"),
-                serde_json::to_string(&serde_json::json!({
-                    "model": model,
-                    "max_tokens": max_tokens,
-                    "messages": [{"role": "user", "content": "hi"}],
-                }))?,
-            ),
-            ApiFormat::Responses => (
-                endpoint_url(&self.base_url, "v1/responses"),
-                serde_json::to_string(&serde_json::json!({
-                    "model": model,
-                    "max_output_tokens": max_tokens,
-                    "input": "hi",
-                }))?,
-            ),
-            ApiFormat::Gemini => {
-                let base = self.base_url.trim().trim_end_matches('/');
-                let url =
-                    if base.contains("streamGenerateContent") || base.contains("generateContent") {
-                        base.to_string()
-                    } else if base.ends_with("/v1") || base.ends_with("/v1beta") || base.contains("/v1/") || base.contains("/v1beta/") {
-                        format!("{}/models/{}:generateContent", base, model)
-                    } else {
-                        format!("{}/v1/models/{}:generateContent", base, model)
-                    };
-                (
-                    url,
-                    serde_json::to_string(&serde_json::json!({
-                        "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
-                        "generationConfig": {"maxOutputTokens": max_tokens},
-                    }))?,
-                )
-            }
+        let body = match self.format {
+            ApiFormat::Anthropic | ApiFormat::OpenAI => serde_json::json!({
+                "model": model,
+                "max_tokens": max_tokens,
+                "messages": [{"role": "user", "content": "hi"}],
+            }),
+            ApiFormat::Responses => serde_json::json!({
+                "model": model,
+                "max_output_tokens": max_tokens,
+                "input": "hi",
+            }),
+            ApiFormat::Gemini => serde_json::json!({
+                "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+                "generationConfig": {"maxOutputTokens": max_tokens},
+            }),
         };
-        // Reuse the canonical header set (auth per format) via build_request's
-        // rules: keep this probe aligned with real request authentication.
-        let mut req = self
-            .http
-            .post(url)
-            .header("content-type", "application/json");
-        match self.format {
-            ApiFormat::Anthropic => {
-                req = req.header("anthropic-version", ANTHROPIC_VERSION);
-                if let Some(key) = &self.api_key {
-                    req = req.header("x-api-key", key);
-                }
-                if let Some(token) = &self.auth_token {
-                    req = req.header("authorization", format!("Bearer {token}"));
-                }
-            }
-            ApiFormat::OpenAI | ApiFormat::Responses => {
-                if let Some(key) = &self.api_key {
-                    req = req.header("Authorization", format!("Bearer {key}"));
-                } else if let Some(token) = &self.auth_token {
-                    req = req.header("Authorization", format!("Bearer {token}"));
-                }
-            }
-            ApiFormat::Gemini => {
-                if let Some(key) = &self.api_key {
-                    req = req.header("x-goog-api-key", key);
-                }
-            }
-        }
-        if self.base_url.contains("opencode.ai/zen/go") || self.base_url.contains("opencode.ai/inference/go") {
-            req = req.header("x-opencode-session", "nonoclaw");
-        }
-        let resp = req
-            .body(body)
+        let resp = self
+            .request(self.endpoint(model, false), None)
+            .body(serde_json::to_string(&body)?)
             .send()
             .await
             .map_err(|e| Error::Network(e.to_string()))?;
@@ -714,11 +669,16 @@ impl Client {
         Ok((status, probe_snippet(&text)))
     }
 
+    /// Build + send one streaming request, returning the live response on 2xx
+    /// or a classified [`Error`] otherwise. Retried by [`Self::run_turn`].
+    /// On success, an optional raw-API logger is attached (only when
+    /// `NONOCLAW_RAW_API_LOG` is enabled) so the stream fold can capture the
+    /// raw SSE frames and final usage.
     async fn send_request(
         &self,
         params: &RequestParams,
     ) -> Result<(reqwest::Response, Option<RawApiLogger>)> {
-        let (mut req, logger) = self.build_request(params)?;
+        let (req, logger) = self.build_request(params)?;
         let resp = req
             .send()
             .await
@@ -786,20 +746,7 @@ impl Client {
             }
         };
 
-        let result = match self.format {
-            ApiFormat::Anthropic => {
-                fold_anthropic_stream(response.0, response.1, &mut on_event, &cancel).await
-            }
-            ApiFormat::OpenAI => {
-                fold_openai_stream(response.0, response.1, &mut on_event, &cancel).await
-            }
-            ApiFormat::Responses => {
-                fold_responses_stream(response.0, response.1, &mut on_event, &cancel).await
-            }
-            ApiFormat::Gemini => {
-                fold_gemini_stream(response.0, response.1, &mut on_event, &cancel).await
-            }
-        };
+        let result = fold_stream(self.format, response.0, response.1, &mut on_event, &cancel).await;
         if let Err(failure) = &result {
             on_event(&StreamEvent::StreamError {
                 error: failure.error.clone(),
@@ -834,8 +781,24 @@ fn message_has_cache_control(message: &Message) -> bool {
     }
 }
 
-/// Fold an Anthropic SSE response stream into a [`TurnOutput`].
-async fn fold_anthropic_stream(
+enum StreamState {
+    Anthropic(AnthropicState),
+    Json(JsonState),
+}
+
+impl StreamState {
+    fn failure(&self, error: ProviderError) -> StreamFailure {
+        match self {
+            Self::Anthropic(state) => state.failure(error),
+            Self::Json(state) => state.failure(error),
+        }
+    }
+}
+
+/// All providers use the same transport. Only the frame decoder determines when
+/// a stream is complete, as some providers leave the HTTP connection open.
+async fn fold_stream(
+    format: ApiFormat,
     response: reqwest::Response,
     raw_log: Option<RawApiLogger>,
     on_event: &mut impl FnMut(&StreamEvent),
@@ -843,9 +806,12 @@ async fn fold_anthropic_stream(
 ) -> std::result::Result<TurnOutput, StreamFailure> {
     let mut parser = SseParser::new();
     let mut stream = response.bytes_stream();
-    let mut state = AnthropicState::default();
+    let mut state = match format {
+        ApiFormat::Anthropic => StreamState::Anthropic(AnthropicState::default()),
+        _ => StreamState::Json(JsonState::default()),
+    };
 
-    loop {
+    'stream: loop {
         let chunk = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
@@ -861,21 +827,42 @@ async fn fold_anthropic_stream(
         }
         parser.feed_bytes(&bytes);
         while let Some(frame) = parser.next_frame() {
-            if let Err(error) = handle_frame(
-                &frame,
-                &mut state.message_id,
-                &mut state.model,
-                &mut state.usage,
-                &mut state.stop_reason,
-                &mut state.blocks,
-                on_event,
-            ) {
-                return Err(state.failure(ProviderError::from_core(&error, "parse_stream")));
+            // A single provider chunk can contain many SSE frames. Yield
+            // between them so the websocket cancellation handler gets a turn
+            // before a buffered thinking tail becomes tool calls. The engine
+            // checks the token immediately after this turn and will discard
+            // the tool calls while still forwarding the terminal thinking
+            // state for a clean UI transition.
+            tokio::task::yield_now().await;
+            match &mut state {
+                StreamState::Anthropic(state) => {
+                    handle_frame(
+                        &frame,
+                        &mut state.message_id,
+                        &mut state.model,
+                        &mut state.usage,
+                        &mut state.stop_reason,
+                        &mut state.blocks,
+                        on_event,
+                    )
+                    .map_err(|e| state.failure(ProviderError::from_core(&e, "parse_stream")))?;
+                }
+                StreamState::Json(state) => {
+                    if state.handle_data(format, &frame.data, on_event)? {
+                        break 'stream;
+                    }
+                }
             }
         }
     }
 
-    let result = state.finish();
+    if format == ApiFormat::Gemini {
+        on_event(&StreamEvent::MessageStop);
+    }
+    let result = match state {
+        StreamState::Anthropic(state) => state.finish(),
+        StreamState::Json(state) => Ok(state.output(Some(format))),
+    };
     if let Some(log) = &raw_log {
         let summary = match &result {
             Ok(output) => serde_json::json!({
@@ -885,10 +872,14 @@ async fn fold_anthropic_stream(
                 "stop_reason": format!("{:?}", output.stop_reason),
                 "usage": usage_json_with_base(
                     &output.usage,
-                    // Anthropic: input_tokens excludes cache read/write siblings.
-                    output.usage.input_tokens
-                        + output.usage.cache_read_input_tokens
-                        + output.usage.cache_creation_input_tokens,
+                    // Only Anthropic excludes cache reads and writes from input_tokens.
+                    if format == ApiFormat::Anthropic {
+                        output.usage.input_tokens
+                            + output.usage.cache_read_input_tokens
+                            + output.usage.cache_creation_input_tokens
+                    } else {
+                        output.usage.input_tokens
+                    },
                 ),
             }),
             Err(failure) => serde_json::json!({
@@ -896,7 +887,7 @@ async fn fold_anthropic_stream(
                 "error": format!("{:?}", failure.error.code),
             }),
         };
-        log.write_summary("anthropic", summary);
+        log.write_summary(format.label(), summary);
     }
     result
 }
@@ -1354,7 +1345,12 @@ fn serialize_body_anthropic(params: &RequestParams) -> Result<String> {
         body["tool_choice"] = serde_json::to_value(tc)?;
     }
     if let Some(thinking) = &params.thinking {
-        body["thinking"] = serde_json::to_value(thinking)?;
+        body["thinking"] = match thinking {
+            ThinkingConfig::Adaptive { .. } => serde_json::json!({"type":"adaptive"}),
+            ThinkingConfig::Enabled { budget_tokens } => {
+                serde_json::json!({"type":"enabled","budget_tokens":budget_tokens})
+            }
+        };
     }
     if let Some(effort) = &params.reasoning_effort {
         body["output_config"] = serde_json::json!({ "effort": effort });
@@ -1370,6 +1366,15 @@ fn role_str(role: nonoclaw_core::Role) -> &'static str {
         nonoclaw_core::Role::User => "user",
         nonoclaw_core::Role::Assistant => "assistant",
     }
+}
+
+fn joined_system_text(params: &RequestParams) -> String {
+    params
+        .system
+        .iter()
+        .map(|b| b.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 /// Serialize in OpenAI Chat Completions format.
@@ -1568,20 +1573,20 @@ impl OpenAiUsage {
     }
 }
 
-#[derive(Debug, Default)]
-struct OpenAiToolBuilder {
+#[derive(Debug, Clone, Default)]
+struct ToolCallBuilder {
     id: String,
     name: String,
     arguments: String,
     start_emitted: bool,
 }
 
-#[derive(Debug, Default)]
-struct OpenAiState {
+#[derive(Debug, Clone, Default)]
+struct JsonState {
     message_id: String,
     model: String,
     text: String,
-    tools: BTreeMap<usize, OpenAiToolBuilder>,
+    tools: BTreeMap<usize, ToolCallBuilder>,
     usage: Usage,
     stop_reason: Option<StopReason>,
     message_started: bool,
@@ -1591,31 +1596,51 @@ struct OpenAiState {
     thinking_active: bool,
 }
 
-impl OpenAiState {
+impl JsonState {
+    /// Returns true when the provider has sent its terminal event.
+    #[allow(clippy::result_large_err)]
+    fn handle_data(
+        &mut self,
+        format: ApiFormat,
+        data: &str,
+        on_event: &mut impl FnMut(&StreamEvent),
+    ) -> std::result::Result<bool, StreamFailure> {
+        if format != ApiFormat::Gemini && data.trim() == "[DONE]" {
+            on_event(&StreamEvent::MessageStop);
+            return Ok(true);
+        }
+        let value: serde_json::Value = serde_json::from_str(data).map_err(|error| {
+            self.failure(ProviderError::invalid_response(format!(
+                "invalid {format:?} SSE JSON: {error}"
+            )))
+        })?;
+        if let Some(error) = value.get("error") {
+            let error = if format == ApiFormat::Gemini {
+                let message = error
+                    .pointer("/message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Gemini API error");
+                let status = error
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("UNKNOWN");
+                ProviderError::invalid_response(format!("{status}: {message}"))
+            } else {
+                ProviderError::from_core(&api_error_from_body(0, data), "read_stream")
+            };
+            return Err(self.failure(error));
+        }
+        match format {
+            ApiFormat::OpenAI => handle_openai_chunk(&value, self, on_event)?,
+            ApiFormat::Responses => return handle_responses_chunk(&value, self, on_event),
+            ApiFormat::Gemini => handle_gemini_chunk(&value, self, on_event)?,
+            ApiFormat::Anthropic => unreachable!("Anthropic uses named SSE events"),
+        }
+        Ok(false)
+    }
+
     fn partial(&self) -> TurnOutput {
-        let mut content = Vec::new();
-        if !self.text.is_empty() {
-            content.push(ContentBlock::Text {
-                text: self.text.clone(),
-                cache_control: None,
-            });
-        }
-        content.extend(self.tools.values().map(|tool| {
-            ContentBlock::ToolUse {
-                id: tool.id.clone(),
-                name: tool.name.clone(),
-                input: serde_json::from_str(&tool.arguments)
-                    .unwrap_or_else(|_| serde_json::json!({"_partial_json": tool.arguments})),
-                cache_control: None,
-            }
-        }));
-        TurnOutput {
-            message_id: self.message_id.clone(),
-            model: self.model.clone(),
-            content,
-            stop_reason: self.stop_reason.clone(),
-            usage: self.usage,
-        }
+        self.clone().output(None)
     }
 
     fn failure(&self, error: ProviderError) -> StreamFailure {
@@ -1625,11 +1650,8 @@ impl OpenAiState {
         }
     }
 
-    // StreamFailure intentionally owns the partial output so callers can resume
-    // without a public contract change.
-    #[allow(clippy::result_large_err)]
-    fn finish(self) -> std::result::Result<TurnOutput, StreamFailure> {
-        let partial = self.partial();
+    /// A partial output must preserve even an empty arguments buffer for resume.
+    fn output(self, completed: Option<ApiFormat>) -> TurnOutput {
         let mut content = Vec::new();
         if !self.text.is_empty() {
             content.push(ContentBlock::Text {
@@ -1638,14 +1660,13 @@ impl OpenAiState {
             });
         }
         for tool in self.tools.into_values() {
-            let input = if tool.arguments.is_empty() {
+            let input = if completed.is_some() && tool.arguments.is_empty() {
                 serde_json::json!({})
             } else {
-                // A truncated stream can leave partial JSON arguments. Degrade
-                // to a `_partial_json` passthrough (matching `partial()`)
-                // instead of failing the whole turn.
-                serde_json::from_str(&tool.arguments)
-                    .unwrap_or_else(|_| serde_json::json!({"_partial_json": tool.arguments}))
+                serde_json::from_str(&tool.arguments).unwrap_or_else(|_| match completed {
+                    Some(ApiFormat::Gemini) => serde_json::json!({"_gemini_raw": tool.arguments}),
+                    _ => serde_json::json!({"_partial_json": tool.arguments}),
+                })
             };
             content.push(ContentBlock::ToolUse {
                 id: tool.id,
@@ -1654,88 +1675,20 @@ impl OpenAiState {
                 cache_control: None,
             });
         }
-        Ok(TurnOutput { content, ..partial })
-    }
-}
-
-async fn fold_openai_stream(
-    response: reqwest::Response,
-    raw_log: Option<RawApiLogger>,
-    on_event: &mut impl FnMut(&StreamEvent),
-    cancel: &CancellationToken,
-) -> std::result::Result<TurnOutput, StreamFailure> {
-    let mut parser = SseParser::new();
-    let mut stream = response.bytes_stream();
-    let mut state = OpenAiState::default();
-    // `data: [DONE]` is the OpenAI SSE terminal sentinel. Stop reading as soon
-    // as we see it instead of waiting for the connection to close — many
-    // OpenAI-compatible proxies (e.g. keep-alive gateways) leave the socket
-    // open after `[DONE]`, which would otherwise hang the turn until timeout.
-    let mut done = false;
-
-    loop {
-        let chunk = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(state.failure(ProviderError::cancelled())),
-            chunk = stream.next() => chunk,
-        };
-        let Some(chunk) = chunk else { break };
-        let bytes =
-            chunk.map_err(|error| state.failure(ProviderError::stream(error.to_string(), true)))?;
-        if let Some(log) = &raw_log {
-            log.append_frame(&bytes);
-        }
-        parser.feed_bytes(&bytes);
-        while let Some(frame) = parser.next_frame() {
-            if frame.data.trim() == "[DONE]" {
-                on_event(&StreamEvent::MessageStop);
-                done = true;
-                break;
-            }
-            let value: serde_json::Value = serde_json::from_str(&frame.data).map_err(|error| {
-                state.failure(ProviderError::invalid_response(format!(
-                    "invalid OpenAI SSE JSON: {error}"
-                )))
-            })?;
-            if value.get("error").is_some() {
-                let error = api_error_from_body(0, &frame.data);
-                return Err(state.failure(ProviderError::from_core(&error, "read_stream")));
-            }
-            handle_openai_chunk(&value, &mut state, on_event)?;
-        }
-        if done {
-            break;
+        TurnOutput {
+            message_id: self.message_id,
+            model: self.model,
+            content,
+            stop_reason: self.stop_reason,
+            usage: self.usage,
         }
     }
-
-    let result = state.finish();
-    if let Some(log) = &raw_log {
-        let summary = match &result {
-            Ok(output) => serde_json::json!({
-                "outcome": "ok",
-                "message_id": output.message_id,
-                "model": output.model,
-                "stop_reason": format!("{:?}", output.stop_reason),
-                "usage": usage_json_with_base(
-                    &output.usage,
-                    // OpenAI/DeepSeek: prompt_tokens already includes cached tokens.
-                    output.usage.input_tokens,
-                ),
-            }),
-            Err(failure) => serde_json::json!({
-                "outcome": "error",
-                "error": format!("{:?}", failure.error.code),
-            }),
-        };
-        log.write_summary("openai", summary);
-    }
-    result
 }
 
 #[allow(clippy::result_large_err)]
 fn handle_openai_chunk(
     value: &serde_json::Value,
-    state: &mut OpenAiState,
+    state: &mut JsonState,
     on_event: &mut impl FnMut(&StreamEvent),
 ) -> std::result::Result<(), StreamFailure> {
     if let Some(id) = value.get("id").and_then(|value| value.as_str()) {
@@ -1998,12 +1951,7 @@ fn serialize_body_responses(params: &RequestParams) -> Result<String> {
         })
         .collect();
 
-    let system_text: String = params
-        .system
-        .iter()
-        .map(|b| b.text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n\n");
+    let system_text = joined_system_text(params);
 
     let mut body = serde_json::json!({
         "model": params.model,
@@ -2056,88 +2004,12 @@ fn serialize_body_responses(params: &RequestParams) -> Result<String> {
     Ok(serde_json::to_string(&body)?)
 }
 
-#[derive(Debug, Default)]
-struct ResponsesState {
-    message_id: String,
-    model: String,
-    text: String,
-    tools: BTreeMap<usize, OpenAiToolBuilder>,
-    usage: Usage,
-    stop_reason: Option<StopReason>,
-    message_started: bool,
-}
-
-impl ResponsesState {
-    fn partial(&self) -> TurnOutput {
-        let mut content = Vec::new();
-        if !self.text.is_empty() {
-            content.push(ContentBlock::Text {
-                text: self.text.clone(),
-                cache_control: None,
-            });
-        }
-        content.extend(self.tools.values().map(|tool| {
-            ContentBlock::ToolUse {
-                id: tool.id.clone(),
-                name: tool.name.clone(),
-                input: serde_json::from_str(&tool.arguments)
-                    .unwrap_or_else(|_| serde_json::json!({"_partial_json": tool.arguments})),
-                cache_control: None,
-            }
-        }));
-        TurnOutput {
-            message_id: self.message_id.clone(),
-            model: self.model.clone(),
-            content,
-            stop_reason: self.stop_reason.clone(),
-            usage: self.usage,
-        }
-    }
-
-    fn failure(&self, error: ProviderError) -> StreamFailure {
-        StreamFailure {
-            error,
-            partial: self.partial(),
-        }
-    }
-
-    #[allow(clippy::result_large_err)]
-    fn finish(self) -> std::result::Result<TurnOutput, StreamFailure> {
-        let partial = self.partial();
-        let mut content = Vec::new();
-        if !self.text.is_empty() {
-            content.push(ContentBlock::Text {
-                text: self.text,
-                cache_control: None,
-            });
-        }
-        for tool in self.tools.into_values() {
-            let input = if tool.arguments.is_empty() {
-                serde_json::json!({})
-            } else {
-                // A truncated stream can leave partial JSON arguments. Degrade
-                // to a `_partial_json` passthrough (matching `partial()`)
-                // instead of failing the whole turn.
-                serde_json::from_str(&tool.arguments)
-                    .unwrap_or_else(|_| serde_json::json!({"_partial_json": tool.arguments}))
-            };
-            content.push(ContentBlock::ToolUse {
-                id: tool.id,
-                name: tool.name,
-                input,
-                cache_control: None,
-            });
-        }
-        Ok(TurnOutput { content, ..partial })
-    }
-}
-
 #[allow(clippy::result_large_err)]
 fn handle_responses_chunk(
     value: &serde_json::Value,
-    state: &mut ResponsesState,
+    state: &mut JsonState,
     on_event: &mut impl FnMut(&StreamEvent),
-) -> std::result::Result<(), StreamFailure> {
+) -> std::result::Result<bool, StreamFailure> {
     let event_type = value.get("type").and_then(|v| v.as_str()).unwrap_or("");
     match event_type {
         "response.created" | "response.in_progress" => {
@@ -2259,83 +2131,11 @@ fn handle_responses_chunk(
                 usage: UsagePart::default(),
             });
             on_event(&StreamEvent::MessageStop);
+            return Ok(true);
         }
         _ => {}
     }
-    Ok(())
-}
-
-async fn fold_responses_stream(
-    response: reqwest::Response,
-    raw_log: Option<RawApiLogger>,
-    on_event: &mut impl FnMut(&StreamEvent),
-    cancel: &CancellationToken,
-) -> std::result::Result<TurnOutput, StreamFailure> {
-    let mut parser = SseParser::new();
-    let mut stream = response.bytes_stream();
-    let mut state = ResponsesState::default();
-    let mut done = false;
-
-    loop {
-        let chunk = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(state.failure(ProviderError::cancelled())),
-            chunk = stream.next() => chunk,
-        };
-        let Some(chunk) = chunk else { break };
-        let bytes =
-            chunk.map_err(|error| state.failure(ProviderError::stream(error.to_string(), true)))?;
-        if let Some(log) = &raw_log {
-            log.append_frame(&bytes);
-        }
-        parser.feed_bytes(&bytes);
-        while let Some(frame) = parser.next_frame() {
-            if frame.data.trim() == "[DONE]" {
-                on_event(&StreamEvent::MessageStop);
-                done = true;
-                break;
-            }
-            let value: serde_json::Value = serde_json::from_str(&frame.data).map_err(|error| {
-                state.failure(ProviderError::invalid_response(format!(
-                    "invalid Responses SSE JSON: {error}"
-                )))
-            })?;
-            if value.get("error").is_some() {
-                let error = api_error_from_body(0, &frame.data);
-                return Err(state.failure(ProviderError::from_core(&error, "read_stream")));
-            }
-            handle_responses_chunk(&value, &mut state, on_event)?;
-            if matches!(
-                value.get("type").and_then(|v| v.as_str()),
-                Some("response.completed") | Some("response.failed") | Some("response.incomplete")
-            ) {
-                done = true;
-                break;
-            }
-        }
-        if done {
-            break;
-        }
-    }
-
-    let result = state.finish();
-    if let Some(log) = &raw_log {
-        let summary = match &result {
-            Ok(output) => serde_json::json!({
-                "outcome": "ok",
-                "message_id": output.message_id,
-                "model": output.model,
-                "stop_reason": format!("{:?}", output.stop_reason),
-                "usage": usage_json_with_base(&output.usage, output.usage.input_tokens),
-            }),
-            Err(failure) => serde_json::json!({
-                "outcome": "error",
-                "error": format!("{:?}", failure.error.code),
-            }),
-        };
-        log.write_summary("responses", summary);
-    }
-    result
+    Ok(false)
 }
 
 // ── Google Gemini native API (`streamGenerateContent`) ──────────────────────
@@ -2445,12 +2245,7 @@ fn serialize_body_gemini(params: &RequestParams) -> Result<String> {
             "maxOutputTokens": params.max_tokens,
         },
     });
-    let system_text: String = params
-        .system
-        .iter()
-        .map(|b| b.text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n\n");
+    let system_text = joined_system_text(params);
     if !system_text.is_empty() {
         body["systemInstruction"] = serde_json::json!({"parts": [{"text": system_text}]});
     }
@@ -2500,86 +2295,10 @@ fn serialize_body_gemini(params: &RequestParams) -> Result<String> {
     Ok(serde_json::to_string(&body)?)
 }
 
-#[derive(Debug, Default)]
-struct GeminiState {
-    message_id: String,
-    model: String,
-    text: String,
-    tools: BTreeMap<usize, OpenAiToolBuilder>,
-    tool_call_counter: usize,
-    usage: Usage,
-    stop_reason: Option<StopReason>,
-    message_started: bool,
-}
-
-impl GeminiState {
-    fn partial(&self) -> TurnOutput {
-        let mut content = Vec::new();
-        if !self.text.is_empty() {
-            content.push(ContentBlock::Text {
-                text: self.text.clone(),
-                cache_control: None,
-            });
-        }
-        content.extend(self.tools.values().map(|tool| {
-            ContentBlock::ToolUse {
-                id: tool.id.clone(),
-                name: tool.name.clone(),
-                input: serde_json::from_str(&tool.arguments)
-                    .unwrap_or_else(|_| serde_json::json!({"_partial_json": tool.arguments})),
-                cache_control: None,
-            }
-        }));
-        TurnOutput {
-            message_id: self.message_id.clone(),
-            model: self.model.clone(),
-            content,
-            stop_reason: self.stop_reason.clone(),
-            usage: self.usage,
-        }
-    }
-
-    fn failure(&self, error: ProviderError) -> StreamFailure {
-        StreamFailure {
-            error,
-            partial: self.partial(),
-        }
-    }
-
-    #[allow(clippy::result_large_err)]
-    fn finish(self) -> std::result::Result<TurnOutput, StreamFailure> {
-        let partial = self.partial();
-        let mut content = Vec::new();
-        if !self.text.is_empty() {
-            content.push(ContentBlock::Text {
-                text: self.text,
-                cache_control: None,
-            });
-        }
-        for tool in self.tools.into_values() {
-            // Gemini function calls arrive whole (no incremental deltas), so
-            // the stored arguments are the direct JSON serialization.
-            let input = if tool.arguments.is_empty() {
-                serde_json::json!({})
-            } else {
-                serde_json::from_str(&tool.arguments)
-                    .unwrap_or_else(|_| serde_json::json!({"_gemini_raw": tool.arguments}))
-            };
-            content.push(ContentBlock::ToolUse {
-                id: tool.id,
-                name: tool.name,
-                input,
-                cache_control: None,
-            });
-        }
-        Ok(TurnOutput { content, ..partial })
-    }
-}
-
 #[allow(clippy::result_large_err)]
 fn handle_gemini_chunk(
     value: &serde_json::Value,
-    state: &mut GeminiState,
+    state: &mut JsonState,
     on_event: &mut impl FnMut(&StreamEvent),
 ) -> std::result::Result<(), StreamFailure> {
     if !state.message_started {
@@ -2664,13 +2383,12 @@ fn handle_gemini_chunk(
                     .get("name")
                     .and_then(|v| v.as_str())
                     .unwrap_or("unknown");
-                let id = format!("call_{}_{}", uuid_timestamp(), state.tool_call_counter);
-                state.tool_call_counter += 1;
+                let index = state.tools.len();
+                let id = format!("call_{}_{index}", uuid_timestamp());
                 let args = call
                     .get("args")
                     .cloned()
                     .unwrap_or_else(|| serde_json::json!({}));
-                let index = state.tools.len();
                 let tool = state.tools.entry(index).or_default();
                 tool.id = id.clone();
                 tool.name = name.to_string();
@@ -2696,73 +2414,6 @@ fn uuid_timestamp() -> u128 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or_default()
-}
-
-async fn fold_gemini_stream(
-    response: reqwest::Response,
-    raw_log: Option<RawApiLogger>,
-    on_event: &mut impl FnMut(&StreamEvent),
-    cancel: &CancellationToken,
-) -> std::result::Result<TurnOutput, StreamFailure> {
-    let mut parser = SseParser::new();
-    let mut stream = response.bytes_stream();
-    let mut state = GeminiState::default();
-
-    loop {
-        let chunk = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(state.failure(ProviderError::cancelled())),
-            chunk = stream.next() => chunk,
-        };
-        let Some(chunk) = chunk else { break };
-        let bytes =
-            chunk.map_err(|error| state.failure(ProviderError::stream(error.to_string(), true)))?;
-        if let Some(log) = &raw_log {
-            log.append_frame(&bytes);
-        }
-        parser.feed_bytes(&bytes);
-        while let Some(frame) = parser.next_frame() {
-            let value: serde_json::Value = serde_json::from_str(&frame.data).map_err(|error| {
-                state.failure(ProviderError::invalid_response(format!(
-                    "invalid Gemini SSE JSON: {error}"
-                )))
-            })?;
-            if let Some(error) = value.get("error") {
-                let message = error
-                    .pointer("/message")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Gemini API error");
-                let status = error
-                    .get("status")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("UNKNOWN");
-                return Err(state.failure(ProviderError::invalid_response(format!(
-                    "{status}: {message}"
-                ))));
-            }
-            handle_gemini_chunk(&value, &mut state, on_event)?;
-        }
-    }
-    on_event(&StreamEvent::MessageStop);
-
-    let result = state.finish();
-    if let Some(log) = &raw_log {
-        let summary = match &result {
-            Ok(output) => serde_json::json!({
-                "outcome": "ok",
-                "message_id": output.message_id,
-                "model": output.model,
-                "stop_reason": format!("{:?}", output.stop_reason),
-                "usage": usage_json_with_base(&output.usage, output.usage.input_tokens),
-            }),
-            Err(failure) => serde_json::json!({
-                "outcome": "error",
-                "error": format!("{:?}", failure.error.code),
-            }),
-        };
-        log.write_summary("gemini", summary);
-    }
-    result
 }
 
 /// Prompt diagnostics are opt-in and contain structure/size metadata only.
@@ -2828,10 +2479,10 @@ impl RawApiLogger {
         if std::fs::create_dir_all(&dir).is_err() {
             return None;
         }
-        // Gate ④ (retention): raw payloads are secrets; prune once per
-        // process so old files do not accumulate forever.
-        static PRUNE: std::sync::Once = std::sync::Once::new();
-        PRUNE.call_once(|| prune_raw_api_logs(&dir));
+        // Gate ④ (retention): raw payloads are secrets. Prune on every new
+        // request so a long-running desktop process cannot outlive the
+        // retention window without cleanup.
+        prune_raw_api_logs(&dir);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -3074,7 +2725,37 @@ fn redacted_prompt_metadata(params: &RequestParams) -> serde_json::Value {
 
 // ── Prompt dump (structured logging) ────────────────────────────────────────
 
-fn dump_prompt_anthropic(params: &RequestParams, _body: &str) {
+fn message_chars(params: &RequestParams) -> usize {
+    params
+        .messages
+        .iter()
+        .map(|m| match &m.content {
+            nonoclaw_core::MessageContent::Text(s) => s.chars().count(),
+            nonoclaw_core::MessageContent::Blocks(bs) => bs
+                .iter()
+                .map(|b| match b {
+                    nonoclaw_core::ContentBlock::Text { text, .. } => text.chars().count(),
+                    nonoclaw_core::ContentBlock::Image { .. } => 1200,
+                    _ => 200,
+                })
+                .sum(),
+        })
+        .sum()
+}
+
+fn message_roles(params: &RequestParams) -> String {
+    params
+        .messages
+        .iter()
+        .map(|m| match m.role {
+            nonoclaw_core::Role::User => "U",
+            nonoclaw_core::Role::Assistant => "A",
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn dump_prompt_anthropic(params: &RequestParams) {
     let sep = "═".repeat(72);
     let thin = "─".repeat(72);
 
@@ -3090,7 +2771,6 @@ fn dump_prompt_anthropic(params: &RequestParams, _body: &str) {
         };
         let chars = b.text.chars().count();
         sys_chars += chars;
-        let _preview = b.text.lines().take(8).collect::<Vec<_>>().join("\n");
         if i == 0 {
             block1 = format!("  {label:36} {chars:>6} chars");
         } else {
@@ -3107,21 +2787,7 @@ fn dump_prompt_anthropic(params: &RequestParams, _body: &str) {
     let tool_names: Vec<&str> = params.tools.iter().map(|t| t.name.as_str()).collect();
 
     // ── Messages ──
-    let msg_chars: usize = params
-        .messages
-        .iter()
-        .map(|m| match &m.content {
-            nonoclaw_core::MessageContent::Text(s) => s.chars().count(),
-            nonoclaw_core::MessageContent::Blocks(bs) => bs
-                .iter()
-                .map(|b| match b {
-                    nonoclaw_core::ContentBlock::Text { text, .. } => text.chars().count(),
-                    nonoclaw_core::ContentBlock::Image { .. } => 1200,
-                    _ => 200,
-                })
-                .sum(),
-        })
-        .sum();
+    let msg_chars = message_chars(params);
     let est_tokens = (sys_chars + tools_chars + msg_chars) / 4 + params.messages.len() * 4;
     let trace = params.trace_label.as_deref().unwrap_or("?");
 
@@ -3152,19 +2818,11 @@ fn dump_prompt_anthropic(params: &RequestParams, _body: &str) {
         t_chars = tools_chars,
         t_names = tool_names.join(", "),
         m_chars = msg_chars,
-        roles = params
-            .messages
-            .iter()
-            .map(|m| match m.role {
-                nonoclaw_core::Role::User => "U",
-                nonoclaw_core::Role::Assistant => "A",
-            })
-            .collect::<Vec<_>>()
-            .join(" "),
+        roles = message_roles(params),
     );
 }
 
-fn dump_prompt_openai(params: &RequestParams, _body: &str) {
+fn dump_prompt_openai(params: &RequestParams) {
     let sep = "═".repeat(72);
     let thin = "─".repeat(72);
 
@@ -3191,21 +2849,7 @@ fn dump_prompt_openai(params: &RequestParams, _body: &str) {
         })
         .collect();
 
-    let msg_chars: usize = params
-        .messages
-        .iter()
-        .map(|m| match &m.content {
-            nonoclaw_core::MessageContent::Text(s) => s.chars().count(),
-            nonoclaw_core::MessageContent::Blocks(bs) => bs
-                .iter()
-                .map(|b| match b {
-                    nonoclaw_core::ContentBlock::Text { text, .. } => text.chars().count(),
-                    nonoclaw_core::ContentBlock::Image { .. } => 1200,
-                    _ => 200,
-                })
-                .sum(),
-        })
-        .sum();
+    let msg_chars = message_chars(params);
     let est_tokens = (sys_chars + msg_chars) / 4 + params.messages.len() * 4;
 
     let img_count: usize = params
@@ -3246,15 +2890,7 @@ fn dump_prompt_openai(params: &RequestParams, _body: &str) {
         m_chars = msg_chars,
         img = img_count,
         est = est_tokens,
-        roles = params
-            .messages
-            .iter()
-            .map(|m| match m.role {
-                nonoclaw_core::Role::User => "U",
-                nonoclaw_core::Role::Assistant => "A",
-            })
-            .collect::<Vec<_>>()
-            .join(" "),
+        roles = message_roles(params),
     );
 }
 
@@ -3357,6 +2993,7 @@ fn api_error_from_body(status: u16, text: &str) -> Error {
 /// this lock.
 static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::sse::SseFrame;
@@ -3432,7 +3069,7 @@ mod tests {
         );
 
         // Stream folding: created → text delta → function call → completed.
-        let mut state = ResponsesState::default();
+        let mut state = JsonState::default();
         let mut events: Vec<StreamEvent> = Vec::new();
         let frames = [
             r#"{"type":"response.created","response":{"id":"resp_1","model":"gpt-5.6-sol"}}"#,
@@ -3445,7 +3082,7 @@ mod tests {
             let value: serde_json::Value = serde_json::from_str(frame).unwrap();
             handle_responses_chunk(&value, &mut state, &mut |e| events.push(e.clone())).unwrap();
         }
-        let output = state.finish().unwrap();
+        let output = state.output(Some(ApiFormat::Responses));
         assert_eq!(output.message_id, "resp_1");
         assert_eq!(output.usage.input_tokens, 10);
         assert_eq!(output.usage.cache_read_input_tokens, 4);
@@ -3534,7 +3171,7 @@ mod tests {
         );
 
         // Stream folding: text + functionCall + finishReason.
-        let mut state = GeminiState::default();
+        let mut state = JsonState::default();
         let mut events: Vec<StreamEvent> = Vec::new();
         let chunk = serde_json::json!({
             "candidates": [{
@@ -3547,7 +3184,7 @@ mod tests {
             "usageMetadata": {"promptTokenCount": 7, "candidatesTokenCount": 3}
         });
         handle_gemini_chunk(&chunk, &mut state, &mut |e| events.push(e.clone())).unwrap();
-        let output = state.finish().unwrap();
+        let output = state.output(Some(ApiFormat::Gemini));
         assert_eq!(output.usage.input_tokens, 7);
         assert_eq!(output.usage.output_tokens, 3);
         match &output.content[0] {
@@ -3647,7 +3284,11 @@ mod tests {
         let b = base.trim().trim_end_matches('/');
         let url = if b.contains("streamGenerateContent") {
             b.to_string()
-        } else if b.ends_with("/v1") || b.ends_with("/v1beta") || b.contains("/v1/") || b.contains("/v1beta/") {
+        } else if b.ends_with("/v1")
+            || b.ends_with("/v1beta")
+            || b.contains("/v1/")
+            || b.contains("/v1beta/")
+        {
             format!("{b}/models/gemini-4-argon:streamGenerateContent")
         } else {
             format!("{b}/v1/models/gemini-4-argon:streamGenerateContent")
@@ -3657,7 +3298,11 @@ mod tests {
         // One-shot shape (probe path).
         let url = if b.contains("streamGenerateContent") || b.contains("generateContent") {
             b.to_string()
-        } else if b.ends_with("/v1") || b.ends_with("/v1beta") || b.contains("/v1/") || b.contains("/v1beta/") {
+        } else if b.ends_with("/v1")
+            || b.ends_with("/v1beta")
+            || b.contains("/v1/")
+            || b.contains("/v1beta/")
+        {
             format!("{b}/models/gemini-4-argon:generateContent")
         } else {
             format!("{b}/v1/models/gemini-4-argon:generateContent")
@@ -3839,6 +3484,26 @@ mod tests {
     }
 
     #[test]
+    fn anthropic_thinking_has_a_protocol_type() {
+        let mut params = fixture_params();
+        for (thinking, expected) in [
+            (
+                ThinkingConfig::adaptive(),
+                serde_json::json!({"type":"adaptive"}),
+            ),
+            (
+                ThinkingConfig::enabled(4096),
+                serde_json::json!({"type":"enabled","budget_tokens":4096}),
+            ),
+        ] {
+            params.thinking = Some(thinking);
+            let body: serde_json::Value =
+                serde_json::from_str(&serialize_body_anthropic(&params).unwrap()).unwrap();
+            assert_eq!(body["thinking"], expected);
+        }
+    }
+
+    #[test]
     fn anthropic_breakpoint_cap_drops_oldest_system_markers_first() {
         // Engine worst case: 3 system breakpoints + 1 tool breakpoint + 1
         // rolling message breakpoint = 5 > the provider cap of 4. The cap
@@ -3937,7 +3602,7 @@ mod tests {
             r#"{"id":"1","model":"x-preview-f-free","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":"}}]}}]}"#,
             // stream cut here — arguments JSON is incomplete
         ];
-        let mut state = OpenAiState::default();
+        let mut state = JsonState::default();
         let mut events = Vec::new();
         for frame in frames {
             let value: serde_json::Value = serde_json::from_str(frame).unwrap();
@@ -3949,7 +3614,7 @@ mod tests {
             StreamEvent::ThinkingDelta { thinking } if thinking == "The user asks"
         )));
         // finish() no longer fails on truncated arguments
-        let output = state.finish().unwrap();
+        let output = state.output(Some(ApiFormat::OpenAI));
         assert!(matches!(
             &output.content[0],
             ContentBlock::Text { text, .. } if text == "北京晴"
@@ -3968,7 +3633,7 @@ mod tests {
     fn openai_fixture_streams_text_incremental_tool_arguments_and_usage() {
         let mut parser = SseParser::new();
         parser.feed_str(include_str!("../tests/fixtures/openai_stream.sse"));
-        let mut state = OpenAiState::default();
+        let mut state = JsonState::default();
         let mut events = Vec::new();
         while let Some(frame) = parser.next_frame() {
             if frame.data.trim() != "[DONE]" {
@@ -3977,7 +3642,7 @@ mod tests {
                     .unwrap();
             }
         }
-        let output = state.finish().unwrap();
+        let output = state.output(Some(ApiFormat::OpenAI));
         assert_eq!(output.model, "gpt-fixture");
         assert_eq!(output.stop_reason, Some(StopReason::ToolUse));
         assert_eq!(output.usage.input_tokens, 12);
@@ -4014,7 +3679,7 @@ mod tests {
                 "delta": { "role": "assistant", "content": "" }
             }]
         });
-        let mut state = OpenAiState::default();
+        let mut state = JsonState::default();
         let mut events = Vec::new();
         let result = handle_openai_chunk(&frame, &mut state, &mut |e| events.push(e.clone()));
         let failure = result.expect_err("network_error must fail the stream");
@@ -4057,7 +3722,7 @@ mod tests {
         // names. DeepSeek "Context Caching on Disk": prompt_cache_hit_tokens /
         // prompt_cache_miss_tokens at the `usage` level (siblings of
         // prompt_tokens_details), where hit + miss == prompt_tokens.
-        let mut state = OpenAiState::default();
+        let mut state = JsonState::default();
         let mut events = Vec::new();
         let frame = r#"{"id":"x","model":"deepseek-chat","usage":{"prompt_tokens":100,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":0},"prompt_cache_hit_tokens":60,"prompt_cache_miss_tokens":40},"choices":[]}"#;
         let value: serde_json::Value = serde_json::from_str(frame).unwrap();
@@ -4066,7 +3731,7 @@ mod tests {
         assert_eq!(state.usage.input_tokens, 100);
 
         // Standard OpenAI / vLLM name for the same quantity.
-        let mut state2 = OpenAiState::default();
+        let mut state2 = JsonState::default();
         let frame2 = r#"{"id":"y","model":"gpt-4o","usage":{"prompt_tokens":100,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":70}},"choices":[]}"#;
         let value2: serde_json::Value = serde_json::from_str(frame2).unwrap();
         handle_openai_chunk(&value2, &mut state2, &mut |_| {}).unwrap();
@@ -4489,6 +4154,36 @@ mod tests {
         (format!("http://{address}"), task)
     }
 
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn terminal_frames_stop_before_invalid_data_on_an_open_connection() {
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        for (format, body) in [
+            (ApiFormat::OpenAI, "data: [DONE]\n\ndata: invalid\n\n"),
+            (
+                ApiFormat::Responses,
+                "data: {\"type\":\"response.completed\",\"response\":{}}\n\ndata: invalid\n\n",
+            ),
+        ] {
+            let (url, server) = spawn_chunked_fixture(body, false).await;
+            let client = Client::new(Some("fixture-key".into()), None, url)
+                .unwrap()
+                .with_format(format);
+            let mut stops = 0;
+            client
+                .run_turn(&fixture_params(), |event| {
+                    if matches!(event, StreamEvent::MessageStop) {
+                        stops += 1;
+                    }
+                })
+                .await
+                .unwrap();
+            server.abort();
+            assert_eq!(stops, 1);
+        }
+    }
+
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn pre_stream_retry_is_bounded_and_emits_trace_event() {
         let _env_guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -4547,6 +4242,7 @@ mod tests {
         )));
     }
 
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn cancellation_preserves_received_partial_content() {
         let _env_guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -4577,6 +4273,7 @@ mod tests {
         ));
     }
 
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn mid_stream_transport_failure_returns_structured_partial_output() {
         let _env_guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());

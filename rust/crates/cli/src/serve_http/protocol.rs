@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::project_info::ProjectInfo;
+use nonoclaw_tools::vm::project::ProjectMode;
 
 pub(super) type Tx = std::sync::Arc<Mutex<futures::stream::SplitSink<WebSocket, WsMessage>>>;
 pub(super) const WS_PROTOCOL_VERSION: u16 = nonoclaw_core::EVENT_PROTOCOL_VERSION;
@@ -34,6 +35,7 @@ pub(super) enum ClientMsg {
         /// selected model's `reasoningEfforts` (validated in `resolve_run`).
         #[serde(default)]
         reasoning_effort: Option<String>,
+        harness_mode: Option<nonoclaw_engine::settings::HarnessMode>,
         #[serde(default)]
         max_turns: Option<u32>,
         #[serde(default)]
@@ -60,16 +62,45 @@ pub(super) enum ClientMsg {
         answer: Option<String>,
     },
     FileTree,
+    FileTreeExpand {
+        path: String,
+    },
+    ToolSchema {
+        name: String,
+    },
     OpenFile {
         path: String,
         #[serde(default)]
         force_code: bool,
     },
+    SddAction {
+        cwd: String,
+        request_id: u32,
+        #[serde(default)]
+        after_run: bool,
+        action: nonoclaw_tools::vm::sdd::Action,
+    },
+    GitAction {
+        cwd: String,
+        #[serde(default)]
+        request_id: Option<String>,
+        #[serde(default)]
+        retry_key: Option<String>,
+        action: nonoclaw_tools::vm::git_action::Action,
+    },
+    GitRefresh,
     ProjectInfoRefresh,
     /// Probe every conversation model with a minimal liveness request
     /// (tiny max_tokens, one-word prompt). Results arrive as one
     /// `models_health` server message.
     ModelsHealthCheck,
+    /// Query configured provider balances on demand. The result is cached
+    /// briefly by the project service so repeated clicks do not fan out to
+    /// every provider again.
+    ProviderBalanceCheck {
+        #[serde(default)]
+        force: bool,
+    },
     GitShow {
         sha: String,
     },
@@ -102,9 +133,27 @@ pub(super) enum ClientMsg {
         /// refuses the switch while any session holds a run lease.
         #[serde(default)]
         force: bool,
+        #[serde(default)]
+        force_sync: bool,
     },
     /// List every project in the server-side project registry.
     ListProjects,
+    MigrateWorkspace {
+        cwd: String,
+        action: nonoclaw_tools::vm::workspace_migration::MigrationAction,
+    },
+    CreateProject {
+        #[serde(default)]
+        mode: ProjectMode,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        path: String,
+        #[serde(default)]
+        source: String,
+        #[serde(default)]
+        branch: String,
+    },
     /// Register a project directory in the registry. The path is canonicalized
     /// and must exist and be a directory. Idempotent by canonical path.
     AddProject {
@@ -114,6 +163,20 @@ pub(super) enum ClientMsg {
     /// nothing on disk is touched. Removal of the active project is refused.
     RemoveProject {
         path: String,
+    },
+    /// Request the authoritative operation page for the active project.
+    OperationHistory {
+        #[serde(default)]
+        session_id: Option<String>,
+        /// Stable cursor returned by the previous page. The old offset field
+        /// is accepted for one release for older clients, but new clients use
+        /// the cursor so inserts cannot shift the next page.
+        #[serde(default)]
+        cursor: Option<String>,
+        #[serde(default)]
+        offset: Option<usize>,
+        #[serde(default = "default_operation_page_size")]
+        limit: usize,
     },
 }
 
@@ -145,6 +208,7 @@ pub(super) struct UploadResponse {
 
 #[derive(Debug, Serialize, Clone)]
 pub(super) struct ModelInfo {
+    pub default: bool,
     pub name: String,
     pub label: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -170,9 +234,26 @@ pub(super) struct SessionInfoWire {
 }
 
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum SyncStatus {
+    Syncing,
+    Failed,
+    Completed,
+}
+
+#[derive(Debug, Clone, Serialize)]
 #[allow(clippy::large_enum_variant)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum ServerMsg {
+    RunAttached {
+        session_id: String,
+        run_id: String,
+        prompt: Option<String>,
+        truncated: bool,
+    },
+    PromptResolved {
+        request_id: String,
+    },
     Event {
         #[serde(flatten)]
         envelope: EventEnvelope,
@@ -234,6 +315,8 @@ pub(super) enum ServerMsg {
         #[serde(skip_serializing_if = "Option::is_none")]
         auth_token: Option<String>,
         available_models: Vec<ModelInfo>,
+        harness_mode: String,
+        project_root: String,
         /// Whether the browser-side sanitizer should redact sensitive keys in
         /// tool inputs/results. Mirrors the `localHistoryRedaction` setting so
         /// the frontend layer can be bypassed when the user opted out.
@@ -249,6 +332,10 @@ pub(super) enum ServerMsg {
         revision: u64,
         timestamp_ms: u64,
         messages: Vec<serde_json::Value>,
+        /// Original transcript for browser display only. It is never used by
+        /// the engine as the next model prompt.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        display_messages: Vec<serde_json::Value>,
         /// Cumulative token usage from all completed runs in this session
         /// (input_tokens, output_tokens, cache tokens). Used by the frontend
         /// to restore the right-rail in/out display across page refreshes.
@@ -282,6 +369,22 @@ pub(super) enum ServerMsg {
         root: String,
         entries: Vec<FileEntry>,
     },
+    FileTreeExpanded {
+        root: String,
+        path: String,
+        entries: Vec<FileEntry>,
+    },
+    ToolSchema {
+        name: String,
+        input_schema: serde_json::Value,
+    },
+    /// Lightweight project identity sent before the slower file-tree and
+    /// Insight probes complete. The browser can render the project shell and
+    /// loading state immediately while the full snapshot arrives later.
+    WorkspaceReady {
+        root: String,
+        model: String,
+    },
     SessionPrompts {
         session_id: String,
         prompts: Vec<SessionRunPrompt>,
@@ -292,6 +395,21 @@ pub(super) enum ServerMsg {
     SystemProbe {
         system: nonoclaw_engine::RuntimeProbeReport,
     },
+    SddResult {
+        cwd: String,
+        request_id: u32,
+        view: Option<nonoclaw_tools::vm::sdd::View>,
+        error: Option<String>,
+    },
+    GitResult {
+        cwd: String,
+        #[serde(flatten)]
+        result: nonoclaw_tools::vm::git_action::Outcome,
+    },
+    GitStatus {
+        cwd: String,
+        git: nonoclaw_tools::vm::git::Snapshot,
+    },
     GitShow {
         sha: String,
         output: String,
@@ -301,16 +419,66 @@ pub(super) enum ServerMsg {
     ModelsHealth {
         results: Vec<ModelHealthEntry>,
     },
+    /// Result of an explicit provider balance lookup. Balances are omitted
+    /// from the initial project snapshot so a slow provider cannot delay the
+    /// first screen.
+    ProviderBalances {
+        balances: Vec<nonoclaw_engine::ProviderBalance>,
+        fetched_at_ms: u64,
+    },
+    ProjectSync {
+        path: String,
+        status: SyncStatus,
+    },
+    /// Only the requesting socket may confirm cancellation and retry.
+    ProjectSwitchBlocked {
+        path: String,
+        active_runs: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        active_summary: Option<String>,
+    },
+    WorkspaceMigration {
+        cwd: String,
+        mode: ProjectMode,
+        archive: String,
+    },
     /// The full project registry, returned for `list_projects` and after any
     /// add/remove so every client stays in sync.
     ProjectsList {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        created_path: Option<String>,
         projects: Vec<RegisteredProject>,
+    },
+    OperationSnapshot {
+        project_root: String,
+        operations: Vec<super::operation_registry::OperationRecord>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        next_cursor: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        next_offset: Option<usize>,
+    },
+    OperationHistory {
+        project_root: String,
+        operations: Vec<super::operation_registry::OperationRecord>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        next_cursor: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        next_offset: Option<usize>,
+    },
+    OperationUpdate {
+        project_root: String,
+        operation: super::operation_registry::OperationRecord,
     },
 }
 
 /// A project directory registered in the server-side project registry.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct RegisteredProject {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub can_rollback: bool,
+    // Display only. The backend resolves the current policy independently.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<ProjectMode>,
     /// Canonical absolute path of the project root.
     pub path: PathBuf,
     /// Display name, derived from the path basename at registration time.
@@ -338,7 +506,7 @@ pub(super) struct SessionRunPrompt {
     pub timestamp_ms: Option<u64>,
 }
 
-#[derive(Debug, Serialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub(super) struct FileEntry {
     pub path: String,
     pub name: String,
@@ -362,6 +530,10 @@ fn default_history_page_size() -> usize {
     100
 }
 
+fn default_operation_page_size() -> usize {
+    24
+}
+
 pub(super) fn timestamp_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -379,6 +551,7 @@ pub(super) fn messages_loaded(
 ) -> ServerMsg {
     let SessionSnapshot {
         messages,
+        display_messages,
         revision,
         started,
         traces,
@@ -397,6 +570,7 @@ pub(super) fn messages_loaded(
         started,
         cumulative_usage,
         traces,
+        display_messages,
         redact,
     )
 }
@@ -414,6 +588,7 @@ pub(super) fn messages_loaded_windowed(
     started: Option<String>,
     cumulative_usage: serde_json::Value,
     traces: Vec<nonoclaw_engine::session::PersistedTraceWire>,
+    display_messages: Vec<nonoclaw_core::Message>,
     redact: bool,
 ) -> ServerMsg {
     let started_ms = started.as_deref().and_then(parse_rfc3339_ms);
@@ -429,6 +604,11 @@ pub(super) fn messages_loaded_windowed(
             .map(|(offset, message)| {
                 message_for_wire(message, started_ms, first_index + offset, redact)
             })
+            .collect(),
+        display_messages: display_messages
+            .into_iter()
+            .enumerate()
+            .map(|(offset, message)| message_for_wire(message, started_ms, offset, redact))
             .collect(),
         cumulative_usage,
         total,
@@ -769,19 +949,15 @@ fn safe_block(block: ContentBlock, redact: bool) -> Option<serde_json::Value> {
 
 fn safe_tool_result_content(content: ToolResultContent, redact: bool) -> serde_json::Value {
     match content {
-        ToolResultContent::Text(text) => serde_json::Value::String(if redact {
-            redact_text(&text)
-        } else {
-            text
-        }),
-        ToolResultContent::Blocks(blocks) => {
-            serde_json::Value::Array(
-                blocks
-                    .into_iter()
-                    .filter_map(|block| safe_block(block, redact))
-                    .collect(),
-            )
+        ToolResultContent::Text(text) => {
+            serde_json::Value::String(if redact { redact_text(&text) } else { text })
         }
+        ToolResultContent::Blocks(blocks) => serde_json::Value::Array(
+            blocks
+                .into_iter()
+                .filter_map(|block| safe_block(block, redact))
+                .collect(),
+        ),
     }
 }
 
@@ -952,7 +1128,8 @@ mod tests {
             serde_json::json!([{ "type": "text", "text": "please summarize" }])
         );
         let encoded =
-            serde_json::json!([attachment_wire, message_for_wire(assistant, None, 1, true)]).to_string();
+            serde_json::json!([attachment_wire, message_for_wire(assistant, None, 1, true)])
+                .to_string();
         for forbidden in [
             "private attachment body",
             "private-image-data",
@@ -1051,8 +1228,14 @@ mod tests {
             ClientMsg::PermissionDecision { .. } => "permission_decision",
             ClientMsg::QuestionAnswer { .. } => "question_answer",
             ClientMsg::FileTree => "file_tree",
+            ClientMsg::FileTreeExpand { .. } => "file_tree_expand",
+            ClientMsg::ToolSchema { .. } => "tool_schema",
             ClientMsg::OpenFile { .. } => "open_file",
+            ClientMsg::SddAction { .. } => "sdd_action",
+            ClientMsg::GitAction { .. } => "git_action",
+            ClientMsg::GitRefresh => "git_refresh",
             ClientMsg::ProjectInfoRefresh => "project_info_refresh",
+            ClientMsg::ProviderBalanceCheck { .. } => "provider_balance_check",
             ClientMsg::ModelsHealthCheck => "models_health_check",
             ClientMsg::GitShow { .. } => "git_show",
             ClientMsg::SessionPrompts { .. } => "session_prompts",
@@ -1061,28 +1244,69 @@ mod tests {
             ClientMsg::SetModel { .. } => "set_model",
             ClientMsg::SwitchProject { .. } => "switch_project",
             ClientMsg::ListProjects => "list_projects",
+            ClientMsg::MigrateWorkspace { .. } => "migrate_workspace",
+            ClientMsg::CreateProject { .. } => "create_project",
             ClientMsg::AddProject { .. } => "add_project",
             ClientMsg::RemoveProject { .. } => "remove_project",
+            ClientMsg::OperationHistory { .. } => "operation_history",
         }
     }
 
     #[test]
+    fn new_projects_default_to_native_but_existing_registry_rows_do_not() {
+        let create: ClientMsg =
+            serde_json::from_str(r#"{"type":"create_project","name":"demo"}"#).unwrap();
+        assert!(matches!(
+            create,
+            ClientMsg::CreateProject {
+                mode: ProjectMode::Native,
+                ..
+            }
+        ));
+        let legacy: RegisteredProject =
+            serde_json::from_str(r#"{"name":"demo","path":"/demo","added_at":""}"#).unwrap();
+        assert_eq!(legacy.mode, None);
+        assert!(!legacy.can_rollback);
+    }
+
+    #[test]
+    fn workspace_changes_require_explicit_direction_and_project() {
+        for invalid in [
+            r#"{"type":"migrate_workspace","cwd":"/demo"}"#,
+            r#"{"type":"migrate_workspace","action":"rollback"}"#,
+            r#"{"type":"migrate_workspace","cwd":"/demo","action":"toggle"}"#,
+        ] {
+            assert!(serde_json::from_str::<ClientMsg>(invalid).is_err());
+        }
+        assert!(matches!(
+            serde_json::from_str::<ClientMsg>(
+                r#"{"type":"migrate_workspace","cwd":"/demo","action":"rollback"}"#
+            ),
+            Ok(ClientMsg::MigrateWorkspace {
+                action: nonoclaw_tools::vm::workspace_migration::MigrationAction::Rollback,
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn switch_project_force_defaults_off() {
-        let legacy: ClientMsg = serde_json::from_str(
-            r#"{"type":"switch_project","path":"/tmp/proj"}"#,
-        )
-        .unwrap();
+        let legacy: ClientMsg =
+            serde_json::from_str(r#"{"type":"switch_project","path":"/tmp/proj"}"#).unwrap();
         match legacy {
-            ClientMsg::SwitchProject { force, .. } => assert!(!force),
+            ClientMsg::SwitchProject {
+                force, force_sync, ..
+            } => assert!(!force && !force_sync),
             other => panic!("unexpected variant: {other:?}"),
         }
 
-        let forced: ClientMsg = serde_json::from_str(
-            r#"{"type":"switch_project","path":"/tmp/proj","force":true}"#,
-        )
-        .unwrap();
+        let forced: ClientMsg =
+            serde_json::from_str(r#"{"type":"switch_project","path":"/tmp/proj","force":true}"#)
+                .unwrap();
         match forced {
-            ClientMsg::SwitchProject { force, .. } => assert!(force),
+            ClientMsg::SwitchProject {
+                force, force_sync, ..
+            } => assert!(force && !force_sync),
             other => panic!("unexpected variant: {other:?}"),
         }
     }
@@ -1112,10 +1336,24 @@ mod tests {
             ),
             (r#"{"type":"file_tree"}"#, "file_tree"),
             (
+                r#"{"type":"file_tree_expand","path":"src"}"#,
+                "file_tree_expand",
+            ),
+            (r#"{"type":"tool_schema","name":"Read"}"#, "tool_schema"),
+            (
                 r#"{"type":"open_file","path":"src/main.rs","force_code":true}"#,
                 "open_file",
             ),
+            (
+                r#"{"type":"git_action","cwd":"/one","action":{"kind":"inspect"}}"#,
+                "git_action",
+            ),
+            (r#"{"type":"git_refresh"}"#, "git_refresh"),
             (r#"{"type":"project_info_refresh"}"#, "project_info_refresh"),
+            (
+                r#"{"type":"provider_balance_check"}"#,
+                "provider_balance_check",
+            ),
             (r#"{"type":"models_health_check"}"#, "models_health_check"),
             (r#"{"type":"git_show","sha":"abc123"}"#, "git_show"),
             (
@@ -1139,6 +1377,64 @@ mod tests {
             "../../../../../frontend/src/protocol-fixtures.json"
         ))
         .unwrap();
+        let sdd: ClientMsg = serde_json::from_value(fixtures["sdd_action"].clone()).unwrap();
+        assert!(matches!(
+            sdd,
+            ClientMsg::SddAction {
+                request_id: 3,
+                action: nonoclaw_tools::vm::sdd::Action::Save {
+                    doc: nonoclaw_tools::vm::sdd::Doc::Tasks,
+                    ..
+                },
+                ..
+            }
+        ));
+        let create: ClientMsg = serde_json::from_value(fixtures["create_project"].clone()).unwrap();
+        let balance: ClientMsg =
+            serde_json::from_value(fixtures["provider_balance_check"].clone()).unwrap();
+        assert!(matches!(
+            balance,
+            ClientMsg::ProviderBalanceCheck { force: false }
+        ));
+        let migrate: ClientMsg =
+            serde_json::from_value(fixtures["migrate_workspace"].clone()).unwrap();
+        assert!(matches!(
+            migrate,
+            ClientMsg::MigrateWorkspace {
+                action: nonoclaw_tools::vm::workspace_migration::MigrationAction::Migrate,
+                ..
+            }
+        ));
+        let migrated = ServerMsg::WorkspaceMigration {
+            cwd: "/home/me/course".into(),
+            mode: ProjectMode::Native,
+            archive: "/data/projects/course/vm/default/rootfs.img".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(migrated).unwrap(),
+            fixtures["workspace_migration"]
+        );
+        assert!(matches!(
+            create,
+            ClientMsg::CreateProject {
+                mode: ProjectMode::Native,
+                ..
+            }
+        ));
+        let projects = ServerMsg::ProjectsList {
+            created_path: Some("/demo".into()),
+            projects: vec![RegisteredProject {
+                can_rollback: false,
+                name: "demo".into(),
+                mode: Some(ProjectMode::Native),
+                path: "/demo".into(),
+                added_at: String::new(),
+            }],
+        };
+        assert_eq!(
+            serde_json::to_value(projects).unwrap(),
+            fixtures["projects_list"]
+        );
         let mut envelope = EventEnvelope::at(
             "run-fixture",
             None,
@@ -1158,6 +1454,7 @@ mod tests {
             revision: 7,
             timestamp_ms: 1_700_000_000_001,
             messages: vec![],
+            display_messages: vec![],
             cumulative_usage: serde_json::json!({}),
             total: 0,
             traces: vec![],

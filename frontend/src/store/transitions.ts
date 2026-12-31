@@ -94,9 +94,21 @@ export function transitionConnection(
 
 function outboundKey(message: ClientMsg): string {
   switch (message.type) {
+    case "sdd_action":
+      throw new Error("SDD actions cannot be queued");
+    case "git_action":
+      throw new Error("Git actions cannot be queued");
+    case "create_project":
+    case "migrate_workspace":
+      throw new Error("Project changes cannot be queued");
     case "file_tree":
+    case "file_tree_expand":
+    case "tool_schema":
+    case "git_refresh":
     case "project_info_refresh":
     case "models_health_check":
+    case "provider_balance_check":
+    case "operation_history":
     case "cancel":
     case "clear":
     case "compact":

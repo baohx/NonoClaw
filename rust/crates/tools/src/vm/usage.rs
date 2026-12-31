@@ -7,21 +7,29 @@ const END: &str = "<!-- /nonoclaw:vm-usage -->";
 const BODY: &str = "\
 ## MicroVM
 
-`vm.defaultExecution` in `~/.nonoclaw/settings.json` selects where shell work runs. `vm` is the default and uses the microVM. `host` runs commands on the host.
+In VM mode the desktop/web backend starts the selected project's default guest automatically. Switching projects in the web UI stops the previous project's guest. Normal backend exit stops the guest and preserves its disk. Explicit project modes take precedence over the global vm.defaultExecution default for legacy projects. Local projects execute on the host.
 
-On Linux with Firecracker, the selected project directory is exported over NFS and mounted in the guest at `/workspace`. The files are the same ones as on the host. `VmExec`, and `Bash` when it is routed into the guest, start in `/workspace`. The export is chosen when that guest boots. Switching projects in the web UI stops the previous project's guest. When `vm.defaultExecution` is `vm`, NonoClaw then starts this project's guest, so `/workspace` is the project you just selected. A guest booted for another directory is not used for the new project.
+Prefer VmBrowser for websites, VmDesktop for graphical applications, Bash or VmExec for commands and the file tools for project files. Never retry failures on the host. Package installation, Docker and remote Git commands also run in the guest and may lack credentials or services. Isolated guests can read the bound GitHub repository. Check `git config --get nonoclaw.githubAuth` in the guest. In `app` mode PRs are read-only and pushes are limited to the branch from `git config --get nonoclaw.pushBranch`. Without that branch, App access is read-only even in the Git panel. In `gh` mode use the Git panel to confirm pushes and PR changes. Never request or copy host credentials.
 
-Prepare the guest with the `Vm` tool, action `ensure` (the instance name is `default` when omitted). Run a command with `VmExec` and a `command` string. Packages installed with apt stay on that project's VM disk across stop and start.
+VM-native projects keep all source files and Git history on the persistent default VM disk. Never align, mirror, or import from the host. Prefer relative paths under the guest worktree.
 
-`VmFs` `put` and `get` move files that live outside the project. Files inside the project are already at `/workspace`.
-
-`docker`, `systemctl`, `sudo`, host `apt`, and git commands that talk to a remote (`fetch`, `pull`, `push`, `clone`) stay on the host. The guest does not have the host credentials or the Docker socket.
-
-On macOS, QEMU does not mount the project at `/workspace`. `Bash` stays on the host when that mount is missing. `VmExec` still runs inside the guest, and `cd /workspace` does nothing until the directory is mounted. Use `VmFs` to copy project files into or out of the guest.
+With Firecracker shared mode the selected directory is mounted in the guest at `/workspace`. On macOS, QEMU does not mount the project. Use isolated mode for QEMU. In hybrid mode file and command tools synchronize a filtered copy under `/workspace/<project>`. Desktop saves sync automatically for the active default guest. Before tools run, sync applies the host version on conflicts after backing up divergent guest data. Guest-only changes still sync back. No manual merge is required. Git metadata and credential files are excluded. Prefer relative paths.
 ";
 
 pub fn vm_usage_section() -> String {
     format!("{BEGIN}\n{BODY}{END}\n")
+}
+
+/// Keep user-authored notes while replacing the managed cross-mode instructions
+/// only in the native model context. Never rewrite the global file here.
+pub fn native_notes(text: &str) -> String {
+    if !text
+        .split_once(BEGIN)
+        .is_some_and(|(_, rest)| rest.contains(END))
+    {
+        return text.to_owned();
+    }
+    upsert_section(text, "Use Git in the project VM. Respect repository permissions. Confirm pushes and PR changes through the Git panel. Never request or copy credentials.\n")
 }
 
 /// Insert or replace the managed VM section in `data_dir/NONOCLAW.md`.
@@ -69,6 +77,15 @@ fn upsert_section(existing: &str, section: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_notes_preserve_user_text_and_drop_mixed_mode_advice() {
+        let original = format!("before\n{}after", vm_usage_section());
+        let native = native_notes(&original);
+        assert!(native.starts_with("before") && native.ends_with("after"));
+        assert!(!native.contains("VmExec") && !native.contains("hybrid mode"));
+        assert_eq!(native_notes("user notes"), "user notes");
+    }
 
     #[test]
     fn ensure_writes_vm_usage_and_keeps_user_notes() {

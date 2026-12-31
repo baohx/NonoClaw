@@ -2,7 +2,7 @@
 //
 // Responsibilities:
 //   1. Spawn `nonoclaw --serve-http 127.0.0.1:<port>` as a child process
-//      (reused across window reloads; killed on app quit).
+//      (reused across window reloads; drained on app quit).
 //   2. Wait for the HTTP server to accept connections, then open a
 //      BrowserWindow pointed at it.
 //
@@ -17,7 +17,7 @@
 //                     sessions, and tools apply to that project)
 //   <dir> positional  same as --project (e.g. `nonoclaw-desktop ~/my-wiki`)
 
-const { app, BrowserWindow, shell } = require("electron");
+const { app, BrowserWindow, shell, ipcMain, dialog } = require("electron");
 const { spawn, execFileSync } = require("child_process");
 const net = require("net");
 const path = require("path");
@@ -274,17 +274,35 @@ function resolveNonoclawBin() {
 // Server lifecycle
 // ---------------------------------------------------------------------------
 let serverProc = null;
+let mobileTunnel;
+
+// Check that the public WebSocket reaches this exact backend. The probe
+// returns a non-secret instance ID and never sees a session or access token.
+function reachesBackend(origin, id, signal) {
+  return new Promise(resolve => {
+    const socket = new WebSocket(origin.replace(/^http/, "ws") + "/api/mobile/probe");
+    const cancel = () => finish(false);
+    function finish(ok) {
+      signal.removeEventListener("abort", cancel);
+      socket.onmessage = socket.onclose = socket.onerror = null;
+      resolve(ok);
+      socket.close();
+    }
+    signal.addEventListener("abort", cancel, { once: true });
+    socket.onmessage = event => finish(event.data === id);
+    socket.onclose = socket.onerror = cancel;
+  });
+}
 let lastBackendExit = null;
-let shuttingDown = false;
+let mainWindow;
+let startupWindow;
+let guardQuit;
 
 function startServer(port) {
   lastBackendExit = null;
   const backendErrChunks = [];
   const bin = resolveNonoclawBin();
-  // static_service.rs resolves the SPA from cwd/frontend/dist first, so run
-  // from the repo root in dev; when packaged we ship dist next to the binary
-  // and set cwd to its parent. --project overrides the cwd so the backend
-  // loads that project's .nonoclaw/ config, sessions, and git context.
+  // --project selects the working directory for config, sessions and Git.
   // Packaged default working directory (user's project context, NOT the
   // install dir — .nonoclaw/ sessions/config/git context live here):
   //   Linux:   ~/NonoClaw (created on first launch)
@@ -302,10 +320,21 @@ function startServer(port) {
     }
     return dir;
   }
+  function rememberedProjectDir() {
+    if (PORTABLE_ROOT) return null;
+    try {
+      const home = backendEnv().NONOCLAW_HOME || path.join(app.getPath("home"), ".nonoclaw");
+      const registry = JSON.parse(fs.readFileSync(path.join(home, "projects_registry.json"), "utf8"));
+      const remembered = typeof registry.last_path === "string" ? path.resolve(registry.last_path) : "";
+      return remembered && fs.statSync(remembered).isDirectory() ? remembered : null;
+    } catch {
+      return null;
+    }
+  }
   let cwd = PORTABLE_ROOT
     ? path.join(PORTABLE_ROOT, "workspace")
     : app.isPackaged
-      ? defaultProjectDir()
+      ? (rememberedProjectDir() || defaultProjectDir())
       : path.join(__dirname, "..", "..");
   if (CLI.project) {
     const resolved = path.resolve(CLI.project);
@@ -338,11 +367,34 @@ function startServer(port) {
     const seeded = fs.existsSync(path.join(home, "settings.json"));
     console.log(`[desktop] settings.json seeded=${seeded}`);
   }
+  const probeId = crypto.randomUUID();
   serverProc = spawn(bin, ["--serve-http", `127.0.0.1:${port}`, "--no-open"], {
     cwd,
-    env,
-    stdio: ["ignore", "pipe", "pipe"],
+    env: { ...env, NONOCLAW_DESKTOP_PIPE: "1", NONOCLAW_DESKTOP_PROBE: probeId },
+    stdio: ["pipe", "pipe", "pipe"],
   });
+
+  const target = `http://127.0.0.1:${port}`;
+  const control = require("./mobile-tunnel.cjs").createMobileTunnel({
+    target, env, probe: (origin, signal) => reachesBackend(origin, probeId, signal),
+  });
+  // Older or overridden binaries may still allow anonymous REST on loopback.
+  // Never expose them. Check once, after the listener starts serving.
+  let generation = 0;
+  mobileTunnel = async action => {
+    if (action === "status") return control(action);
+    const ticket = ++generation;
+    if (action === "stop") return control("stop");
+    if (action === "restart") control("stop");
+    const ok = await reachesBackend(target, probeId, AbortSignal.timeout(4000)).catch(() => false);
+    if (ticket !== generation) return control("status");
+    if (!ok || !serverProc) {
+      control("stop");
+      return { state: "error", message: "本机服务验证失败，请检查桌面端与后端版本后重连。" };
+    }
+    return control("start");
+  };
+  app.once("will-quit", () => mobileTunnel("stop"));
 
   const forward = (buf) => process.stderr.write(`[nonoclaw] ${buf}`);
   serverProc.stdout.on("data", forward);
@@ -354,34 +406,10 @@ function startServer(port) {
     console.log(`[desktop] nonoclaw exited code=${code} signal=${signal}`);
     lastBackendExit = { code, signal, stderr: backendErrChunks.join("").slice(-4000) };
     serverProc = null;
-    // If the backend dies unexpectedly, close windows so the user notices
-    // instead of staring at a dead page. Skip during intentional shutdown.
-    if (!shuttingDown && !app.isQuittingForServerExit) {
-      for (const win of BrowserWindow.getAllWindows()) win.close();
-    }
+    void mobileTunnel("stop");
   });
-
+  guardQuit = require("./quit.cjs")(serverProc, require("electron"), () => mainWindow);
   return serverProc;
-}
-
-function killServer() {
-  shuttingDown = true;
-  if (!serverProc) return;
-  try {
-    // SIGTERM lets tokio shut down gracefully (flush session writer actor).
-    serverProc.kill("SIGTERM");
-  } catch {
-    // already gone
-  }
-  // Hard fallback if it ignores SIGTERM for >3s.
-  const proc = serverProc;
-  setTimeout(() => {
-    try {
-      if (proc && proc.exitCode === null) proc.kill("SIGKILL");
-    } catch {
-      // already gone
-    }
-  }, 3000).unref();
 }
 
 // Poll until the port accepts TCP connections.
@@ -462,7 +490,11 @@ function createWindow(url) {
     height: 900,
     minWidth: 960,
     minHeight: 600,
-    backgroundColor: "#f5f5f7",
+    backgroundColor: "#212121",
+    ...(process.platform === "darwin" ? {} : {
+      titleBarStyle: "hidden",
+      titleBarOverlay: { color: "#212121", symbolColor: "#dddddd", height: 44 },
+    }),
     autoHideMenuBar: true,
     show: false,
     webPreferences: {
@@ -473,6 +505,17 @@ function createWindow(url) {
     },
   });
 
+  // Chromium reports the page's theme-color on load and on theme switches.
+  win.webContents.on("did-change-theme-color", (_event, color) => {
+    if (win.isDestroyed()) return;
+    const light = color?.toLowerCase() === "#ffffff";
+    const background = light ? "#ffffff" : "#212121";
+    win.setBackgroundColor(background);
+    if (process.platform !== "darwin") {
+      win.setTitleBarOverlay({ color: background, symbolColor: light ? "#333333" : "#dddddd", height: 44 });
+    }
+  });
+
   // External links (docs, QR help, etc.) open in the system browser,
   // never hijack the app window. Only explicitly safe schemes are allowed.
   win.webContents.setWindowOpenHandler(({ url: target }) => {
@@ -481,6 +524,30 @@ function createWindow(url) {
   });
 
   const appOrigin = new URL(url).origin;
+  const env = PORTABLE_ROOT ? portableBackendEnv(resolvePortableHome()) : backendEnv();
+  const configHome = env.NONOCLAW_HOME || path.join(env.HOME || app.getPath("home"), ".nonoclaw");
+  win.webContents.ipc.handle("mobile-tunnel", (event, action) => {
+    if (!event.senderFrame || event.senderFrame !== win.webContents.mainFrame ||
+        new URL(event.senderFrame.url).origin !== appOrigin ||
+        !["start", "status", "restart", "stop"].includes(action)) {
+      throw Error("无效的手机访问请求");
+    }
+    return mobileTunnel(action);
+  });
+  win.webContents.ipc.handle("choose-folder", event => {
+    if (!event.senderFrame || event.senderFrame !== win.webContents.mainFrame ||
+        new URL(event.senderFrame.url).origin !== appOrigin) {
+      throw Error("无效的文件夹选择请求");
+    }
+    return dialog.showOpenDialog(win, {
+      title: "选择项目文件夹",
+      properties: ["openDirectory", "createDirectory"],
+    }).then(result => result.canceled ? undefined : result.filePaths[0]);
+  });
+  mainWindow = win;
+  win.once("closed", () => { mainWindow = null; });
+  if (process.platform !== "darwin") win.on("close", event => guardQuit(event, true));
+  win.canCloseSettings = require("./preferences/window.cjs")(win, appOrigin, resolveNonoclawBin(), env, configHome);
   win.webContents.on("will-navigate", (event, target) => {
     try {
       if (new URL(target).origin === appOrigin) return;
@@ -503,6 +570,8 @@ function createWindow(url) {
   win.webContents.on("did-finish-load", () => {
     loadFinished = true;
     showWindow();
+    if (startupWindow && !startupWindow.isDestroyed()) startupWindow.close();
+    startupWindow = null;
   });
   win.webContents.on("did-fail-load", (_event, code, description, failedUrl, isMainFrame) => {
     if (!isMainFrame) return;
@@ -532,9 +601,41 @@ function createWindow(url) {
   return win;
 }
 
+function showStartupWindow() {
+  startupWindow = new BrowserWindow({
+    width: 420, height: 250, frame: false, resizable: false, center: true, show: false,
+    backgroundColor: "#17191c",
+    webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false },
+  });
+  startupWindow.once("ready-to-show", () => startupWindow?.show());
+  const html = `<meta charset="utf-8"><style>*{box-sizing:border-box}body{margin:0;height:100%;display:grid;place-items:center;background:#17191c;color:#f4f5f6;font:14px system-ui,-apple-system,sans-serif}main{width:100%;padding:34px 38px}h1{font-size:22px;margin:0 0 8px;font-weight:650}p{margin:0;color:#aeb4bd}.line{height:3px;margin-top:28px;border-radius:99px;background:linear-gradient(90deg,#81d8bf 0 35%,#30343a 35%);animation:load 1.6s ease-in-out infinite}@keyframes load{50%{background:linear-gradient(90deg,#81d8bf 0 75%,#30343a 75%)}}</style><main><h1>正在打开 NonoClaw</h1><p>正在启动工作区和项目服务，请稍候…</p><div class="line"></div></main>`;
+  void startupWindow.loadURL("data:text/html;charset=utf-8," + encodeURIComponent(html));
+}
+
 // ---------------------------------------------------------------------------
 // App lifecycle
 // ---------------------------------------------------------------------------
+// Chromium probes VA-API on startup even when the app never plays video.
+// Keep GPU compositing and respect custom drivers and explicit GPU choices.
+function missingIntelVideoDriver() {
+  if (process.platform !== "linux" || process.env.LIBVA_DRIVER_NAME ||
+      process.env.LIBVA_DRIVERS_PATH || process.env.DRI_PRIME ||
+      process.env.__NV_PRIME_RENDER_OFFLOAD) return false;
+  try {
+    if (fs.readFileSync("/sys/class/drm/renderD128/device/vendor", "utf8").trim() !== "0x8086") return false;
+    const paths = ["/usr/lib/x86_64-linux-gnu/dri", "/usr/lib64/dri", "/usr/lib/dri",
+      "/usr/local/lib/dri", "/run/opengl-driver/lib/dri"];
+    return !paths.some(dir => ["iHD", "i965"].some(driver =>
+      fs.existsSync(path.join(dir, driver + "_drv_video.so"))));
+  } catch {
+    return false;
+  }
+}
+
+if (missingIntelVideoDriver()) {
+  app.commandLine.appendSwitch("disable-accelerated-video-decode");
+}
+
 // Chromium GPU compositing is a frequent black-window failure mode on
 // domain-managed Windows 11 machines, Remote Desktop, VMs, and older drivers.
 // Portable mode favors reliable software rendering over GPU acceleration.
@@ -562,8 +663,9 @@ if (!gotLock) {
     }
   }
   app.on("second-instance", () => {
-    const [win] = BrowserWindow.getAllWindows();
+    const win = mainWindow;
     if (win) {
+      win.show();
       if (win.isMinimized()) win.restore();
       win.focus();
     }
@@ -574,19 +676,23 @@ if (!gotLock) {
     try {
       port = await pickPort(CLI.port);
     } catch (err) {
+      if (startupWindow && !startupWindow.isDestroyed()) startupWindow.close();
+      startupWindow = null;
       const { dialog } = require("electron");
       dialog.showErrorBox("NonoClaw", String(err));
       app.quit();
       return;
     }
 
+    showStartupWindow();
     startServer(port);
 
     try {
       await waitForServer(port, STARTUP_TIMEOUT_MS);
     } catch (err) {
+      if (startupWindow && !startupWindow.isDestroyed()) startupWindow.close();
+      startupWindow = null;
       const { dialog } = require("electron");
-      killServer();
       dialog.showErrorBox(
         "NonoClaw",
         `后端服务启动失败：\n${err}\n\n可用环境变量 NONOCLAW_BIN 指定 nonoclaw 二进制路径。`,
@@ -609,5 +715,7 @@ if (!gotLock) {
     if (process.platform !== "darwin") app.quit();
   });
 
-  app.on("before-quit", killServer);
+  app.on("before-quit", (event) => {
+    guardQuit?.(event);
+  });
 }

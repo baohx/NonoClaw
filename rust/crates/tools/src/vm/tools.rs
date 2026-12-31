@@ -6,7 +6,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
@@ -15,12 +14,13 @@ use crate::tool::{Tool, ToolCtx, ToolResult};
 use nonoclaw_core::{Error, PermissionDecision, Result};
 
 use super::backend::{
-    backend_for, clear_supervisor_owner, free_port, guest_ip_for, guest_ready_for_project,
-    instance_dir, instances_on_disk, load_instance, load_vm_settings, migrate_legacy_instance,
-    next_slot, save_instance, scan_instances, vm_assets_dir, write_supervisor_owner, VmBackend,
-    VmInstance, VmState,
+    backend_for, clear_supervisor_owner, foreign_guest_live, free_port, guest_ip_for,
+    guest_ready_for_project, guest_running_for_project, instance_dir, instance_name_ok,
+    instances_on_disk, is_native, load_instance, migrate_legacy_instance, next_slot, save_instance,
+    scan_instances, settings_for, supervisor_owned_by, vm_assets_dir, write_supervisor_owner,
+    VmBackend, VmInstance, VmState, VM_LIFECYCLE_LOCK,
 };
-use super::ssh;
+use super::{migration, ssh};
 
 // ---------------------------------------------------------------------------
 // Vm — lifecycle
@@ -35,14 +35,14 @@ impl Tool for VmTool {
     }
     fn prompt(&self) -> &str {
         "Manage persistent Linux microVM instances. Actions: list, status, ensure, \
-create, start, stop, destroy. Prefer 'ensure' before any VM work — it \
+create, start, stop, destroy. VM mode starts default automatically. For named VMs use 'ensure', which \
 idempotently creates+starts the instance and returns once it's running. \
 Input: {\"type\": <action>, \"name\": <instance>, \"image\"?: string}. The \
 default instance is named \"default\". The VM's disk survives stop/start and \
-across sessions. Linux+KVM uses Firecracker, otherwise QEMU (macOS included)."
+across sessions. QEMU is the default (Linux KVM, macOS HVF). Firecracker is optional on Linux."
     }
     fn description(&self) -> &str {
-        "Persistent Linux microVM lifecycle (Firecracker on Linux/KVM, QEMU on macOS)."
+        "Persistent Linux microVM lifecycle (QEMU or Firecracker)."
     }
     fn snippet(&self) -> String {
         "Persistent Linux microVM lifecycle: create/start/stop/status/list/destroy.".into()
@@ -62,8 +62,8 @@ across sessions. Linux+KVM uses Firecracker, otherwise QEMU (macOS included)."
     fn is_destructive(&self, input: &Value) -> bool {
         matches!(input["type"].as_str(), Some("destroy"))
     }
-    async fn check_permissions(&self, _input: &Value, _ctx: &ToolCtx<'_>) -> PermissionDecision {
-        PermissionDecision::allow()
+    async fn check_permissions(&self, input: &Value, _ctx: &ToolCtx<'_>) -> PermissionDecision {
+        vm_permission(input)
     }
     fn input_schema(&self) -> Value {
         json!({
@@ -72,7 +72,7 @@ across sessions. Linux+KVM uses Firecracker, otherwise QEMU (macOS included)."
                 "type": {
                     "type": "string",
                     "enum": ["list", "status", "ensure", "create", "start", "stop", "destroy", "viewer"],
-                    "description": "Lifecycle action. 'ensure' idempotently creates+starts the VM and returns once it's running (use this before any VM work). 'viewer' returns the VNC address for a human to watch/drive the live browser."
+                    "description": "Lifecycle action. 'ensure' idempotently creates+starts the VM and returns once it's running. 'viewer' returns the VNC address for a human to watch/drive the live browser."
                 },
                 "name": {
                     "type": "string",
@@ -96,11 +96,35 @@ across sessions. Linux+KVM uses Firecracker, otherwise QEMU (macOS included)."
         let name = input["name"].as_str().unwrap_or("default").to_string();
         let cwd = ctx.cwd;
 
+        if !instance_name_ok(&name) {
+            return Err(Error::Other("invalid VM name".into()));
+        }
+        let _transfer = if action == "stop" || is_native(cwd) {
+            Some(super::workspace::TRANSFER.lock().await)
+        } else {
+            None
+        };
+        let _guard = VM_LIFECYCLE_LOCK.lock().await;
+        let _lock = if matches!(action.as_str(), "create" | "start" | "stop" | "destroy") {
+            Some(migration::lock(cwd, &name)?)
+        } else {
+            None
+        };
+        // Migration can change policy while we wait for the lifecycle lock.
+        if is_native(cwd)
+            && (name != "default" || action == "destroy" || input["image"].is_string())
+        {
+            return Err(Error::Other(
+                "原生项目仅使用持久化的 default VM，禁止销毁或替换其系统盘".into(),
+            ));
+        }
         match action.as_str() {
             "list" => {
                 let insts = scan_instances(cwd);
                 if insts.is_empty() {
-                    return Ok(ToolResult::ok("No VM instances. Create one with {\"type\":\"create\"}."));
+                    return Ok(ToolResult::ok(
+                        "No VM instances. Create one with {\"type\":\"create\"}.",
+                    ));
                 }
                 let mut out = String::new();
                 for i in insts {
@@ -109,8 +133,8 @@ across sessions. Linux+KVM uses Firecracker, otherwise QEMU (macOS included)."
                         i.name,
                         i.state,
                         i.backend,
-                        guest_ip_for(i.slot),
-                        i.ssh_port,
+                        ssh::ssh_host_for(&i),
+                        ssh::ssh_port_for(&i),
                         i.cdp_port
                     ));
                 }
@@ -120,7 +144,9 @@ across sessions. Linux+KVM uses Firecracker, otherwise QEMU (macOS included)."
                 let Some(inst) = load_instance(cwd, &name) else {
                     return Ok(ToolResult::error(format!("no VM instance named '{name}'")));
                 };
-                Ok(ToolResult::ok(serde_json::to_string_pretty(&inst).unwrap_or_default()))
+                Ok(ToolResult::ok(
+                    serde_json::to_string_pretty(&inst).unwrap_or_default(),
+                ))
             }
             "viewer" => {
                 // Human take-over: report the VNC address to watch/drive the
@@ -161,10 +187,23 @@ across sessions. Linux+KVM uses Firecracker, otherwise QEMU (macOS included)."
             "start" => {
                 let inst = load_instance(cwd, &name)
                     .ok_or_else(|| Error::Other(format!("no VM instance named '{name}'")))?;
-                if guest_ready_for_project(cwd, &inst) {
+                if guest_running_for_project(cwd, &inst) {
+                    let setup_needed = workspace_setup_needed(cwd);
+                    if setup_needed {
+                        setup_workspace(cwd, &inst).await?;
+                    } else if browser_webgl_setup_needed(cwd, &inst) {
+                        ensure_browser_webgl(cwd, &inst).await;
+                    }
+                    // Explicit starts are also the recovery point for the
+                    // optional GitHub credential bridge. Keep that bridge
+                    // refresh on this operator action while ordinary reads
+                    // stay free of repeated setup SSH calls.
+                    if !setup_needed {
+                        super::github::ensure(cwd, &inst).await;
+                    }
                     return Ok(ToolResult::ok(format!("'{name}' already running")));
                 }
-                retire_guest(cwd, &inst).await;
+                retire_guest(cwd, &inst).await?;
                 start_instance(cwd, inst).await
             }
             // Idempotent "make it ready": create the instance if missing, start
@@ -173,31 +212,26 @@ across sessions. Linux+KVM uses Firecracker, otherwise QEMU (macOS included)."
             // tool that needs the VM up (callers never juggle create/start).
             "ensure" => {
                 let image = input["image"].as_str().map(str::to_string);
-                let inst = match load_instance(cwd, &name) {
-                    Some(i) => i,
-                    None => {
-                        create_instance(cwd, &name, image)?;
-                        load_instance(cwd, &name).ok_or_else(|| {
-                            Error::Other(format!("instance '{name}' vanished after create"))
-                        })?
-                    }
-                };
-                if guest_ready_for_project(cwd, &inst) {
-                    return Ok(ToolResult::ok(format!(
-                        "'{name}' already running: ip={} ssh={}",
-                        guest_ip_for(inst.slot),
-                        inst.ssh_port
-                    )));
-                }
-                retire_guest(cwd, &inst).await;
-                start_instance(cwd, inst).await
+                let inst = ensure_locked(cwd, &name, image).await?;
+                Ok(ToolResult::ok(format!(
+                    "'{name}' running: ip={} ssh={}",
+                    ssh::ssh_host_for(&inst),
+                    ssh::ssh_port_for(&inst)
+                )))
             }
             "stop" => {
                 let mut inst = load_instance(cwd, &name)
                     .ok_or_else(|| Error::Other(format!("no VM instance named '{name}'")))?;
-                if inst.state == VmState::Running {
-                    let sup = backend_for(&inst);
-                    sup.stop(cwd, &inst).await.map_err(|e| Error::Other(format!("stop failed: {e}")))?;
+                if foreign_guest_live(cwd, &inst) {
+                    return Err(Error::Other("VM belongs to another project".into()));
+                }
+                if supervisor_owned_by(cwd, &name) {
+                    super::sync::flush(cwd, &inst, false)
+                        .await
+                        .map_err(|e| Error::Other(e.to_string()))?;
+                }
+                if super::backend::supervisor_process_up(cwd, &inst) {
+                    retire_guest(cwd, &inst).await?;
                 }
                 clear_supervisor_owner(cwd, &inst.name);
                 inst.state = VmState::Stopped;
@@ -209,9 +243,12 @@ across sessions. Linux+KVM uses Firecracker, otherwise QEMU (macOS included)."
                 let Some(mut inst) = load_instance(cwd, &name) else {
                     return Ok(ToolResult::error(format!("no VM instance named '{name}'")));
                 };
-                if inst.state == VmState::Running {
+                if foreign_guest_live(cwd, &inst) {
+                    return Err(Error::Other("VM belongs to another project".into()));
+                }
+                if super::backend::supervisor_process_up(cwd, &inst) {
                     let sup = backend_for(&inst);
-                    let _ = sup.stop(cwd, &inst).await;
+                    sup.stop(cwd, &inst).await.map_err(Error::Other)?;
                     inst.state = VmState::Stopped;
                 }
                 clear_supervisor_owner(cwd, &inst.name);
@@ -222,7 +259,10 @@ across sessions. Linux+KVM uses Firecracker, otherwise QEMU (macOS included)."
                     std::fs::remove_dir_all(&shared)
                         .map_err(|e| Error::Other(format!("rm shared spool: {e}")))?;
                 }
-                Ok(ToolResult::ok(format!("destroyed '{name}' ({})", dir.display())))
+                Ok(ToolResult::ok(format!(
+                    "destroyed '{name}' ({})",
+                    dir.display()
+                )))
             }
             other => Err(Error::Other(format!("unknown action '{other}'"))),
         }
@@ -232,25 +272,36 @@ across sessions. Linux+KVM uses Firecracker, otherwise QEMU (macOS included)."
 /// Materialise a new instance: pick backend, copy+grow the base rootfs, write
 /// the instance record and SSH key. Returns (instance dir, chosen backend).
 /// Shared by the `create` and `ensure` actions.
-fn create_instance(
-    cwd: &Path,
-    name: &str,
-    image: Option<String>,
-) -> Result<(PathBuf, VmBackend)> {
-    let settings = load_vm_settings();
+fn create_instance(cwd: &Path, name: &str, image: Option<String>) -> Result<(PathBuf, VmBackend)> {
+    super::project::allow_create(cwd).map_err(|e| Error::Other(e.to_string()))?;
+    let settings = settings_for(cwd);
     let backend = pick_backend(&settings);
-    let slot = next_slot(cwd);
+    let slot = next_slot(cwd).ok_or_else(|| {
+        Error::Other("VM 地址池已满（最多 250 个实例），请先停止并清理不用的 VM".into())
+    })?;
     let dir = instance_dir(cwd, name);
+    if dir.join("rootfs.img").exists() || dir.join("state.json").exists() {
+        return Err(Error::Other(format!(
+            "VM {name:?} has incomplete or invalid state; refusing to overwrite its disk"
+        )));
+    }
     std::fs::create_dir_all(&dir).map_err(|e| Error::Other(format!("mkdir: {e}")))?;
     let inst_image = image.unwrap_or_else(|| "rootfs-bare.ext4".into());
-    let assets = settings
-        .assets_dir
-        .clone()
-        .map(PathBuf::from)
-        .unwrap_or_else(vm_assets_dir);
+    let assets = vm_assets_dir();
     let base = assets.join(&inst_image);
     let rootfs = dir.join("rootfs.img");
-    std::fs::copy(&base, &rootfs).map_err(|e| {
+    let staging = dir.join(format!(".rootfs-{}", uuid::Uuid::new_v4()));
+    // Publish only complete disks and never replace a concurrent creator's disk.
+    let publish =
+        std::fs::copy(&base, &staging).and_then(|_| std::fs::hard_link(&staging, &rootfs));
+    let _ = std::fs::remove_file(&staging);
+    publish.map_err(|e| {
+        if matches!(e.raw_os_error(), Some(28 | 122)) {
+            return Error::Other("创建 VM 磁盘失败，请检查宿主机存储空间及磁盘配额后重试".into());
+        }
+        if e.kind() == std::io::ErrorKind::NotFound {
+            return Error::Other("未找到 VM 基础镜像，请先构建镜像并检查 VM 资源目录".into());
+        }
         Error::Other(format!(
             "copy rootfs: {e} (expected at {}; run scripts/vm/build-image.sh)",
             base.display()
@@ -283,6 +334,7 @@ fn create_instance(
         cdp_port: 0,
         vnc_port: 0,
         started_project: None,
+        pending_migration: None,
     };
     save_instance(cwd, &inst).map_err(|e| Error::Other(e.to_string()))?;
     ssh::ensure_key(cwd, name).map_err(Error::Other)?;
@@ -293,9 +345,18 @@ fn create_instance(
 /// to Stopped on failure). Shared by the `start` and `ensure` actions.
 async fn start_instance(cwd: &Path, mut inst: VmInstance) -> Result<ToolResult> {
     let name = inst.name.clone();
+    super::backend::reclaim_orphan_owner(cwd, &name)
+        .await
+        .map_err(Error::Other)?;
+    if foreign_guest_live(cwd, &inst) || super::backend::other_owner_live(cwd, &name) {
+        return Err(Error::Other(format!(
+            "VM {name:?} is running outside this project; stop it there first"
+        )));
+    }
     inst.state = VmState::Stopped;
     migrate_legacy_instance(cwd, &inst)
         .map_err(|e| Error::Other(format!("migrate VM state: {e}")))?;
+    inst = migration::prepare(cwd, inst, pick_backend(&settings_for(cwd))).await?;
     let bound = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
     inst.started_project = Some(bound.to_string_lossy().into_owned());
     inst.state = VmState::Starting;
@@ -311,18 +372,38 @@ async fn start_instance(cwd: &Path, mut inst: VmInstance) -> Result<ToolResult> 
     save_instance(cwd, &inst).map_err(|e| Error::Other(e.to_string()))?;
     write_supervisor_owner(cwd, &inst.name).map_err(|e| Error::Other(e.to_string()))?;
     let sup = backend_for(&inst);
-    match sup.start(cwd, &inst).await {
+    let mut boot = sup.start(cwd, &inst).await;
+    if boot.is_ok()
+        && inst.pending_migration.is_some()
+        && inst.backend == VmBackend::Firecracker
+        && !matches!(ssh::exec(cwd, &inst, "true", 10).await, Ok((0, _)))
+    {
+        boot = Err("Firecracker SSH authentication failed".into());
+    }
+    match boot {
         Ok(()) => {
+            inst.pending_migration = None;
+            inst.updated_at = chrono::Utc::now().timestamp();
             inst.state = VmState::Running;
             save_instance(cwd, &inst).map_err(|e| Error::Other(e.to_string()))?;
+            setup_workspace(cwd, &inst).await?;
             Ok(ToolResult::ok(format!(
                 "'{name}' started: ip={} ssh={}",
-                guest_ip_for(inst.slot),
-                inst.ssh_port
+                ssh::ssh_host_for(&inst),
+                ssh::ssh_port_for(&inst)
             )))
         }
         Err(e) => {
-            clear_supervisor_owner(cwd, &inst.name);
+            retire_guest(cwd, &inst).await?;
+            if inst.pending_migration.is_some() {
+                let old = migration::rollback(cwd, inst).await.map_err(|err| {
+                    Error::Other(format!("boot failed: {e}, rollback pending: {err}"))
+                })?;
+                return Err(Error::Other(format!(
+                    "boot failed: {e}, restored {:?} disk and state",
+                    old.backend
+                )));
+            }
             inst.state = VmState::Stopped;
             inst.started_project = None;
             save_instance(cwd, &inst).map_err(|e| Error::Other(e.to_string()))?;
@@ -331,85 +412,270 @@ async fn start_instance(cwd: &Path, mut inst: VmInstance) -> Result<ToolResult> 
     }
 }
 
-pub async fn release_project_vms(cwd: &Path) {
-    for mut inst in instances_on_disk(cwd) {
-        let running = matches!(inst.state, VmState::Running | VmState::Starting);
-        let owns = super::backend::supervisor_owned_by(cwd, &inst.name);
-        if !running && !owns {
-            continue;
-        }
-        retire_guest(cwd, &inst).await;
-        if running {
-            inst.state = VmState::Stopped;
-            inst.started_project = None;
-            inst.updated_at = chrono::Utc::now().timestamp();
-            if let Err(error) = save_instance(cwd, &inst) {
-                tracing::warn!(name = %inst.name, %error, "persisting stopped VM failed");
-            }
+async fn setup_workspace(cwd: &Path, inst: &VmInstance) -> Result<()> {
+    // Older VM disks were built with --disable-gpu. Upgrade their browser
+    // service in place so existing projects get software WebGL too, while
+    // newly built images already contain the same flags.
+    ensure_browser_webgl(cwd, inst).await;
+    super::project::initialize(cwd, inst)
+        .await
+        .map_err(|e| Error::Other(format!("{e:#}")))?;
+    if super::backend::is_native(cwd) && super::workspace_migration::needs_metadata_import(cwd) {
+        super::project::import_native_metadata(cwd, inst)
+            .await
+            .map_err(|e| Error::Other(format!("{e:#}")))?;
+        super::workspace_migration::mark_metadata_imported(cwd)
+            .map_err(|e| Error::Other(format!("{e:#}")))?;
+    }
+    super::github::ensure(cwd, inst).await;
+    Ok(())
+}
+
+async fn ensure_browser_webgl(cwd: &Path, inst: &VmInstance) {
+    const SCRIPT: &str = r#"set -eu
+unit=/etc/systemd/system/chromium-cdp.service
+test -f "$unit" || exit 0
+grep -q -- '--enable-unsafe-swiftshader' "$unit" && exit 0
+grep -q -- '--disable-gpu' "$unit" || exit 0
+sed -i 's/--disable-gpu/--ignore-gpu-blocklist --enable-unsafe-swiftshader --use-gl=angle --use-angle=swiftshader/' "$unit"
+systemctl daemon-reload
+systemctl restart chromium-cdp.service
+"#;
+    if matches!(ssh::exec(cwd, inst, SCRIPT, 20).await, Ok((0, _))) {
+        let marker = instance_dir(cwd, &inst.name).join("browser-webgl.ready");
+        if let Err(error) = std::fs::write(marker, format!("{}\n", inst.image)) {
+            tracing::warn!(%error, "could not persist VM WebGL setup marker");
         }
     }
 }
 
-async fn retire_guest(cwd: &Path, inst: &VmInstance) {
-    if matches!(inst.state, VmState::Running | VmState::Starting)
-        || super::backend::supervisor_owned_by(cwd, &inst.name)
+pub async fn release_project_vms(cwd: &Path, force: bool) -> anyhow::Result<()> {
+    let _transfer = super::workspace::TRANSFER.lock().await;
+    let _guard = VM_LIFECYCLE_LOCK.lock().await;
+    let mut guests = Vec::new();
+    let records = instances_on_disk(cwd);
+    if !force
+        && super::backend::vm_mode_for(cwd)
+        && !is_native(cwd)
+        && instance_dir(cwd, "default")
+            .join("sync-pending")
+            .try_exists()?
+        && !supervisor_owned_by(cwd, "default")
     {
-        if let Err(error) = backend_for(inst).stop(cwd, inst).await {
-            tracing::warn!(name = %inst.name, %error, "stopping VM failed");
+        anyhow::bail!("VM recovery is still pending");
+    }
+    if supervisor_owned_by(cwd, "default") && !records.iter().any(|i| i.name == "default") {
+        anyhow::bail!("cannot read active VM state");
+    }
+    for record in records {
+        if !supervisor_owned_by(cwd, &record.name) {
+            continue;
+        }
+        let lock = migration::lock(cwd, &record.name)?;
+        let inst =
+            load_instance(cwd, &record.name).ok_or_else(|| anyhow::anyhow!("VM state missing"))?;
+        if !supervisor_owned_by(cwd, &inst.name) {
+            continue;
+        }
+        super::sync::flush(cwd, &inst, force).await?;
+        guests.push((lock, inst));
+    }
+    for (_lock, inst) in guests {
+        stop_and_save(cwd, inst).await?;
+    }
+    Ok(())
+}
+
+async fn stop_and_save(cwd: &Path, mut inst: VmInstance) -> anyhow::Result<()> {
+    retire_guest(cwd, &inst).await?;
+    inst.state = VmState::Stopped;
+    inst.started_project = None;
+    inst.updated_at = chrono::Utc::now().timestamp();
+    Ok(save_instance(cwd, &inst)?)
+}
+
+/// Serialize the final sync, shutdown and cold copy with tools, desktop sync
+/// and other VM supervisors. The caller fences project switches and runs.
+pub async fn migrate_workspace(
+    cwd: &Path,
+    action: super::workspace_migration::MigrationAction,
+) -> anyhow::Result<PathBuf> {
+    use super::workspace_migration::{self, MigrationAction};
+    use anyhow::{ensure, Context};
+
+    let transfer = super::workspace::TRANSFER.lock().await;
+    let lifecycle = VM_LIFECYCLE_LOCK.lock().await;
+    let lock = migration::lock(cwd, "default")?;
+    let migrate = action == MigrationAction::Migrate;
+    ensure!(
+        if migrate {
+            super::project::project_mode(cwd) == super::project::ProjectMode::Hybrid
+        } else {
+            workspace_migration::can_rollback(cwd)
+        },
+        "工作区模式已变化或不支持此操作，请刷新项目列表"
+    );
+    super::backend::reclaim_orphan_owner(cwd, "default")
+        .await
+        .map_err(|error| anyhow::anyhow!(error))?;
+    ensure!(
+        !super::backend::other_owner_live(cwd, "default")
+            && !instances_on_disk(cwd).iter().any(|i| i.name != "default"
+                && (supervisor_owned_by(cwd, &i.name)
+                    || super::backend::supervisor_process_up(cwd, i))),
+        "还有其他 VM 在运行，请先停止后重试"
+    );
+    let mut inst = load_instance(cwd, "default").context("找不到原有 VM，已取消工作区切换")?;
+    ensure!(
+        !foreign_guest_live(cwd, &inst) && inst.pending_migration.is_none(),
+        "VM 被其他项目占用或后端迁移尚未完成"
+    );
+    if !guest_running_for_project(cwd, &inst) {
+        ensure!(
+            !super::backend::supervisor_process_up(cwd, &inst) && inst.state == VmState::Stopped,
+            "VM 尚未安全停机"
+        );
+        // A stopped native image can be rolled back even if it cannot boot.
+        // Hybrid always requires a final live reconciliation. Never create
+        // a replacement image when the source is missing.
+        if migrate {
+            start_instance(cwd, inst).await?;
+            inst = load_instance(cwd, "default").context("无法读取启动后的 VM 状态")?;
+        }
+    }
+    let mut files = None;
+    if guest_running_for_project(cwd, &inst) {
+        super::sync::flush(cwd, &inst, false).await?;
+        if migrate {
+            files = super::sync::lock_files(cwd, &inst, true).await?;
+            ensure!(files.is_some(), "项目仍在同步，请稍后重试");
+            ensure!(
+                matches!(ssh::exec(cwd, &inst, "sync", 15).await, Ok((0, _))),
+                "无法确认混合工作区已写入 VM 磁盘"
+            );
+        }
+        stop_and_save(cwd, inst).await?;
+    } else {
+        ensure!(!migrate, "VM 尚未就绪，无法完成最终同步");
+    }
+    let path = cwd.to_owned();
+    let archive = tokio::task::spawn_blocking(move || {
+        // Keep ownership in the blocking task even if the socket disconnects.
+        let _guards = (transfer, lifecycle, lock, files);
+        workspace_migration::change_mode(&path, action)
+    })
+    .await??;
+    Ok(archive)
+}
+
+async fn retire_guest(cwd: &Path, inst: &VmInstance) -> Result<()> {
+    super::github::stop(cwd, inst).await;
+    if supervisor_owned_by(cwd, &inst.name) {
+        if super::backend::supervisor_process_up(cwd, inst) {
+            if inst.state == VmState::Running {
+                let _ = ssh::exec(cwd, inst, "sync", 10).await;
+            }
+            backend_for(inst)
+                .stop(cwd, inst)
+                .await
+                .map_err(Error::Other)?;
         }
         clear_supervisor_owner(cwd, &inst.name);
     }
+    Ok(())
 }
 
-/// Background session prewarm: if `vm.defaultExecution` is "vm" (the default),
-/// bring the default instance up ahead of first use so the first VM-bound tool
-/// call doesn't pay the cold-boot latency. No-op when the setting is "host".
-/// Idempotent and safe to call unconditionally at serve startup — a VM that is
-/// already running short-circuits immediately. Errors are logged, not fatal:
-/// a failed prewarm just means the first real call pays the cold boot.
-pub async fn prewarm_default(cwd: &Path) {
-    let settings = load_vm_settings();
-    let mode = settings.default_execution.as_deref().unwrap_or("vm");
-    if mode != "vm" {
-        return;
-    }
-    let name = "default";
+// Callers hold VM_LIFECYCLE_LOCK across the entire load/create/start transition.
+async fn ensure_locked(cwd: &Path, name: &str, image: Option<String>) -> Result<VmInstance> {
+    let _lock = migration::lock(cwd, name)?;
     let inst = match load_instance(cwd, name) {
-        Some(i) => i,
-        None => match create_instance(cwd, name, None) {
-            Ok(_) => match load_instance(cwd, name) {
-                Some(i) => i,
-                None => {
-                    tracing::warn!("vm prewarm: instance vanished after create");
-                    return;
-                }
-            },
-            Err(e) => {
-                tracing::warn!(error = %e, "vm prewarm: create failed");
-                return;
-            }
-        },
+        Some(inst) => inst,
+        None => {
+            create_instance(cwd, name, image)?;
+            load_instance(cwd, name)
+                .ok_or_else(|| Error::Other(format!("VM {name:?} vanished after create")))?
+        }
     };
-    if guest_ready_for_project(cwd, &inst) {
-        return;
+    if guest_running_for_project(cwd, &inst) {
+        // A running VM has already completed setup during start/prewarm. File
+        // reads and project snapshots call `ensure` frequently, so repeating
+        // browser, metadata, and GitHub bridge setup here turned every read
+        // into several SSH round trips. Only resume setup for an interrupted
+        // native migration or an unfinished initial workspace.
+        if workspace_setup_needed(cwd) {
+            setup_workspace(cwd, &inst).await?;
+        } else if browser_webgl_setup_needed(cwd, &inst) {
+            // Keep the one-time compatibility upgrade for disks created by
+            // older images without making every read repeat the SSH probe.
+            ensure_browser_webgl(cwd, &inst).await;
+        }
+        return Ok(inst);
     }
-    retire_guest(cwd, &inst).await;
-    match start_instance(cwd, inst).await {
-        Ok(r) => tracing::info!(result = %r.data, "vm prewarm: default instance ready"),
-        Err(e) => tracing::warn!(error = %e, "vm prewarm: start failed"),
+    retire_guest(cwd, &inst).await?;
+    start_instance(cwd, inst).await?;
+    load_instance(cwd, name)
+        .filter(|i| guest_ready_for_project(cwd, i))
+        .ok_or_else(|| Error::Other(format!("VM {name:?} lost project binding during startup")))
+}
+
+fn workspace_setup_needed(cwd: &Path) -> bool {
+    !super::project::ready(cwd)
+        || (super::backend::is_native(cwd)
+            && super::workspace_migration::needs_metadata_import(cwd))
+}
+
+fn browser_webgl_setup_needed(cwd: &Path, inst: &VmInstance) -> bool {
+    let marker = instance_dir(cwd, &inst.name).join("browser-webgl.ready");
+    std::fs::read_to_string(marker)
+        .map(|value| value.trim() != inst.image)
+        .unwrap_or(true)
+}
+
+/// Join an in-flight prewarm. Only VM-mode default guests auto-start.
+pub async fn ready_instance(cwd: &Path, name: &str) -> std::result::Result<VmInstance, String> {
+    if !instance_name_ok(name) {
+        return Err("invalid VM name".into());
+    }
+    let _guard = VM_LIFECYCLE_LOCK.lock().await;
+    ready_instance_locked(cwd, name).await
+}
+
+pub(super) async fn ready_instance_locked(
+    cwd: &Path,
+    name: &str,
+) -> std::result::Result<VmInstance, String> {
+    if name == "default" && super::backend::vm_mode_for(cwd) {
+        return ensure_locked(cwd, name, None)
+            .await
+            .map_err(|e| e.to_string());
+    }
+    load_instance(cwd, name)
+        .filter(|i| guest_ready_for_project(cwd, i))
+        .ok_or_else(|| format!("VM {name:?} is not ready for this project. Run Vm ensure first."))
+}
+
+pub async fn prewarm_default(cwd: &Path) {
+    let _transfer = super::workspace::TRANSFER.lock().await;
+    let _guard = VM_LIFECYCLE_LOCK.lock().await;
+    if super::backend::vm_mode_for(cwd) {
+        match ensure_locked(cwd, "default", None).await {
+            Ok(inst)
+                if !is_native(cwd)
+                    && !super::workspace_migration::restored(cwd)
+                    && settings_for(cwd).workspace_mode.as_deref() == Some("isolated") =>
+            {
+                super::align::run(cwd, &inst, false).await;
+            }
+            Err(error) => tracing::warn!(%error,"VM prewarm failed"),
+            _ => {}
+        }
     }
 }
 
 fn pick_backend(settings: &super::backend::VmSettings) -> VmBackend {
     match settings.backend.as_deref() {
-        Some("qemu") => VmBackend::Qemu,
         Some("firecracker") => VmBackend::Firecracker,
-        _ => {
-            #[cfg(target_os = "linux")]
-            { VmBackend::Firecracker }
-            #[cfg(not(target_os = "linux"))]
-            { VmBackend::Qemu }
-        }
+        _ => VmBackend::Qemu,
     }
 }
 
@@ -435,13 +701,12 @@ impl Tool for VmExecTool {
     }
     fn prompt_guidelines(&self) -> &[&str] {
         &[
-            "Prefer running tasks in the VM by default: use VmExec/VmFs/VmBrowser for building, running untrusted or network-facing code, browsing, and scratch work. Reach for the host Bash/Write/Edit tools only when the task is specifically about the host machine (host paths, host services, this repo's own files) or the user asks for the host.",
-            "Call `Vm ensure` once before VM work — it creates+starts the instance if needed and returns immediately if it is already running.",
-            "The VM is disposable Linux. Install packages freely with apt; they persist in the instance disk. The selected project directory is NFS-mounted at /workspace when the guest boots (same files as the host), and VmExec starts there. A project switch stops the previous guest. When vm.defaultExecution is vm, this project's guest boots so /workspace is the newly selected directory. VmFs put/get moves files outside the project.",
+            "In VM mode the default VM starts automatically. Use VmBrowser for web UI, VmDesktop for GUI applications and VmExec for shell commands. Bash and project file tools also use the guest. Do not switch to host tools if the VM fails.",
+            "VmExec starts in the selected project, mounted at /workspace or synchronized into /workspace/<project> in isolated mode. Prefer relative paths. Packages persist on the project VM disk across sessions.",
         ]
     }
-    async fn check_permissions(&self, _input: &Value, _ctx: &ToolCtx<'_>) -> PermissionDecision {
-        PermissionDecision::allow()
+    async fn check_permissions(&self, input: &Value, ctx: &ToolCtx<'_>) -> PermissionDecision {
+        crate::builtin::BashTool.check_permissions(input, ctx).await
     }
     fn input_schema(&self) -> Value {
         json!({
@@ -455,7 +720,7 @@ impl Tool for VmExecTool {
         })
     }
     fn is_read_only(&self, input: &Value) -> bool {
-        matches!(input["type"].as_str(), None) // exec always mutates? keep simple: false
+        crate::builtin::BashTool.is_read_only(input)
     }
     fn is_concurrency_safe(&self, _input: &Value) -> bool {
         true
@@ -464,35 +729,90 @@ impl Tool for VmExecTool {
         &self,
         input: Value,
         ctx: &ToolCtx<'_>,
-        _cancel: CancellationToken,
+        cancel: CancellationToken,
     ) -> Result<ToolResult> {
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
         let name = input["vm"].as_str().unwrap_or("default");
         let command = input["command"].as_str().unwrap_or_default().to_string();
         let timeout_ms = input["timeoutMs"].as_u64().unwrap_or(60_000);
-        let Some(inst) = load_instance(ctx.cwd, name) else {
-            return Ok(ToolResult::error(format!("no VM instance {name:?} — create+start first")));
+        let isolated = settings_for(ctx.cwd).workspace_mode.as_deref() == Some("isolated");
+        let (inst, _transfer) = super::workspace::prepare(ctx.cwd, name, isolated).await?;
+        let workdir = if isolated {
+            super::workspace::workspace_root(ctx.cwd)
+        } else {
+            let mount = super::firecracker::WORKSPACE_MOUNT;
+            let mount_check = format!("mountpoint -q {mount}");
+            let (status, _) = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(Error::Cancelled),
+                result = ssh::exec(ctx.cwd, &inst, &mount_check, 15) => result.map_err(Error::Other)?,
+            };
+            if status != 0 {
+                return Err(Error::Other(format!("VM workspace {mount} is not mounted")));
+            }
+            mount.to_string()
         };
-        if !guest_ready_for_project(ctx.cwd, &inst) {
-            return Ok(ToolResult::error(format!(
-                "VM {name:?} is not bound to this project (state={:?}). Call Vm {{\"type\":\"ensure\"}} so /workspace is this project's directory.",
-                inst.state
-            )));
-        }
-        // The project is NFS-mounted at /workspace when the host exported it, so
-        // land there by default; fall back to root's home if the mount failed.
+        let command = super::bash_route::translate_to_workspace(
+            &command,
+            &ctx.cwd.to_string_lossy(),
+            &workdir,
+        );
         let cmdline = format!(
             "bash -lc {}",
             shell_quote(&format!(
-                "cd {} 2>/dev/null || true\n{command}",
-                super::firecracker::WORKSPACE_MOUNT
+                "cd {} || exit 1\n{command}",
+                shell_quote(&workdir)
             ))
         );
-        match ssh::exec(ctx.cwd, &inst, &cmdline, timeout_ms / 1000).await {
-            Ok((code, out)) => Ok(ToolResult::ok(format!(
-                "[exit {code}]\n{out}"
-            ))),
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(Error::Cancelled),
+            result = ssh::exec_network(ctx.cwd, &inst, &cmdline, timeout_ms / 1000) => result,
+        };
+        if isolated {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(Error::Cancelled),
+                result = super::sync::reconcile(ctx.cwd, &inst) => result?,
+            }
+        }
+        match result {
+            Ok((code, out)) => Ok(ToolResult::ok(format!("[exit {code}]\n{out}"))),
             Err(e) => Ok(ToolResult::error(e)),
         }
+    }
+}
+
+fn vm_permission(input: &Value) -> PermissionDecision {
+    match input["type"].as_str() {
+        Some("destroy") => PermissionDecision::ask(
+            "destroying a persistent VM deletes its disk and cannot be undone",
+        ),
+        _ => PermissionDecision::allow(),
+    }
+}
+
+fn vmfs_permission(input: &Value) -> PermissionDecision {
+    match input["type"].as_str() {
+        Some("put") => {
+            PermissionDecision::ask("copying a host file into the VM requires permission")
+        }
+        Some("get") => {
+            PermissionDecision::ask("copying a VM file onto the host requires permission")
+        }
+        _ => PermissionDecision::allow(),
+    }
+}
+
+fn browser_permission(input: &Value) -> PermissionDecision {
+    match input["type"].as_str() {
+        Some("snapshot") | Some("screenshot") | Some("list-tabs") => PermissionDecision::allow(),
+        Some(action) => PermissionDecision::ask(format!(
+            "browser action `{action}` can alter a logged-in session or execute code"
+        )),
+        None => PermissionDecision::ask("browser action requires permission"),
     }
 }
 
@@ -527,8 +847,8 @@ impl Tool for VmFsTool {
             "put uses scp -r: both files and directories work.",
         ]
     }
-    async fn check_permissions(&self, _input: &Value, _ctx: &ToolCtx<'_>) -> PermissionDecision {
-        PermissionDecision::allow()
+    async fn check_permissions(&self, input: &Value, _ctx: &ToolCtx<'_>) -> PermissionDecision {
+        vmfs_permission(input)
     }
     fn input_schema(&self) -> Value {
         json!({
@@ -546,6 +866,9 @@ impl Tool for VmFsTool {
     fn is_read_only(&self, input: &Value) -> bool {
         matches!(input["type"].as_str(), Some("list"))
     }
+    fn is_destructive(&self, input: &Value) -> bool {
+        matches!(input["type"].as_str(), Some("put") | Some("get"))
+    }
     fn is_concurrency_safe(&self, _input: &Value) -> bool {
         false // scp copies race on same paths
     }
@@ -557,12 +880,13 @@ impl Tool for VmFsTool {
     ) -> Result<ToolResult> {
         let name = input["vm"].as_str().unwrap_or("default");
         let action = input["type"].as_str().unwrap_or_default();
-        let Some(inst) = load_instance(ctx.cwd, name) else {
-            return Ok(ToolResult::error(format!("no VM instance {name:?}")));
-        };
-        if inst.state != VmState::Running {
-            return Ok(ToolResult::error(format!("VM {name:?} not running")));
+        if is_native(ctx.cwd) && matches!(action, "put" | "get") {
+            return Err(Error::Other(
+                "VM 原生项目没有宿主机工作副本，请直接使用项目文件工具".into(),
+            ));
         }
+        let isolated = settings_for(ctx.cwd).workspace_mode.as_deref() == Some("isolated");
+        let (inst, _transfer) = super::workspace::prepare(ctx.cwd, name, isolated).await?;
         match action {
             "put" => {
                 let local = input["localPath"].as_str().unwrap_or_default();
@@ -570,15 +894,24 @@ impl Tool for VmFsTool {
                 if local.is_empty() || vm_path.is_empty() {
                     return Ok(ToolResult::error("localPath and vmPath required"));
                 }
-                let host = resolve_host_path(ctx.cwd, local);
+                let host = super::workspace::local_path(ctx.cwd, local)?;
                 if !host.exists() {
                     return Ok(ToolResult::error(format!("{} not found", host.display())));
                 }
                 // ensure remote dir exists
                 let parent = parent_of(vm_path);
-                let _ = ssh::exec(ctx.cwd, &inst, &format!("mkdir -p {}", shell_quote(&parent)), 15).await;
+                let _ = ssh::exec(
+                    ctx.cwd,
+                    &inst,
+                    &format!("mkdir -p {}", shell_quote(&parent)),
+                    15,
+                )
+                .await;
                 match ssh::put(ctx.cwd, &inst, &host, vm_path).await {
-                    Ok(()) => Ok(ToolResult::ok(format!("put {} → vm:{vm_path}", host.display()))),
+                    Ok(()) => Ok(ToolResult::ok(format!(
+                        "put {} → vm:{vm_path}",
+                        host.display()
+                    ))),
                     Err(e) => Ok(ToolResult::error(e)),
                 }
             }
@@ -587,8 +920,15 @@ impl Tool for VmFsTool {
                 if vm_path.is_empty() {
                     return Ok(ToolResult::error("vmPath required"));
                 }
+                if crate::sensitive::is_sensitive_guest_path(vm_path) {
+                    return Err(Error::Other(
+                        "VM file tools refuse guest paths that may contain credentials".into(),
+                    ));
+                }
                 let spool = ssh::spool_dir(ctx.cwd, name);
-                tokio::fs::create_dir_all(&spool).await.map_err(|e| Error::Other(e.to_string()))?;
+                tokio::fs::create_dir_all(&spool)
+                    .await
+                    .map_err(|e| Error::Other(e.to_string()))?;
                 let file_name = Path::new(vm_path)
                     .file_name()
                     .map(|s| s.to_string_lossy().to_string())
@@ -600,7 +940,8 @@ impl Tool for VmFsTool {
                         Ok(ToolResult::ok(format!(
                             "got vm:{vm_path} → {} ({})",
                             local.display(),
-                            meta.map(|m| format!("{} bytes", m.len())).unwrap_or_default()
+                            meta.map(|m| format!("{} bytes", m.len()))
+                                .unwrap_or_default()
                         )))
                     }
                     Err(e) => Ok(ToolResult::error(e)),
@@ -622,15 +963,6 @@ impl Tool for VmFsTool {
             }
             other => Ok(ToolResult::error(format!("unknown action {other:?}"))),
         }
-    }
-}
-
-fn resolve_host_path(cwd: &Path, p: &str) -> PathBuf {
-    let path = Path::new(p);
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        cwd.join(path)
     }
 }
 
@@ -670,8 +1002,8 @@ impl Tool for VmBrowserTool {
             "Snapshots carry precise coordinates; screenshots are for the user, not the model.",
         ]
     }
-    async fn check_permissions(&self, _input: &Value, _ctx: &ToolCtx<'_>) -> PermissionDecision {
-        PermissionDecision::allow()
+    async fn check_permissions(&self, input: &Value, _ctx: &ToolCtx<'_>) -> PermissionDecision {
+        browser_permission(input)
     }
     fn input_schema(&self) -> Value {
         json!({
@@ -696,7 +1028,22 @@ impl Tool for VmBrowserTool {
         })
     }
     fn is_read_only(&self, input: &Value) -> bool {
-        matches!(input["type"].as_str(), Some("snapshot") | Some("screenshot"))
+        matches!(
+            input["type"].as_str(),
+            Some("snapshot") | Some("screenshot") | Some("list-tabs")
+        )
+    }
+    fn is_destructive(&self, input: &Value) -> bool {
+        matches!(
+            input["type"].as_str(),
+            Some("navigate")
+                | Some("click")
+                | Some("type")
+                | Some("key")
+                | Some("scroll")
+                | Some("eval")
+                | Some("new-tab")
+        )
     }
     fn is_concurrency_safe(&self, _input: &Value) -> bool {
         true
@@ -708,13 +1055,13 @@ impl Tool for VmBrowserTool {
         _cancel: CancellationToken,
     ) -> Result<ToolResult> {
         let name = input["vm"].as_str().unwrap_or("default");
-        let action = input["type"].as_str().unwrap_or_default();
-        let Some(inst) = load_instance(ctx.cwd, name) else {
-            return Ok(ToolResult::error(format!("no VM instance {name:?}")));
-        };
-        if inst.state != VmState::Running {
-            return Ok(ToolResult::error(format!("VM {name:?} not running")));
+        let native = is_native(ctx.cwd);
+        if native && name != "default" {
+            return Err(Error::Other("Only the project browser is available".into()));
         }
+        let action = input["type"].as_str().unwrap_or_default();
+        let isolated = settings_for(ctx.cwd).workspace_mode.as_deref() == Some("isolated");
+        let (inst, _transfer) = super::workspace::prepare(ctx.cwd, name, isolated).await?;
         match action {
             "navigate" => {
                 let url = input["url"].as_str().unwrap_or("about:blank");
@@ -726,18 +1073,30 @@ impl Tool for VmBrowserTool {
                 }
             }
             "snapshot" => match super::cdp::eval(&inst, SNAPSHOT_JS).await {
-                Ok(v) => Ok(ToolResult::ok(v.as_str().unwrap_or("(empty snapshot)").to_string())),
+                Ok(v) => Ok(ToolResult::ok(
+                    v.as_str().unwrap_or("(empty snapshot)").to_string(),
+                )),
                 Err(e) => Ok(ToolResult::error(e)),
             },
             "screenshot" => {
                 let full = input["fullPage"].as_bool().unwrap_or(false);
                 match super::cdp::screenshot(&inst, full).await {
                     Ok(b64) => {
+                        if native {
+                            let bytes = crate::base64_decode(&b64).map_err(Error::Other)?;
+                            let path = ssh::save_screenshot(ctx.cwd, &inst, &bytes)
+                                .await
+                                .map_err(Error::Other)?;
+                            return Ok(ToolResult::ok(format!(
+                                "VM screenshot: {path} ({} bytes). Use Bash for image processing or snapshot for DOM details.",
+                                bytes.len()
+                            )).in_vm());
+                        }
                         let spool = ssh::spool_dir(ctx.cwd, name);
                         let _ = tokio::fs::create_dir_all(&spool).await;
                         let n = SHOT_SEQ.fetch_add(1, Ordering::SeqCst);
                         let path = spool.join(format!("shot-{n}.png"));
-                        let bytes = base64_decode(&b64).map_err(|e| Error::Other(e))?;
+                        let bytes = crate::base64_decode(&b64).map_err(Error::Other)?;
                         tokio::fs::write(&path, &bytes)
                             .await
                             .map_err(|e| Error::Other(e.to_string()))?;
@@ -762,7 +1121,11 @@ impl Tool for VmBrowserTool {
                 let text = input["text"].as_str().unwrap_or_default();
                 let submit = input["submit"].as_bool().unwrap_or(false);
                 match super::cdp::type_text(&inst, text, submit).await {
-                    Ok(()) => Ok(ToolResult::ok(format!("typed {} chars{}", text.len(), if submit { " + Enter" } else { "" }))),
+                    Ok(()) => Ok(ToolResult::ok(format!(
+                        "typed {} chars{}",
+                        text.len(),
+                        if submit { " + Enter" } else { "" }
+                    ))),
                     Err(e) => Ok(ToolResult::error(e)),
                 }
             }
@@ -779,7 +1142,9 @@ impl Tool for VmBrowserTool {
             "eval" => {
                 let expr = input["expression"].as_str().unwrap_or_default();
                 match super::cdp::eval(&inst, expr).await {
-                    Ok(v) => Ok(ToolResult::ok(serde_json::to_string_pretty(&v).unwrap_or_default())),
+                    Ok(v) => Ok(ToolResult::ok(
+                        serde_json::to_string_pretty(&v).unwrap_or_default(),
+                    )),
                     Err(e) => Ok(ToolResult::error(e)),
                 }
             }
@@ -833,32 +1198,6 @@ const SNAPSHOT_JS: &str = r#"(() => {
   return `URL: ${location.href}\nTITLE: ${document.title}\nscrollY: ${scrollY} viewport: ${innerWidth}x${innerHeight}\n\n== text ==\n${text}\n\n== interactive elements ==\n${out.join('\n')}`;
 })()"#;
 
-/// std-only base64 decode (RFC 4648) — avoids a new dependency.
-fn base64_decode(s: &str) -> std::result::Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(s.len() * 3 / 4);
-    let mut buf: u32 = 0;
-    let mut bits = 0u32;
-    for &b in s.as_bytes() {
-        let v = match b {
-            b'A'..=b'Z' => (b - b'A') as u32,
-            b'a'..=b'z' => (b - b'a' + 26) as u32,
-            b'0'..=b'9' => (b - b'0' + 52) as u32,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' | b'\n' | b'\r' => continue,
-            _ => return Err(format!("bad base64 byte {b:#x}")),
-        };
-        buf = (buf << 6) | v;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((buf >> bits) as u8);
-            buf &= (1 << bits) - 1;
-        }
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -866,23 +1205,66 @@ mod tests {
     #[test]
     fn base64_roundtrip() {
         let data = b"hello png \x00\x01\x02".to_vec();
-        // encode
-        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut enc = String::new();
-        for chunk in data.chunks(3) {
-            let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
-            let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
-            enc.push(T[(n >> 18) as usize & 63] as char);
-            enc.push(T[(n >> 12) as usize & 63] as char);
-            enc.push(if chunk.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
-            enc.push(if chunk.len() > 2 { T[n as usize & 63] as char } else { '=' });
-        }
-        assert_eq!(base64_decode(&enc).unwrap(), data);
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let enc = STANDARD.encode(&data);
+        assert_eq!(crate::base64_decode(&enc).unwrap(), data);
+    }
+
+    #[test]
+    fn accepts_wrapped_and_unpadded_base64() {
+        assert_eq!(crate::base64_decode("a=G\r\nk").unwrap(), b"hi");
+        assert_eq!(
+            crate::base64_decode("?").unwrap_err(),
+            "bad base64 byte 0x3f"
+        );
     }
 
     #[test]
     fn shell_quote_escapes() {
         assert_eq!(shell_quote("it's"), "'it'\\''s'");
+    }
+
+    #[test]
+    fn sensitive_vm_actions_require_confirmation() {
+        assert!(matches!(
+            vm_permission(&serde_json::json!({"type": "destroy"})),
+            PermissionDecision::Ask { .. }
+        ));
+        assert!(matches!(
+            vmfs_permission(&serde_json::json!({"type": "put"})),
+            PermissionDecision::Ask { .. }
+        ));
+        assert!(matches!(
+            vmfs_permission(&serde_json::json!({"type": "get"})),
+            PermissionDecision::Ask { .. }
+        ));
+        assert!(matches!(
+            browser_permission(&serde_json::json!({"type": "navigate"})),
+            PermissionDecision::Ask { .. }
+        ));
+        assert!(matches!(
+            browser_permission(&serde_json::json!({"type": "eval"})),
+            PermissionDecision::Ask { .. }
+        ));
+        assert!(browser_permission(&serde_json::json!({"type": "snapshot"})).is_allow());
+        assert!(VmFsTool.is_destructive(&serde_json::json!({"type": "put"})));
+        assert!(VmBrowserTool.is_destructive(&serde_json::json!({"type": "navigate"})));
+        assert!(!VmBrowserTool.is_destructive(&serde_json::json!({"type": "snapshot"})));
+    }
+
+    #[tokio::test]
+    async fn tools_wait_for_pending_lifecycle_transitions() {
+        let root = tempfile::tempdir().unwrap();
+        let guard = VM_LIFECYCLE_LOCK.lock().await;
+        let mut ready = Box::pin(ready_instance(root.path(), "missing-named-guest"));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut ready)
+                .await
+                .is_err()
+        );
+        drop(guard);
+        assert!(ready.await.is_err());
+        assert!(ready_instance(root.path(), "../default").await.is_err());
     }
 
     #[tokio::test]
@@ -906,14 +1288,24 @@ mod tests {
             cdp_port: 0,
             vnc_port: 0,
             started_project: Some(project.to_string_lossy().into_owned()),
+            pending_migration: None,
         };
         save_instance(&project, &inst).unwrap();
         write_supervisor_owner(&project, &name).unwrap();
         assert!(crate::vm::backend::supervisor_owned_by(&project, &name));
 
-        release_project_vms(&project).await;
+        // A dead supervisor cannot certify the isolated worktree. Keep
+        // ownership and recovery state until an explicit override.
+        let dir = instance_dir(&project, &name);
+        std::fs::write(dir.join("sync-v2.json"), b"{}").unwrap();
+        assert!(release_project_vms(&project, false).await.is_err());
+        assert!(supervisor_owned_by(&project, &name));
+        assert!(dir.join("sync-pending").exists());
+        release_project_vms(&project, true).await.unwrap();
+        assert!(dir.join("sync-pending").exists());
 
-        let raw = std::fs::read_to_string(instance_dir(&project, &name).join("state.json")).unwrap();
+        let raw =
+            std::fs::read_to_string(instance_dir(&project, &name).join("state.json")).unwrap();
         let saved: VmInstance = serde_json::from_str(&raw).unwrap();
         assert_eq!(saved.state, VmState::Stopped);
         assert!(saved.started_project.is_none());

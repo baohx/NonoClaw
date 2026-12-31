@@ -16,6 +16,10 @@ tokio-util = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 schemars = { workspace = true }
+sha2 = "0.10"
+sha1 = "0.10"
+base64 = "0.22"
+tempfile = "3"
 thiserror = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
@@ -26,9 +30,14 @@ glob = { workspace = true }
 uuid = { workspace = true }
 serde_yaml = "0.9"
 reqwest = { workspace = true }
+axum = { workspace = true }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+git2 = { version = "0.20.4", default-features = false }
 
-[dev-dependencies]
-tempfile = "3"
+[target.'cfg(unix)'.dependencies]
+ring = "0.17"
+rustix = { version = "1", features = ["fs", "process"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Linux Landlock LSM sandbox for Bash commands (workspace-write / read-only).

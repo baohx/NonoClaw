@@ -17,7 +17,9 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -390,6 +392,7 @@ mod secure {
             Ok(())
         }
 
+        #[cfg(test)]
         fn replace(&self, source: &OsStr, destination: &OsStr) -> io::Result<()> {
             let source = Self::c_name(source)?;
             let destination = Self::c_name(destination)?;
@@ -569,6 +572,7 @@ mod secure {
     #[derive(Debug)]
     struct SnapshotCandidate {
         order: u64,
+        #[cfg(test)]
         file: File,
     }
 
@@ -692,6 +696,7 @@ mod secure {
         Ok(content)
     }
 
+    #[cfg(test)]
     fn transaction_matches_resource(
         resource: &ValidatedResource,
         transaction: &OsStr,
@@ -733,6 +738,7 @@ mod secure {
         Ok(())
     }
 
+    #[cfg(test)]
     fn clear_recovery_records(resource: &ValidatedResource) -> io::Result<()> {
         let records = transaction_records(&resource.parent)?;
         for record in records {
@@ -967,12 +973,16 @@ mod secure {
             else {
                 continue;
             };
-            let file = match directory.open_regular(&name) {
+            let _file = match directory.open_regular(&name) {
                 Ok(file) => file,
                 Err(_) => continue,
             };
             if best.as_ref().is_none_or(|current| order > current.order) {
-                best = Some(SnapshotCandidate { order, file });
+                best = Some(SnapshotCandidate {
+                    order,
+                    #[cfg(test)]
+                    file: _file,
+                });
             }
         }
         Ok(best)
@@ -1027,12 +1037,16 @@ mod secure {
                     "legacy evolution timestamp overflows snapshot order",
                 ));
             };
-            let file = match directory.open_regular(&name) {
+            let _file = match directory.open_regular(&name) {
                 Ok(file) => file,
                 Err(_) => continue,
             };
             if best.as_ref().is_none_or(|current| order > current.order) {
-                best = Some(SnapshotCandidate { order, file });
+                best = Some(SnapshotCandidate {
+                    order,
+                    #[cfg(test)]
+                    file: _file,
+                });
             }
         }
         Ok(best)
@@ -1159,6 +1173,7 @@ mod secure {
         validate_resource(project_nonoclaw, live).map(|resource| resource.identity)
     }
 
+    #[cfg(test)]
     pub(super) fn stage_shadow(
         project_nonoclaw: &Path,
         live: &Path,
@@ -1399,6 +1414,7 @@ mod secure {
         Ok(CommitOutcome::Committed)
     }
 
+    #[cfg(test)]
     pub(super) fn restore(project_nonoclaw: &Path, live: &Path) -> io::Result<bool> {
         let _transaction = EVOLUTION_TRANSACTION
             .lock()
@@ -1456,18 +1472,13 @@ pub(super) fn resource_identity(_project_nonoclaw: &Path, _live: &Path) -> io::R
     Err(unsupported_backend())
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(super) fn stage_shadow(
     project_nonoclaw: &Path,
     live: &Path,
     content: &str,
 ) -> io::Result<PathBuf> {
     secure::stage_shadow(project_nonoclaw, live, content)
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub fn stage_shadow(_project_nonoclaw: &Path, _live: &Path, _content: &str) -> io::Result<PathBuf> {
-    Err(unsupported_backend())
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1488,14 +1499,9 @@ pub fn commit_gated(
     Err(unsupported_backend())
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(super) fn restore(project_nonoclaw: &Path, live: &Path) -> io::Result<bool> {
     secure::restore(project_nonoclaw, live)
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub fn restore(_project_nonoclaw: &Path, _live: &Path) -> io::Result<bool> {
-    Err(unsupported_backend())
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]

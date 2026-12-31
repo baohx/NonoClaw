@@ -101,7 +101,10 @@ cat > /etc/apt/apt.conf.d/99timeout <<'APTCONF'
 Acquire::http::Timeout "30";
 Acquire::https::Timeout "30";
 Acquire::Retries "3";
+Dir::Cache::archives "/var/cache/apt/archives/";
+APT::Keep-Downloaded-Packages "true";
 APTCONF
+mkdir -p /var/cache/apt/archives/partial /var/lib/apt/lists/partial
 
 # --- container self-setup (CN mirror) ---------------------------------------
 sed -i "s|deb.debian.org|$MIRROR|g" /etc/apt/sources.list.d/*.sources 2>/dev/null \
@@ -186,7 +189,10 @@ cat > /etc/apt/apt.conf.d/99timeout <<'APTCONF'
 Acquire::http::Timeout "30";
 Acquire::https::Timeout "30";
 Acquire::Retries "3";
+Dir::Cache::archives "/var/cache/apt/archives/";
+APT::Keep-Downloaded-Packages "true";
 APTCONF
+mkdir -p /var/cache/apt/archives/partial /var/lib/apt/lists/partial
 apt-get -qq update >/dev/null
 # openssh + X deps for headless chromium; socat for the CDP relay below;
 # nfs-common for the shared /workspace mount (the NFS client is built into the
@@ -199,8 +205,9 @@ apt-get -qq update >/dev/null
 # packages). Bookworm's python3-pip already ships /usr/bin/pip.
 apt-get -qq install -y openssh-server chromium xvfb xdotool fonts-noto-cjk \
     ca-certificates curl less procps iproute2 cloud-guest-utils socat x11vnc \
-    nfs-common git ripgrep python3 jq unzip tar gzip \
+    nfs-common git gh ripgrep python3 jq unzip tar gzip \
     build-essential pkg-config libssl-dev python3-dev python3-pip python3-venv \
+    xfce4-session xfwm4 xfce4-panel xfdesktop4 thunar xfce4-terminal dbus-x11 python3-gi gir1.2-gtk-3.0 \
     >/dev/null
 
 # Default dev toolchain. Binaries land in /usr/local/bin and /usr/bin, which
@@ -322,11 +329,50 @@ Environment=DISPLAY=:99
 # mirror the SAME screen the agent drives via CDP. A human VNC viewer and the
 # agent thus share one browser window + profile (hand-off: log in by hand, let
 # the agent continue with the live session). CDP works identically headful.
-ExecStart=/usr/bin/chromium --no-sandbox --disable-gpu \
+ExecStart=/usr/bin/chromium --no-sandbox \
+    --ignore-gpu-blocklist --enable-unsafe-swiftshader \
+    --use-gl=angle --use-angle=swiftshader \
     --remote-debugging-port=9221 --start-maximized \
     --user-data-dir=/root/.chromium-cdp --no-first-run --disable-dev-shm-usage
 Restart=always
 RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+# Full desktop session for the human screen viewer.  Keep it on the same
+# Xvfb display as Chromium so the viewer shows the browser, terminal and file
+# manager together instead of only a headless browser surface.
+cat > /etc/systemd/system/desktop-session.service <<UNIT
+[Unit]
+Description=XFCE desktop session on :99
+After=xvfb.service
+Requires=xvfb.service
+
+[Service]
+Type=simple
+Environment=DISPLAY=:99
+Environment=XDG_RUNTIME_DIR=/run/user/0
+ExecStart=/usr/bin/dbus-run-session -- /usr/bin/startxfce4 --disable-wm-check
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+cat > /etc/systemd/system/desktop-apps.service <<UNIT
+[Unit]
+Description=Desktop terminal and file manager
+After=desktop-session.service workspace-mount.service
+Requires=desktop-session.service
+
+[Service]
+Type=oneshot
+Environment=DISPLAY=:99
+ExecStart=/bin/sh -c 'sleep 3; (xfce4-terminal --title="VM Terminal" >/tmp/vm-terminal.log 2>&1 &); (thunar /workspace >/tmp/vm-thunar.log 2>&1 &)'
+RemainAfterExit=yes
 
 [Install]
 WantedBy=multi-user.target
@@ -372,6 +418,8 @@ WantedBy=multi-user.target
 UNIT
 
 ln -sf /etc/systemd/system/xvfb.service /etc/systemd/system/multi-user.target.wants/xvfb.service
+ln -sf /etc/systemd/system/desktop-session.service /etc/systemd/system/multi-user.target.wants/desktop-session.service
+ln -sf /etc/systemd/system/desktop-apps.service /etc/systemd/system/multi-user.target.wants/desktop-apps.service
 ln -sf /etc/systemd/system/chromium-cdp.service /etc/systemd/system/multi-user.target.wants/chromium-cdp.service
 ln -sf /etc/systemd/system/cdp-relay.service /etc/systemd/system/multi-user.target.wants/cdp-relay.service
 ln -sf /etc/systemd/system/x11vnc.service /etc/systemd/system/multi-user.target.wants/x11vnc.service

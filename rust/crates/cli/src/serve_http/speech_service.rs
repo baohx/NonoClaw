@@ -33,7 +33,7 @@ pub(super) async fn stt_handler(
     Query(params): Query<HashMap<String, String>>,
     mut multipart: Multipart,
 ) -> Response {
-    if !state.authorized_with_headers(&headers, params.get("token").map(String::as_str)) {
+    if !state.control_authorized(&headers, params.get("token").map(String::as_str)) {
         return stt_error(
             StatusCode::UNAUTHORIZED,
             ErrorCode::Authentication,
@@ -43,15 +43,15 @@ pub(super) async fn stt_handler(
         );
     }
     let project = state.project();
-    let key = match project.config().elevenlabs_api_key() {
+    let key = match project.config().environment_value("ELEVENLABS_API_KEY") {
         Some(key) if !key.is_empty() => key,
         _ => {
             return stt_error(
                 StatusCode::NOT_IMPLEMENTED,
                 ErrorCode::Configuration,
-                "speech-to-text is not configured",
+                "speech-to-text requires ELEVENLABS_API_KEY",
                 false,
-                serde_json::json!({ "setting": "elevenlabsApiKey" }),
+                serde_json::json!({ "setting": "env.ELEVENLABS_API_KEY" }),
             )
         }
     };

@@ -37,6 +37,33 @@ impl PermissionGate {
         is_read_only: bool,
         tool_decision: &PermissionResult,
     ) -> PermissionDecision {
+        self.decide_with_destructive(tool_name, is_read_only, false, tool_decision)
+    }
+
+    /// Resolve a tool request while preserving an explicit confirmation step
+    /// for irreversible actions. The bypass mode remains an intentional user
+    /// opt-in, while auto and sandbox modes cannot silently approve deletion,
+    /// sending, or other destructive operations.
+    pub fn decide_with_destructive(
+        &self,
+        tool_name: &str,
+        is_read_only: bool,
+        destructive: bool,
+        tool_decision: &PermissionResult,
+    ) -> PermissionDecision {
+        // Sandbox modes are explicit security contracts. If the platform or
+        // kernel cannot provide the requested OS sandbox, deny before bypass
+        // or allow rules can turn the request into an unrestricted operation.
+        if matches!(
+            self.mode,
+            PermissionMode::SandboxWorkspaceWrite
+                | PermissionMode::SandboxReadOnly
+                | PermissionMode::SandboxStrict
+        ) && !sandbox_available(self.mode)
+        {
+            return PermissionDecision::deny("requested sandbox is unavailable");
+        }
+
         // 1. Explicit disallow wins.
         if self
             .disallowed
@@ -48,11 +75,6 @@ impl PermissionGate {
 
         // 2. Bypass skips everything else.
         if self.mode == PermissionMode::BypassPermissions {
-            return PermissionDecision::allow();
-        }
-
-        // 3. Explicit allow.
-        if self.allowed.iter().any(|p| pattern_matches(p, tool_name)) {
             return PermissionDecision::allow();
         }
 
@@ -78,11 +100,27 @@ impl PermissionGate {
             };
         }
 
+        // Explicit allow applies after hard safety modes have denied writes.
+        if self.allowed.iter().any(|p| pattern_matches(p, tool_name)) {
+            return PermissionDecision::allow();
+        }
+
         // 4c. Sandbox workspace-write: auto-approve writes; the Linux Landlock
         //     sandbox enforces the workspace boundary at the OS level (writes
         //     outside the workspace are rejected by the kernel, not approved).
         if self.mode == PermissionMode::SandboxWorkspaceWrite {
+            if destructive {
+                return PermissionDecision::ask(format!(
+                    "{tool_name} is destructive and needs confirmation"
+                ));
+            }
             return PermissionDecision::allow();
+        }
+
+        if destructive {
+            return PermissionDecision::ask(format!(
+                "{tool_name} is destructive and needs confirmation"
+            ));
         }
 
         // 5. AcceptEdits auto-approves reads + file edits (Write, Edit).
@@ -125,6 +163,22 @@ impl PermissionGate {
             other => other,
         }
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn sandbox_available(mode: PermissionMode) -> bool {
+    let sandbox_mode = match mode {
+        PermissionMode::SandboxWorkspaceWrite => crate::sandbox::SandboxMode::WorkspaceWrite,
+        PermissionMode::SandboxReadOnly => crate::sandbox::SandboxMode::ReadOnly,
+        PermissionMode::SandboxStrict => crate::sandbox::SandboxMode::Strict,
+        _ => return true,
+    };
+    crate::sandbox::probe(sandbox_mode)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn sandbox_available(_mode: PermissionMode) -> bool {
+    false
 }
 
 /// Match a CLI rule pattern against a tool name. Supports exact names,
@@ -216,6 +270,20 @@ mod tests {
     }
 
     #[test]
+    fn destructive_actions_are_not_auto_approved() {
+        let g = PermissionGate::new(PermissionMode::Auto, vec![], vec![]);
+        let d = g.decide_with_destructive("Vm", false, true, &PermissionDecision::allow());
+        assert!(matches!(d, PermissionDecision::Ask { .. }));
+    }
+
+    #[test]
+    fn read_only_sandbox_denies_destructive_actions() {
+        let g = PermissionGate::new(PermissionMode::SandboxReadOnly, vec![], vec![]);
+        let d = g.decide_with_destructive("VmFs", false, true, &PermissionDecision::allow());
+        assert!(matches!(d, PermissionDecision::Deny { .. }));
+    }
+
+    #[test]
     fn headless_resolves_ask_to_deny() {
         let g = PermissionGate::new(PermissionMode::Default, vec![], vec![]);
         let d = g.headless_resolve(PermissionDecision::ask("need perm"));
@@ -230,6 +298,18 @@ mod tests {
             .is_allow());
         assert!(matches!(
             g.decide("Write", false, &PermissionDecision::allow()),
+            PermissionDecision::Deny { .. }
+        ));
+    }
+
+    #[test]
+    fn unavailable_sandbox_is_never_auto_allowed() {
+        if sandbox_available(PermissionMode::SandboxWorkspaceWrite) {
+            return;
+        }
+        let gate = PermissionGate::new(PermissionMode::SandboxWorkspaceWrite, vec![], vec![]);
+        assert!(matches!(
+            gate.decide("Bash", false, &PermissionDecision::allow()),
             PermissionDecision::Deny { .. }
         ));
     }

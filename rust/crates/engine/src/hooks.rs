@@ -347,7 +347,7 @@ pub struct HookRuntime {
     prompt_client: Option<Arc<Client>>,
     default_model: String,
     cancel: CancellationToken,
-    http: reqwest::Client,
+    http: nonoclaw_api::network::RoutedClient,
     events: Arc<Mutex<Vec<RunEvent>>>,
 }
 
@@ -363,7 +363,7 @@ impl HookRuntime {
             prompt_client,
             default_model: default_model.into(),
             cancel,
-            http: reqwest::Client::new(),
+            http: nonoclaw_api::network::RoutedClient::new(|b| b),
             events: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -378,6 +378,22 @@ impl HookRuntime {
 
     pub fn definitions(&self) -> &[(HookType, HookDef)] {
         self.hooks.as_slice()
+    }
+
+    pub(crate) async fn pre_compact(&self, messages: usize, tokens: usize) {
+        let context = compact_context(messages, 0, tokens, 0);
+        self.run(HookType::PreCompact, "*", &context).await;
+    }
+
+    pub(crate) async fn post_compact(
+        &self,
+        removed: usize,
+        kept: usize,
+        before: usize,
+        after: usize,
+    ) {
+        let context = compact_context_for(HookType::PostCompact, removed, kept, before, after);
+        self.run(HookType::PostCompact, "*", &context).await;
     }
 
     /// Run matching hooks for lifecycle events. Decisions are recorded but do
@@ -567,7 +583,7 @@ impl HookRuntime {
         context: &Value,
     ) -> Result<HookDecision, HookRunError> {
         let url = expand_env(&config.url).map_err(|_| HookRunError::Failed("environment"))?;
-        let mut request = self.http.post(url).json(context);
+        let mut request = self.http.current().post(url).json(context);
         for (name, value) in &config.headers {
             let value = expand_env(value).map_err(|_| HookRunError::Failed("environment"))?;
             request = request.header(name, value);
@@ -601,7 +617,9 @@ async fn execute_command(
     context: &Value,
 ) -> Result<HookDecision, HookRunError> {
     let payload = serde_json::to_vec(context).map_err(|_| HookRunError::Failed("serialize"))?;
-    let mut child = tokio::process::Command::new(command)
+    let mut cmd = tokio::process::Command::new(command);
+    nonoclaw_api::network::configure_command(&mut cmd);
+    let mut child = cmd
         .args(args)
         .env("NONOCLAW_HOOK_EVENT", hook_type.to_string())
         .stdin(Stdio::piped())
@@ -617,7 +635,7 @@ async fn execute_command(
     // even though the hook succeeded. The exit status — not the stdin
     // write — is the hook's verdict, so EPIPE here is ignored.
     let stdin_task = tokio::spawn(async move {
-        if let Some(mut stdin) = stdin.as_mut() {
+        if let Some(stdin) = stdin.as_mut() {
             let _ = stdin.write_all(&payload).await;
             let _ = stdin.shutdown().await;
         }

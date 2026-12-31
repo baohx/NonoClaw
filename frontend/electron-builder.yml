@@ -15,7 +15,10 @@ directories:
 files:
   - dist/**/*
   - desktop/main.cjs
+  - desktop/quit.cjs
+  - desktop/mobile-tunnel.cjs
   - desktop/preload.cjs
+  - desktop/preferences/**/*
 
 extraResources:
   # nonoclaw binary → resources/nonoclaw/bin/
@@ -29,8 +32,7 @@ extraResources:
       - nonoclaw
       - nonoclaw.exe
   # SPA bundle → resources/nonoclaw/frontend/dist/
-  # (main.cjs sets server cwd to resources/nonoclaw so static_service's
-  #  first candidate cwd/frontend/dist resolves)
+  # static_service.rs resolves it relative to the bundled backend binary.
   - from: dist/
     to: nonoclaw/frontend/dist
 

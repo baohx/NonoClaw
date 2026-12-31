@@ -3,7 +3,7 @@
 //! Linux + KVM  → Firecracker backend (run inside a docker "jailer" container:
 //!                cap-drop ALL + NET_ADMIN, /dev/kvm + /dev/net/tun passthrough,
 //!                host network ns so the tap device lands on the host).
-//! macOS / no KVM → QEMU backend (Hypervisor.framework accel, user-mode net +
+//! macOS / Linux → QEMU backend (Hypervisor.framework accel, user-mode net +
 //!                hostfwd; works fully unprivileged).
 //!
 //! Instance directories under the per-project NonoClaw data root:
@@ -20,11 +20,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Mutex as StdMutex;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
+
+pub use super::project::{is_native, project_mode, settings_for, vm_mode_for, ProjectMode};
 
 /// Home of all VM instances for a project.
 ///
@@ -33,7 +34,7 @@ use tokio::process::Command;
 /// state inside it would be readable/writable by every guest (conflict B).
 /// The key mirrors session storage so distinct cwd paths do not collide.
 pub fn vm_root(cwd: &Path) -> PathBuf {
-    project_key(cwd).join("vm")
+    super::project::native_root(cwd).unwrap_or_else(|| project_key(cwd).join("vm"))
 }
 
 /// Guest-visible files only (e.g. screenshots downloaded for the user).
@@ -43,7 +44,7 @@ pub fn vm_shared_root(cwd: &Path) -> PathBuf {
     cwd.join(".nonoclaw/vm")
 }
 
-fn project_key(cwd: &Path) -> PathBuf {
+pub(super) fn project_key(cwd: &Path) -> PathBuf {
     project_key_with_roots(
         cwd,
         nonoclaw_core::nonoclaw_data_dir(),
@@ -57,14 +58,10 @@ fn project_key_with_roots(
     home: Option<PathBuf>,
 ) -> PathBuf {
     let (canonical, root) = canonical_and_private_root(cwd, configured, home);
-    let key = canonical
-        .to_string_lossy()
-        .trim_start_matches(['/', '\\'])
-        .replace(['/', '\\', ':'], "-");
-    root.join("projects").join(key)
+    super::super::project_identity::project_storage_dir(&root, &canonical)
 }
 
-fn private_data_root(cwd: &Path) -> PathBuf {
+pub(super) fn private_data_root(cwd: &Path) -> PathBuf {
     canonical_and_private_root(
         cwd,
         nonoclaw_core::nonoclaw_data_dir(),
@@ -99,7 +96,7 @@ fn canonical_and_private_root(
     (canonical, root)
 }
 
-fn instance_name_ok(name: &str) -> bool {
+pub(super) fn instance_name_ok(name: &str) -> bool {
     !name.is_empty() && !name.contains(['/', '\\']) && name != "." && name != ".."
 }
 
@@ -121,6 +118,9 @@ pub fn write_supervisor_owner(cwd: &Path, name: &str) -> std::io::Result<()> {
 }
 
 pub fn clear_supervisor_owner(cwd: &Path, name: &str) {
+    if !supervisor_owned_by(cwd, name) {
+        return;
+    }
     if let Some(path) = supervisor_owner_file(cwd, name) {
         let _ = fs::remove_file(path);
     }
@@ -136,6 +136,70 @@ pub fn supervisor_owned_by(cwd: &Path, name: &str) -> bool {
     same_dir(cwd, Path::new(raw.trim()))
 }
 
+// QEMU pidfiles are project-local but the owner record is shared by name.
+// Do not orphan a guest when another client opens a different project.
+pub(super) fn other_owner_live(cwd: &Path, name: &str) -> bool {
+    let Some(owner_file) = supervisor_owner_file(cwd, name) else {
+        return false;
+    };
+    let Ok(owner) = fs::read_to_string(&owner_file) else {
+        return false;
+    };
+    let other = Path::new(owner.trim());
+    if !other.is_absolute() || same_dir(cwd, other) {
+        return false;
+    }
+    let live = load_instance(other, name).is_some_and(|i| supervisor_process_up(other, &i));
+    if !live {
+        // A crashed or externally stopped server can leave this shared marker
+        // behind. It is safe to reclaim only after the guest process is gone.
+        // The disk and state record remain intact for the original project.
+        let _ = fs::remove_file(owner_file);
+    }
+    live
+}
+
+/// Reclaim a VM whose owner directory was removed while its supervisor kept
+/// running. This can happen after a temporary project or an interrupted
+/// session is deleted. A live VM for an existing project remains protected and
+/// is deliberately left untouched.
+pub(super) async fn reclaim_orphan_owner(cwd: &Path, name: &str) -> Result<(), String> {
+    let Some(owner_file) = supervisor_owner_file(cwd, name) else {
+        return Ok(());
+    };
+    let Ok(raw) = fs::read_to_string(&owner_file) else {
+        return Ok(());
+    };
+    let other = PathBuf::from(raw.trim());
+    if !other.is_absolute() || same_dir(cwd, &other) || other.is_dir() {
+        return Ok(());
+    }
+
+    let Some(inst) = load_instance(&other, name) else {
+        let _ = fs::remove_file(owner_file);
+        return Ok(());
+    };
+    if supervisor_process_up(&other, &inst) {
+        tracing::warn!(
+            owner = %other.display(),
+            instance = name,
+            "reclaiming VM left running after its project directory was removed"
+        );
+        backend_for(&inst).stop(&other, &inst).await?;
+    }
+    if !supervisor_process_up(&other, &inst) {
+        let mut stopped = inst;
+        stopped.state = VmState::Stopped;
+        stopped.started_project = None;
+        stopped.updated_at = chrono::Utc::now().timestamp();
+        if let Err(error) = save_instance(&other, &stopped) {
+            tracing::warn!(%error, owner = %other.display(), "could not persist reclaimed VM state");
+        }
+        let _ = fs::remove_file(owner_file);
+    }
+    Ok(())
+}
+
 pub fn same_dir(a: &Path, b: &Path) -> bool {
     let aa = a.canonicalize().unwrap_or_else(|_| a.to_path_buf());
     let bb = b.canonicalize().unwrap_or_else(|_| b.to_path_buf());
@@ -149,6 +213,10 @@ pub fn workspace_bound_to(cwd: &Path, inst: &VmInstance) -> bool {
 }
 
 pub fn guest_ready_for_project(cwd: &Path, inst: &VmInstance) -> bool {
+    guest_running_for_project(cwd, inst) && super::project::ready(cwd)
+}
+
+pub fn guest_running_for_project(cwd: &Path, inst: &VmInstance) -> bool {
     inst.state == VmState::Running
         && workspace_bound_to(cwd, inst)
         && supervisor_owned_by(cwd, &inst.name)
@@ -164,7 +232,10 @@ pub fn instances_dir(cwd: &Path) -> PathBuf {
 pub fn instance_dir(cwd: &Path, name: &str) -> PathBuf {
     let private = vm_root(cwd).join(name);
     let legacy = legacy_instance_dir(cwd, name);
-    if !private.join("state.json").is_file() && legacy.join("state.json").is_file() {
+    if !is_native(cwd)
+        && !private.join("state.json").is_file()
+        && legacy.join("state.json").is_file()
+    {
         legacy
     } else {
         private
@@ -178,6 +249,9 @@ pub fn legacy_instance_dir(cwd: &Path, name: &str) -> PathBuf {
 
 /// Global VM assets (kernel, base rootfs image) shared across instances.
 pub fn vm_assets_dir() -> PathBuf {
+    if let Some(dir) = load_vm_settings().assets_dir {
+        return dir.into();
+    }
     if let Ok(dir) = std::env::var("NONOCLAW_VM_DIR") {
         return PathBuf::from(dir);
     }
@@ -236,14 +310,17 @@ pub struct VmInstance {
     pub vnc_port: u16,
     #[serde(default)]
     pub started_project: Option<String>,
+    /// Cold backup until the destination passes authenticated SSH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_migration: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub enum VmBackend {
     /// Firecracker + KVM (Linux only).
-    #[default]
     Firecracker,
-    /// QEMU with HVF/TCG (macOS or no-KVM Linux).
+    /// QEMU with HVF on macOS or KVM on Linux.
+    #[default]
     Qemu,
 }
 
@@ -262,76 +339,67 @@ pub struct VmSettings {
     /// Default disk size in MB for new instances (default 8192).
     pub default_disk_mb: Option<u32>,
     /// Where tasks execute by default: "vm" (run in the microVM, the default)
-    /// or "host" (run directly on the host machine). Routing is advisory — it
-    /// is injected into the system prompt as policy, not hard-enforced; host
-    /// tools stay available and host write operations still require approval.
+    /// or "host" (run directly on the host machine). Bash and workspace tools share this policy.
     pub default_execution: Option<String>,
+    /// Project workspace policy: shared NFS or isolated guest copy.
+    pub workspace_mode: Option<String>,
+}
+
+impl VmSettings {
+    pub fn vm_mode(&self) -> bool {
+        self.default_execution.as_deref() != Some("host")
+    }
+}
+
+pub fn vm_mode() -> bool {
+    load_vm_settings().vm_mode()
+}
+
+// Legacy projects inherit operator defaults. Explicit policies use settings_for(cwd).
+static VM_SETTINGS: std::sync::OnceLock<VmSettings> = std::sync::OnceLock::new();
+
+pub fn configure_vm(mut settings: VmSettings) {
+    if settings.backend.as_deref() != Some("firecracker") {
+        settings.workspace_mode = Some("isolated".into());
+    }
+    VM_SETTINGS
+        .set(settings)
+        .expect("VM policy already initialized");
 }
 
 pub fn load_vm_settings() -> VmSettings {
-    // Same convention as engine's `nonoclaw_config_dir`: `<cwd>/.nonoclaw/`
-    // then `~/.nonoclaw/` (tools crate keeps it simple: home layer only,
-    // engine merges project layer on top).
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let Some(home) = home else {
-        return VmSettings::default();
-    };
-    let path = home.join(".nonoclaw/settings.json");
-    let Ok(raw) = fs::read_to_string(path) else {
-        return VmSettings::default();
-    };
-    #[derive(serde::Deserialize, Default)]
-    struct Mirror {
-        #[serde(default, rename = "vm")]
-        vm: Option<VmSettings>,
-    }
-    serde_json::from_str::<Mirror>(&raw)
-        .ok()
-        .and_then(|m| m.vm)
-        .unwrap_or_default()
+    VM_SETTINGS.get().cloned().unwrap_or_else(|| VmSettings {
+        workspace_mode: Some("isolated".into()),
+        ..Default::default()
+    })
 }
 
 /// All currently known instances (dirs under either VM root with a state.json).
 pub fn scan_instances(cwd: &Path) -> Vec<VmInstance> {
-    let mut out = Vec::new();
-    let roots = [vm_root(cwd), vm_shared_root(cwd)];
-    let mut seen = std::collections::HashSet::new();
-    for root in roots {
-        let Ok(entries) = fs::read_dir(&root) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') || !seen.insert(name) {
-                continue;
-            }
-            let p = entry.path().join("state.json");
-            let Ok(raw) = fs::read_to_string(&p) else {
-                continue;
-            };
-            match serde_json::from_str::<VmInstance>(&raw) {
-                Ok(mut inst) => {
-                    // Reconcile with reality: container/VM process may have died.
-                    if inst.state == VmState::Running || inst.state == VmState::Starting {
-                        if !supervisor_live_for_project(cwd, &inst) {
-                            inst.state = VmState::Stopped;
-                        }
-                    }
-                    out.push(inst);
-                }
-                Err(_) => continue,
-            }
-        }
+    instances_on_disk(cwd)
+        .into_iter()
+        .map(|inst| reconcile(cwd, inst))
+        .collect()
+}
+
+fn reconcile(cwd: &Path, mut inst: VmInstance) -> VmInstance {
+    if matches!(inst.state, VmState::Running | VmState::Starting)
+        && !supervisor_live_for_project(cwd, &inst)
+    {
+        inst.state = VmState::Stopped;
     }
-    out.sort_by(|a, b| a.name.cmp(&b.name));
-    out
+    inst
+}
+
+pub(super) fn foreign_guest_live(cwd: &Path, inst: &VmInstance) -> bool {
+    !supervisor_owned_by(cwd, &inst.name) && supervisor_process_up(cwd, inst)
 }
 
 fn supervisor_live_for_project(cwd: &Path, inst: &VmInstance) -> bool {
     supervisor_process_up(cwd, inst) && supervisor_owned_by(cwd, &inst.name)
 }
 
-fn supervisor_process_up(cwd: &Path, inst: &VmInstance) -> bool {
+pub(super) fn supervisor_process_up(cwd: &Path, inst: &VmInstance) -> bool {
     match inst.backend {
         VmBackend::Firecracker => {
             let cid = crate::vm::firecracker::container_name(&inst.name);
@@ -341,27 +409,17 @@ fn supervisor_process_up(cwd: &Path, inst: &VmInstance) -> bool {
                 .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "true")
                 .unwrap_or(false)
         }
-        VmBackend::Qemu => {
-            let Ok(pid) = fs::read_to_string(instance_dir(cwd, &inst.name).join("qemu.pid")) else {
-                return false;
-            };
-            let pid = pid.trim();
-            !pid.is_empty()
-                && std::process::Command::new("kill")
-                    .args(["-0", pid])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false)
-        }
+        VmBackend::Qemu => super::qemu::process_up(&instance_dir(cwd, &inst.name)),
     }
 }
 
 /// Instance records as stored on disk, without liveness reconciliation.
 pub fn instances_on_disk(cwd: &Path) -> Vec<VmInstance> {
     let mut out = Vec::new();
-    let roots = [vm_root(cwd), vm_shared_root(cwd)];
+    let mut roots = vec![vm_root(cwd)];
+    if !is_native(cwd) {
+        roots.push(vm_shared_root(cwd));
+    }
     let mut seen = std::collections::HashSet::new();
     for root in roots {
         let Ok(entries) = fs::read_dir(&root) else {
@@ -369,7 +427,7 @@ pub fn instances_on_disk(cwd: &Path) -> Vec<VmInstance> {
         };
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') || !seen.insert(name) {
+            if name.starts_with('.') || seen.contains(&name) {
                 continue;
             }
             let p = entry.path().join("state.json");
@@ -377,7 +435,11 @@ pub fn instances_on_disk(cwd: &Path) -> Vec<VmInstance> {
                 continue;
             };
             if let Ok(inst) = serde_json::from_str::<VmInstance>(&raw) {
-                out.push(inst);
+                // A renamed backup still carries the active instance's name.
+                if inst.name == name {
+                    seen.insert(name);
+                    out.push(inst);
+                }
             }
         }
     }
@@ -386,32 +448,32 @@ pub fn instances_on_disk(cwd: &Path) -> Vec<VmInstance> {
 }
 
 pub fn load_instance(cwd: &Path, name: &str) -> Option<VmInstance> {
-    let p = instance_dir(cwd, name).join("state.json");
-    let raw = fs::read_to_string(p).ok()?;
-    let mut inst: VmInstance = serde_json::from_str(&raw).ok()?;
-    // Reconcile with reality: a `Running`/`Starting` record survives host
-    // reboots and SIGKILLed containers. Without this, `ensure`/prewarm
-    // short-circuit on stale state and the VM never comes back up.
-    if inst.state == VmState::Running || inst.state == VmState::Starting {
-        if !supervisor_live_for_project(cwd, &inst) {
-            inst.state = VmState::Stopped;
-        }
+    if !instance_name_ok(name) {
+        return None;
     }
-    Some(inst)
+    let raw = fs::read_to_string(instance_dir(cwd, name).join("state.json")).ok()?;
+    let inst: VmInstance = serde_json::from_str(&raw).ok()?;
+    (inst.name == name).then(|| reconcile(cwd, inst))
 }
 
 pub fn save_instance(cwd: &Path, inst: &VmInstance) -> std::io::Result<()> {
     let dir = instance_dir(cwd, &inst.name);
     fs::create_dir_all(&dir)?;
-    fs::write(
-        dir.join("state.json"),
-        serde_json::to_string_pretty(inst).unwrap_or_default(),
-    )
+    let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
+    serde_json::to_writer_pretty(&mut tmp, inst)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(dir.join("state.json"))?;
+    #[cfg(unix)]
+    fs::File::open(dir)?.sync_all()?;
+    Ok(())
 }
 
 /// Move a stopped legacy instance out of the NFS-exported project tree.
 /// Running instances stay at their stable path so stop/SSH remain usable.
 pub fn migrate_legacy_instance(cwd: &Path, inst: &VmInstance) -> std::io::Result<()> {
+    if is_native(cwd) {
+        return Ok(());
+    }
     let legacy = legacy_instance_dir(cwd, &inst.name);
     let private = vm_root(cwd).join(&inst.name);
     if !legacy.join("state.json").is_file() {
@@ -507,15 +569,12 @@ fn copy_instance_files(source: &Path, target: &Path) -> std::io::Result<()> {
 }
 
 /// Reserve the next free slot (1..=250) not used by any existing instance.
-pub fn next_slot(cwd: &Path) -> u16 {
+/// Returning an error is intentionally required once the address plan is full.
+/// Reusing slot 1 would alias guest IPs, TAP devices and MAC addresses.
+pub fn next_slot(cwd: &Path) -> Option<u16> {
     let used: std::collections::HashSet<u16> =
         scan_instances(cwd).into_iter().map(|i| i.slot).collect();
-    for s in 1..=250 {
-        if !used.contains(&s) {
-            return s;
-        }
-    }
-    1
+    (1..=250).find(|&s| !used.contains(&s))
 }
 
 /// Pick a free host TCP port (bind 0, read port, drop).
@@ -537,7 +596,7 @@ pub async fn have(cmd: &str) -> bool {
 }
 
 /// Global lock serializing VM lifecycle operations (start/stop race guard).
-pub static VM_LIFECYCLE_LOCK: StdMutex<()> = StdMutex::new(());
+pub(super) static VM_LIFECYCLE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 // --- backend module markers (implemented in firecracker.rs / qemu.rs via cfg) ---
 
@@ -569,7 +628,11 @@ mod tests {
         let home = PathBuf::from("/home/tester");
         let key =
             project_key_with_roots(project, Some(project.join(".nonoclaw")), Some(home.clone()));
-        assert_eq!(key, home.join(".nonoclaw/projects/workspace-project"));
+        assert_eq!(
+            key,
+            home.join(".nonoclaw/projects")
+                .join(crate::project_identity::project_id(project))
+        );
         assert!(!key.starts_with(project));
         assert_eq!(
             project_key_with_roots(
@@ -583,7 +646,9 @@ mod tests {
         let external = PathBuf::from("/var/lib/nonoclaw");
         assert_eq!(
             project_key_with_roots(project, Some(external.clone()), Some(home)),
-            external.join("projects/workspace-project")
+            external
+                .join("projects")
+                .join(crate::project_identity::project_id(project))
         );
     }
 
@@ -603,6 +668,7 @@ mod tests {
             cdp_port: 0,
             vnc_port: 0,
             started_project: None,
+            pending_migration: None,
         }
     }
 
@@ -622,10 +688,26 @@ mod tests {
         write_supervisor_owner(&project, &inst.name).unwrap();
         assert!(supervisor_owned_by(&project, &inst.name));
         assert!(!supervisor_owned_by(&other, &inst.name));
+        clear_supervisor_owner(&other, &inst.name);
         assert!(guest_ready_for_project(&project, &inst));
         clear_supervisor_owner(&project, &inst.name);
         assert!(!guest_ready_for_project(&project, &inst));
         let _ = fs::remove_dir(private_data_root(&project).join("vm-supervisors"));
+    }
+
+    #[test]
+    fn renamed_backup_is_not_a_lifecycle_target() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path();
+        let backup = vm_shared_root(project).join("legacy.old.123");
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(
+            backup.join("state.json"),
+            serde_json::to_vec(&test_instance(VmState::Running)).unwrap(),
+        )
+        .unwrap();
+        assert!(instances_on_disk(project).is_empty());
+        assert!(load_instance(project, "legacy.old.123").is_none());
     }
 
     #[test]

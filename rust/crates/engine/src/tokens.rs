@@ -7,8 +7,7 @@
 //! (OpenAI, DeepSeek, Qwen, Moonshot/Kimi, Zhipu/GLM, Mistral, MiniMax — see
 //! [`tiktoken::encoding_for_model`]) via a bundled pure-Rust implementation of
 //! the real tokenizer; no runtime downloads. Unknown models fall back to a
-//! content-type-aware chars/token heuristic (prose ~4, code ~3) with ~10-15%
-//! error instead of the naive ~25%.
+//! content-type-aware chars/token heuristic (ASCII prose ~4, code ~3, CJK ~1).
 
 use nonoclaw_core::{ContentBlock, Message, MessageContent};
 use tiktoken::CoreBpe;
@@ -60,7 +59,22 @@ fn heuristic_text_tokens(text: &str) -> usize {
         return 0;
     }
     let cpt = blended_chars_per_token(text);
-    (text.chars().count() as f64 / cpt).ceil() as usize
+    // Counting four Han characters as one English token severely
+    // underestimates mixed Chinese prompts when there is no tokenizer.
+    let mut wide = 0usize;
+    let mut other = 0usize;
+    for c in text.chars() {
+        match c as u32 {
+            0x3000..=0x30ff
+            | 0x3400..=0x9fff
+            | 0xac00..=0xd7af
+            | 0xf900..=0xfaff
+            | 0xff00..=0xffef
+            | 0x20000..=0x323af => wide += 1,
+            _ => other += 1,
+        }
+    }
+    wide + (other as f64 / cpt).ceil() as usize
 }
 
 /// Total char length of a message's content (across all blocks).
@@ -74,7 +88,9 @@ pub fn message_char_len(m: &Message) -> usize {
 fn block_char_len(b: &ContentBlock) -> usize {
     match b {
         ContentBlock::Text { text, .. } => text.chars().count(),
-        ContentBlock::ToolUse { name, input, .. } => name.chars().count() + input.to_string().len(),
+        ContentBlock::ToolUse { name, input, .. } => {
+            name.chars().count() + input.to_string().chars().count()
+        }
         ContentBlock::ToolResult { content, .. } => match content {
             nonoclaw_core::ToolResultContent::Text(s) => s.chars().count(),
             nonoclaw_core::ToolResultContent::Blocks(bs) => bs.iter().map(block_char_len).sum(),
@@ -127,37 +143,28 @@ fn blended_chars_per_token(s: &str) -> f64 {
 /// Estimated tokens for a single message. Uses the exact BPE tokenizer when
 /// the model's encoding is known; falls back to the heuristic otherwise.
 pub fn estimate_message_tokens_for_model(model: Option<&str>, m: &Message) -> usize {
-    let model = model.filter(|m| !m.is_empty());
-    match &m.content {
-        MessageContent::Text(s) => count_text_tokens(model, s) + PER_MESSAGE_OVERHEAD,
-        MessageContent::Blocks(blocks) => {
-            // Individual blocks may have very different content types; use the
-            // BPE path per text block and heuristic for structured blocks.
-            let mut total = 0usize;
-            for b in blocks {
-                total += match b {
-                    ContentBlock::Text { text, .. } => count_text_tokens(model, text),
-                    ContentBlock::Thinking { thinking, .. } => count_text_tokens(model, thinking),
-                    ContentBlock::ToolUse { name, input, .. } => {
-                        count_text_tokens(model, name)
-                            + count_text_tokens(model, &input.to_string())
-                    }
-                    ContentBlock::ToolResult { content, .. } => match content {
-                        nonoclaw_core::ToolResultContent::Text(s) => count_text_tokens(model, s),
-                        nonoclaw_core::ToolResultContent::Blocks(bs) => bs
-                            .iter()
-                            .map(|inner| match inner {
-                                ContentBlock::Text { text, .. } => count_text_tokens(model, text),
-                                other => block_char_len(other) / CHARS_PER_TOKEN_CODE,
-                            })
-                            .sum(),
-                    },
-                    ContentBlock::Image { .. } => IMAGE_TOKENS,
-                };
+    fn block(model: Option<&str>, b: &ContentBlock) -> usize {
+        match b {
+            ContentBlock::Text { text, .. } => count_text_tokens(model, text),
+            ContentBlock::Thinking { thinking, .. } => count_text_tokens(model, thinking),
+            ContentBlock::ToolUse { name, input, .. } => {
+                count_text_tokens(model, name) + count_text_tokens(model, &input.to_string())
             }
-            total + PER_MESSAGE_OVERHEAD
+            ContentBlock::ToolResult { content, .. } => match content {
+                nonoclaw_core::ToolResultContent::Text(s) => count_text_tokens(model, s),
+                nonoclaw_core::ToolResultContent::Blocks(bs) => {
+                    bs.iter().map(|inner| block(model, inner)).sum()
+                }
+            },
+            ContentBlock::Image { .. } => IMAGE_TOKENS,
         }
     }
+    let model = model.filter(|m| !m.is_empty());
+    PER_MESSAGE_OVERHEAD
+        + match &m.content {
+            MessageContent::Text(s) => count_text_tokens(model, s),
+            MessageContent::Blocks(blocks) => blocks.iter().map(|b| block(model, b)).sum::<usize>(),
+        }
 }
 
 /// Estimated tokens for a single message using the heuristic (unknown model).
@@ -168,8 +175,7 @@ pub fn estimate_message_tokens(m: &Message) -> usize {
 /// Estimated total prompt tokens: system text + tool schemas + all messages.
 ///
 /// Text messages are counted with the exact BPE tokenizer when `model`'s
-/// encoding is known. Tool schemas, system prompt, and block-structured
-/// messages use the code-ish heuristic ratio. `chars_per_token` adjusts only
+/// encoding is known. Tool schemas and the system prompt use the configured ratio. `chars_per_token` adjusts only
 /// the fixed/structured portions (never text counted by BPE).
 pub fn estimate_total_for_model(
     model: Option<&str>,
@@ -184,12 +190,12 @@ pub fn estimate_total_for_model(
         chars_per_token
     };
     // Tool schemas and system prompt are structured content → use code ratio.
-    let fixed_tokens = (system_chars + tools_chars) / cpt.min(CHARS_PER_TOKEN_CODE + 1);
+    let fixed_tokens = system_chars.saturating_add(tools_chars).div_ceil(cpt);
     let body_tokens: usize = messages
         .iter()
         .map(|m| estimate_message_tokens_for_model(model, m))
         .sum();
-    fixed_tokens + body_tokens
+    fixed_tokens.saturating_add(body_tokens)
 }
 
 /// Estimated total using the heuristic only (callers without a model name).
@@ -251,8 +257,32 @@ mod tests {
                 data: String::new(),
             },
         }]));
-        // image alone ≈ 1200 tokens
-        assert!(estimate_message_tokens(&m) >= 1200);
+        assert_eq!(
+            estimate_message_tokens(&m),
+            IMAGE_TOKENS + PER_MESSAGE_OVERHEAD
+        );
+        let MessageContent::Blocks(blocks) = m.content else {
+            unreachable!()
+        };
+        let nested = Message::user(MessageContent::from_blocks(vec![
+            ContentBlock::ToolResult {
+                tool_use_id: "t".into(),
+                content: nonoclaw_core::ToolResultContent::Blocks(blocks),
+                is_error: Some(false),
+                cache_control: None,
+            },
+        ]));
+        assert_eq!(
+            estimate_message_tokens(&nested),
+            IMAGE_TOKENS + PER_MESSAGE_OVERHEAD
+        );
+    }
+
+    #[test]
+    fn fallback_counts_cjk_and_rounds_fixed_cost_once() {
+        assert_eq!(count_text_tokens(None, "中文测试abcd"), 5);
+        assert_eq!(estimate_total_for_model(None, &[], 1, 3, 4), 1);
+        assert_eq!(estimate_total_for_model(None, &[], 1, 4, 4), 2);
     }
 
     #[test]
@@ -304,7 +334,9 @@ mod tests {
             "deepseek-flash must use the V4 table, not V3"
         );
         // Behavior check: `<think>` is a V4-only special token (id 128821).
-        assert!(flash.encode_with_special_tokens("<think>").contains(&128821));
+        assert!(flash
+            .encode_with_special_tokens("<think>")
+            .contains(&128821));
     }
 
     #[test]

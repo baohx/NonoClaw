@@ -115,6 +115,7 @@ mod tests {
 
     fn options() -> ToolOptions {
         ToolOptions {
+            video_models: Default::default(),
             model: "test-model".into(),
             permission_mode: PermissionMode::Default,
             is_non_interactive: true,

@@ -8,7 +8,9 @@ then each task runs: agent → patch → evaluate tests in the venv.
 Usage:
   python3 swebench_batch.py <task_id> [task_id2 ...] [--model MODEL] [--timeout SECS]
 """
-import json, subprocess, sys, os, time, shutil
+import json, subprocess, sys, os, time, shutil, shlex
+
+from swebench_patch import collect_patch
 
 CYAN='\033[0;36m'; GREEN='\033[0;32m'; RED='\033[0;31m'; YELLOW='\033[1;33m'; NC='\033[0m'
 def log(m, c=''): print(f"{c}{m}{NC}", flush=True)
@@ -65,8 +67,8 @@ if not TASK_IDS:
     print("Usage: swebench_batch.py <task_id>... [--model M] [--timeout S]")
     sys.exit(1)
 
-WORK_ROOT = '/tmp/swebench-work'
-TASK_ROOT = '/tmp/swebench-tasks'
+WORK_ROOT = os.environ.get('SWEBENCH_WORK_ROOT', os.path.expanduser('~/swebench-work'))
+TASK_ROOT = os.environ.get('SWEBENCH_TASK_ROOT', os.path.expanduser('~/swebench-tasks'))
 # Per-task results live OUTSIDE work_dir — `git clean -fd` inside the repo
 # checkout must never delete result files.
 RESULT_ROOT = f"{WORK_ROOT}/_results"
@@ -118,7 +120,9 @@ for task_id in TASK_IDS:
         log(f"⚠️ Missing {task_file}", RED); continue
     task = json.load(open(task_file))
     repo = task['repo']; base_commit = task['base_commit']
-    ftp = task['FAIL_TO_PASS']; ptp = task['PASS_TO_PASS'][:8]
+    # Dataset PTP occasionally contains pytest progress junk ('[100%]', '[...]').
+    _clean = lambda xs: [t for t in xs if t and not t.lstrip().startswith('[')]
+    ftp = _clean(task['FAIL_TO_PASS']); ptp = _clean(task['PASS_TO_PASS'])[:8]
     test_patch = task['test_patch']; golden = task['patch']
 
     log(f"\n{'═'*72}", CYAN)
@@ -130,7 +134,9 @@ for task_id in TASK_IDS:
     # ── Setup repo ──
     log(f"[1/4] Repo setup...", YELLOW)
     if not os.path.exists(work_dir):
-        r = sh(['git', 'clone', '--quiet', f'https://github.com/{repo}.git', work_dir], timeout=600)
+        mirror = os.path.expanduser(f"~/swebench-data/mirrors/{repo.replace('/', '__')}.git")
+        src = mirror if os.path.isdir(mirror) else f'https://github.com/{repo}.git'
+        r = sh(['git', 'clone', '--quiet', src, work_dir], timeout=600)
         if r is None or r.returncode != 0:
             log(f"  ✗ clone failed", RED)
             shutil.rmtree(work_dir, ignore_errors=True)
@@ -173,6 +179,13 @@ for task_id in TASK_IDS:
     sh(['git','checkout','-f','--','.'], cwd=work_dir)
     sh(['git','clean','-fd'], cwd=work_dir)
 
+    # — test feedback loop (fair to both harnesses): re-apply test_patch so the
+    # FAIL_TO_PASS tests exist while the agent works; the agent may run them.
+    r = sh(['git','apply',tp_file], cwd=work_dir)
+    if r is None or r.returncode != 0:
+        sh(['git','apply','--3way',tp_file], cwd=work_dir)
+    test_cmd = f"{shlex.quote(py)} -m pytest " + ' '.join(shlex.quote(t) for t in ftp) + ' -x --tb=short -q'
+
     # ── Run agent ──
     log(f"[3/4] Agent ({MODEL})...", YELLOW)
     prompt = f"""You are working on the {repo} repository (checked out in the current directory).
@@ -185,23 +198,40 @@ for task_id in TASK_IDS:
 2. Identify the root cause of the issue
 3. Implement a minimal fix in the source code (do NOT modify test files)
 4. Keep the fix minimal and follow existing code conventions
-
-Do NOT run tests yourself — just make the source fix and briefly summarize it."""
+5. You can verify your fix by running the tests (they are currently failing):
+   `{test_cmd}`"""
 
     cmd = ['nonoclaw','-p','--permission-mode','bypassPermissions',
            '--max-turns',str(MAX_TURNS),'--output-format','json',
            '--model',MODEL,prompt]
     t0 = time.time()
+    stdout = ''
     try:
-        subprocess.run(cmd, cwd=work_dir, capture_output=True, text=True, timeout=AGENT_TIMEOUT)
+        ap = subprocess.run(cmd, cwd=work_dir, capture_output=True, text=True, timeout=AGENT_TIMEOUT)
+        stdout = ap.stdout or ''
     except subprocess.TimeoutExpired:
         pass
     at = time.time() - t0
+    # Record run outcome so provider failures / max turns are visible in result JSON.
+    agent_status = agent_reason = None
+    agent_turns = None
+    for line in stdout.splitlines():
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if ev.get('type') == 'run_event' and ev.get('envelope', {}).get('event', {}).get('kind') == 'run_finished':
+            fin = ev['envelope']['event']
+            agent_status = fin.get('status')
+            agent_reason = fin.get('reason')
+            agent_turns = fin.get('turns')
 
-    diff = sh(['git','diff'], cwd=work_dir)
-    # Keep diff verbatim: stripping eats the trailing context blank line (' \n')
-    # and corrupts the hunk for git apply
-    agent_patch = diff.stdout if diff else ''
+    try:
+        agent_patch = collect_patch(work_dir, base_commit, test_patch)
+    except (subprocess.SubprocessError, UnicodeError) as exc:
+        save_result({'task': task_id, 'resolved': False, 'error': 'patch_collection',
+                     'detail': str(exc)[-500:]})
+        continue
     log(f"  agent {at:.0f}s, patch {len(agent_patch.splitlines())} lines", GREEN if agent_patch else RED)
 
     # ── Evaluate ──
@@ -210,7 +240,7 @@ Do NOT run tests yourself — just make the source fix and briefly summarize it.
     # then re-apply agent patch. Conflict with test patch => unresolved.
     agent_patch_file = f"{WORK_ROOT}/_patches/{task_id}.agent.patch"
     open(agent_patch_file,'w').write(agent_patch)
-    sh(['git','checkout','-f','--','.'], cwd=work_dir)
+    sh(['git','reset','--hard',base_commit], cwd=work_dir)
     sh(['git','clean','-fd'], cwd=work_dir)
     r = sh(['git','apply',tp_file], cwd=work_dir)
     if r is None or r.returncode != 0:
@@ -250,6 +280,7 @@ Do NOT run tests yourself — just make the source fix and briefly summarize it.
         'golden_patch_lines': len(golden.splitlines()),
         'ftp_pass': f'{ftp_pass}/{ftp_total}', 'ptp_pass': f'{ptp_pass}/{ptp_total}',
         'baseline_fail': baseline_fail, 'pyver': REPO_PYVER.get(repo,'3.9'),
+        'agent_status': agent_status, 'agent_reason': agent_reason, 'agent_turns': agent_turns,
     }
     save_result(result)
     icon = '✅ RESOLVED' if resolved else '❌ UNRESOLVED'

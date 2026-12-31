@@ -17,6 +17,8 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+const MAX_TERMINAL_TASKS: usize = 128;
+
 fn now_timestamp() -> String {
     let elapsed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -147,7 +149,9 @@ impl BackgroundTaskManager {
             started_at: now_timestamp(),
             completed_at: None,
         };
-        self.inner.state.lock().unwrap().tasks.insert(
+        let mut state = self.inner.state.lock().unwrap();
+        prune_terminal_tasks(&mut state);
+        state.tasks.insert(
             id.clone(),
             ManagedTask {
                 task,
@@ -155,6 +159,7 @@ impl BackgroundTaskManager {
                 notified: false,
             },
         );
+        drop(state);
 
         let weak = Arc::downgrade(&self.inner);
         let task_id = id.clone();
@@ -266,6 +271,35 @@ impl BackgroundTaskManager {
     }
 }
 
+fn prune_terminal_tasks(state: &mut ManagerState) {
+    let terminal_count = state
+        .tasks
+        .values()
+        .filter(|task| task.task.status.is_terminal())
+        .count();
+    let over_limit = terminal_count.saturating_sub(MAX_TERMINAL_TASKS);
+    if over_limit == 0 {
+        return;
+    }
+    let mut candidates = state
+        .tasks
+        .iter()
+        .filter(|(_, task)| task.task.status.is_terminal())
+        .map(|(id, task)| {
+            (
+                id.clone(),
+                task.task.started_at.clone(),
+                task.task.output_path.clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    candidates.sort_by(|left, right| left.1.cmp(&right.1));
+    for (id, _, output_path) in candidates.into_iter().take(over_limit) {
+        state.tasks.remove(&id);
+        let _ = std::fs::remove_file(output_path);
+    }
+}
+
 /// Compatibility name retained for existing CLI/engine integrations.
 pub type BackgroundTaskRegistry = BackgroundTaskManager;
 
@@ -311,6 +345,7 @@ async fn monitor_task(
         process
     };
 
+    nonoclaw_api::network::configure_command(&mut process);
     let child = process
         .current_dir(cwd)
         .stdout(Stdio::from(output))
@@ -393,6 +428,86 @@ async fn terminate_and_reap(child: &mut Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pruning_keeps_running_tasks_and_removes_old_terminal_output() {
+        let mut state = ManagerState::default();
+        let root = std::env::temp_dir().join(format!("nonoclaw-bg-prune-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        for index in 0..130 {
+            let output_path = root.join(format!("{index}.output"));
+            std::fs::write(&output_path, "done").unwrap();
+            state.tasks.insert(
+                format!("done-{index}"),
+                ManagedTask {
+                    task: BackgroundTask {
+                        id: format!("done-{index}"),
+                        command: "true".into(),
+                        status: TaskStatus::Completed,
+                        output_path,
+                        exit_code: Some(0),
+                        started_at: format!("{index:03}"),
+                        completed_at: Some("finished".into()),
+                    },
+                    cancel: CancellationToken::new(),
+                    notified: false,
+                },
+            );
+        }
+        state.tasks.insert(
+            "running".into(),
+            ManagedTask {
+                task: BackgroundTask {
+                    id: "running".into(),
+                    command: "sleep".into(),
+                    status: TaskStatus::Running,
+                    output_path: root.join("running.output"),
+                    exit_code: None,
+                    started_at: "999".into(),
+                    completed_at: None,
+                },
+                cancel: CancellationToken::new(),
+                notified: false,
+            },
+        );
+
+        prune_terminal_tasks(&mut state);
+        assert!(state.tasks.contains_key("running"));
+        assert_eq!(
+            state
+                .tasks
+                .values()
+                .filter(|task| task.task.status.is_terminal())
+                .count(),
+            MAX_TERMINAL_TASKS
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pruning_does_not_drop_running_tasks_when_all_slots_are_busy() {
+        let mut state = ManagerState::default();
+        for index in 0..300 {
+            state.tasks.insert(
+                format!("running-{index}"),
+                ManagedTask {
+                    task: BackgroundTask {
+                        id: format!("running-{index}"),
+                        command: "sleep".into(),
+                        status: TaskStatus::Running,
+                        output_path: PathBuf::new(),
+                        exit_code: None,
+                        started_at: format!("{index:03}"),
+                        completed_at: None,
+                    },
+                    cancel: CancellationToken::new(),
+                    notified: false,
+                },
+            );
+        }
+        prune_terminal_tasks(&mut state);
+        assert_eq!(state.tasks.len(), 300);
+    }
 
     #[cfg(unix)]
     #[tokio::test]

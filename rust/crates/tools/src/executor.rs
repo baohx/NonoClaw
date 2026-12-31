@@ -80,6 +80,8 @@ pub struct ToolExecutionResult {
     pub trace: Vec<ToolTraceRecord>,
     pub local_reference: Option<PathBuf>,
     pub original_chars: usize,
+    pub ran_in_vm: bool,
+    pub desktop_frame: Option<nonoclaw_core::ImageSource>,
 }
 
 #[derive(Debug, Clone)]
@@ -202,6 +204,8 @@ impl ToolExecutor {
                             local_reference: None,
                             metadata: None,
                             original_chars: 0,
+                            ran_in_vm: false,
+                            desktop_frame: None,
                             task_changes: vec![],
                             trace: vec![],
                         });
@@ -244,19 +248,28 @@ impl ToolExecutor {
                 false,
                 "tool not found",
             ));
-            self.hooks
-                .post_tool_use(&call.name, &call.input, false)
-                .await;
+            // A stale native tool call must not trigger host command hooks.
+            if !self.registry.is_native_workspace() {
+                self.hooks
+                    .post_tool_use(&call.name, &call.input, false)
+                    .await;
+            }
             return ToolExecutionResult {
                 id: call.id.clone(),
                 name: call.name.clone(),
-                content: format!("Unknown tool: {}", call.name),
+                content: if self.registry.is_native_workspace() {
+                    "Unavailable in this VM. Use Bash for commands, project tools for files and VmBrowser or VmDesktop for UI.".into()
+                } else {
+                    format!("Unknown tool: {}", call.name)
+                },
                 is_error: true,
                 task_changes: Vec::new(),
                 metadata: None,
                 trace,
                 local_reference: None,
                 original_chars: 0,
+                ran_in_vm: false,
+                desktop_frame: None,
             };
         };
         trace.push(trace_record(ToolTraceStage::Lookup, true, "tool resolved"));
@@ -283,7 +296,12 @@ impl ToolExecutor {
             return cancelled_result(call, metadata, trace);
         }
 
-        match tool.validate_input(&call.input, &tool_context).await {
+        let validation = tokio::select! {
+            biased;
+            _ = context.cancel.cancelled() => return cancelled_result(call, metadata, trace),
+            result = tool.validate_input(&call.input, &tool_context) => result,
+        };
+        match validation {
             ValidationResult::Ok => {
                 trace.push(trace_record(ToolTraceStage::Validate, true, "input valid"))
             }
@@ -306,10 +324,17 @@ impl ToolExecutor {
         }
 
         let permission_started = Instant::now();
-        let tool_decision = tool.check_permissions(&call.input, &tool_context).await;
-        let mut decision = self
-            .gate
-            .decide(&call.name, metadata.read_only, &tool_decision);
+        let tool_decision = tokio::select! {
+            biased;
+            _ = context.cancel.cancelled() => return cancelled_result(call, metadata, trace),
+            result = tool.check_permissions(&call.input, &tool_context) => result,
+        };
+        let mut decision = self.gate.decide_with_destructive(
+            &call.name,
+            metadata.read_only,
+            metadata.destructive,
+            &tool_decision,
+        );
         if let PermissionDecision::Ask { message } = &decision {
             trace.push(trace_record(
                 ToolTraceStage::PermissionRequest,
@@ -323,15 +348,21 @@ impl ToolExecutor {
             if context.is_non_interactive {
                 decision = self.gate.headless_resolve(decision);
             } else if let Some(resolver) = &self.permission_resolver {
-                decision = resolver
-                    .resolve(ToolPermissionRequest {
+                decision = tokio::select! {
+                    biased;
+                    _ = context.cancel.cancelled() => return cancelled_result(call, metadata, trace),
+                    result = resolver.resolve(ToolPermissionRequest {
                         tool_use_id: call.id.clone(),
                         tool_name: call.name.clone(),
                         input: call.input.clone(),
                         message: message.clone(),
-                    })
-                    .await;
+                    }) => result,
+                };
             }
+        }
+
+        if context.cancel.is_cancelled() {
+            return cancelled_result(call, metadata, trace);
         }
 
         let mut effective_input = match decision {
@@ -383,20 +414,29 @@ impl ToolExecutor {
             }
         };
 
-        let mut pre_decision = self.hooks.pre_tool_use(&call.name, &effective_input).await;
+        let mut pre_decision = tokio::select! {
+            biased;
+            _ = context.cancel.cancelled() => return cancelled_result(call, metadata, trace),
+            result = self.hooks.pre_tool_use(&call.name, &effective_input) => result,
+        };
         if let PermissionDecision::Ask { message } = &pre_decision {
             if context.is_non_interactive {
                 pre_decision = self.gate.headless_resolve(pre_decision);
             } else if let Some(resolver) = &self.permission_resolver {
-                pre_decision = resolver
-                    .resolve(ToolPermissionRequest {
+                pre_decision = tokio::select! {
+                    biased;
+                    _ = context.cancel.cancelled() => return cancelled_result(call, metadata, trace),
+                    result = resolver.resolve(ToolPermissionRequest {
                         tool_use_id: call.id.clone(),
                         tool_name: call.name.clone(),
                         input: effective_input.clone(),
                         message: message.clone(),
-                    })
-                    .await;
+                    }) => result,
+                };
             }
+        }
+        if context.cancel.is_cancelled() {
+            return cancelled_result(call, metadata, trace);
         }
         match pre_decision {
             PermissionDecision::Allow { updated_input } => {
@@ -452,6 +492,8 @@ impl ToolExecutor {
             _ = context.cancel.cancelled() => Err(nonoclaw_core::Error::Cancelled),
             result = tool.call(effective_input.clone(), &tool_context, context.cancel.child_token()) => result,
         };
+        let mut desktop_frame = None;
+        let mut ran_in_vm = false;
         let (raw_content, is_error, task_changes) = match invocation {
             Ok(result) => {
                 trace.push(trace_record_elapsed(
@@ -460,6 +502,8 @@ impl ToolExecutor {
                     "call succeeded",
                     call_started,
                 ));
+                ran_in_vm = result.ran_in_vm;
+                desktop_frame = result.desktop_frame;
                 (result.data, false, result.task_changes)
             }
             Err(error) => {
@@ -520,6 +564,8 @@ impl ToolExecutor {
             trace,
             local_reference: normalized.local_reference,
             original_chars: normalized.original_chars,
+            desktop_frame,
+            ran_in_vm,
         }
     }
 }
@@ -783,6 +829,8 @@ fn failed_result(
         trace,
         local_reference: None,
         original_chars,
+        ran_in_vm: false,
+        desktop_frame: None,
     }
 }
 
@@ -979,6 +1027,7 @@ mod tests {
             .collect::<Vec<_>>();
         let cwd = std::env::temp_dir();
         let options = ToolOptions {
+            video_models: Default::default(),
             model: "test".into(),
             permission_mode: nonoclaw_core::PermissionMode::Default,
             is_non_interactive: true,
@@ -1029,6 +1078,7 @@ mod tests {
         ];
         let cwd = std::env::temp_dir();
         let options = ToolOptions {
+            video_models: Default::default(),
             model: "test".into(),
             permission_mode: nonoclaw_core::PermissionMode::Default,
             is_non_interactive: true,
@@ -1069,6 +1119,7 @@ mod tests {
             std::env::temp_dir().join(format!("nonoclaw-tool-result-{}", uuid::Uuid::new_v4()));
         tokio::fs::create_dir_all(&cwd).await.unwrap();
         let options = ToolOptions {
+            video_models: Default::default(),
             model: "test".into(),
             permission_mode: nonoclaw_core::PermissionMode::Default,
             is_non_interactive: true,
@@ -1152,6 +1203,7 @@ mod tests {
         let executor = executor(registry, 1);
         let cwd = std::env::temp_dir();
         let options = ToolOptions {
+            video_models: Default::default(),
             model: "test".into(),
             permission_mode: nonoclaw_core::PermissionMode::Default,
             is_non_interactive: true,
@@ -1212,6 +1264,7 @@ mod tests {
         );
         let cwd = std::env::temp_dir();
         let options = ToolOptions {
+            video_models: Default::default(),
             model: "test".into(),
             permission_mode: nonoclaw_core::PermissionMode::Default,
             is_non_interactive: true,
@@ -1246,6 +1299,7 @@ mod tests {
         );
         let cwd = std::env::temp_dir();
         let options = ToolOptions {
+            video_models: Default::default(),
             model: "test".into(),
             permission_mode: nonoclaw_core::PermissionMode::Default,
             is_non_interactive: true,

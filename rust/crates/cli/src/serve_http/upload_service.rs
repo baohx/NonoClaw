@@ -37,7 +37,7 @@ pub(super) async fn upload_handler(
     Query(params): Query<HashMap<String, String>>,
     mut multipart: Multipart,
 ) -> Response {
-    if !state.authorized_with_headers(&headers, params.get("token").map(String::as_str)) {
+    if !state.control_authorized(&headers, params.get("token").map(String::as_str)) {
         return upload_error(
             StatusCode::UNAUTHORIZED,
             ErrorCode::Authentication,
@@ -480,6 +480,7 @@ mod tests {
         std::fs::write(
             &settings_path,
             serde_json::to_vec(&serde_json::json!({
+                "attachmentConverter": "legacy",
                 "docModel": {
                     "provider": "deepseek_ocr",
                     "model": "fixture-doc-model",
@@ -524,6 +525,10 @@ mod tests {
                 .unwrap();
             let response = client
                 .post(&upload_url)
+                .header(
+                    reqwest::header::COOKIE,
+                    "nonoclaw_local_ticket=exploration-local-ticket",
+                )
                 .multipart(Form::new().part("file", part))
                 .send()
                 .await
