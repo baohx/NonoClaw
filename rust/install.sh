@@ -97,15 +97,32 @@ setup_mold() {
             MOLD_VER="2.36.0"
             ARCH=$(uname -m)
             TAR="mold-${MOLD_VER}-${ARCH}-linux.tar.gz"
-            URL="https://github.com/rui314/mold/releases/download/v${MOLD_VER}/${TAR}"
-            echo "  从 GitHub 下载 mold v${MOLD_VER} ..."
-            curl -fsSL --connect-timeout 10 --max-time 120 "$URL" -o "/tmp/${TAR}" || {
-                echo "  ✗ 下载失败，跳过 mold" >&2
+            # 用户级安装，避免 sudo 密码/权限问题；~/.local/bin 已在脚本末尾加入 PATH
+            LOCAL_BIN="${HOME}/.local/bin"
+            mkdir -p "$LOCAL_BIN"
+            # 直连 GitHub 常在国内网络超时/空响应，失败后回退镜像
+            URLS=(
+                "https://github.com/rui314/mold/releases/download/v${MOLD_VER}/${TAR}"
+                "https://gh-proxy.com/https://github.com/rui314/mold/releases/download/v${MOLD_VER}/${TAR}"
+            )
+            DL_OK=false
+            for URL in "${URLS[@]}"; do
+                echo "  从 ${URL%%/https*} 下载 mold v${MOLD_VER} ..."
+                rm -f "/tmp/${TAR}"
+                if curl -fsSL --connect-timeout 10 --max-time 300 --retry 2 "$URL" -o "/tmp/${TAR}"; then
+                    DL_OK=true
+                    break
+                fi
+                echo "  ✗ 下载失败: ${URL}" >&2
+            done
+            if [ "$DL_OK" = false ]; then
+                echo "  ✗ mold 下载失败，跳过（可手动下载后放入 ~/.local/bin/mold）" >&2
                 return 1
-            }
+            fi
             tar xzf "/tmp/${TAR}" -C /tmp
-            sudo cp "/tmp/mold-${MOLD_VER}-${ARCH}-linux/bin/mold" /usr/local/bin/ 2>/dev/null || {
-                echo "  ✗ 写入 /usr/local/bin 失败，跳过 mold" >&2
+            install -m 0755 "/tmp/mold-${MOLD_VER}-${ARCH}-linux/bin/mold" "$LOCAL_BIN/mold" || {
+                echo "  ✗ 写入 $LOCAL_BIN 失败，跳过 mold" >&2
+                rm -rf "/tmp/${TAR}" "/tmp/mold-${MOLD_VER}-${ARCH}-linux"
                 return 1
             }
             rm -rf "/tmp/${TAR}" "/tmp/mold-${MOLD_VER}-${ARCH}-linux"
@@ -124,10 +141,26 @@ setup_mold() {
 
 # 写入 .cargo/config.toml 让 Rust 使用 mold
 configure_mold_for_cargo() {
+    local cfg="$RUST_DIR/.cargo/config.toml"
     if ! command -v mold &>/dev/null; then
+        # mold 不可用时，清理可能残留的旧 mold 配置，避免 -fuse-ld=mold 破坏构建
+        if [ -f "$cfg" ] && grep -q 'fuse-ld=mold' "$cfg" 2>/dev/null; then
+            rm -f "$cfg"
+            rmdir "$(dirname "$cfg")" 2>/dev/null || true
+            echo "  [清理] 移除失效的 mold 配置 (mold 未安装)"
+        fi
         return
     fi
-    local cfg="$RUST_DIR/.cargo/config.toml"
+    # gcc < 12.1 / 不支持 -fuse-ld=mold 的编译器会在该 flag 上报错；
+    # rustc 1.70+ 默认已使用 lld，mold 仅为可选的进一步加速，故跳过而非报错。
+    if ! printf 'int main(void){return 0;}\n' | "${CC:-cc}" -fuse-ld=mold -x c - -o /dev/null 2>/dev/null; then
+        if [ -f "$cfg" ] && grep -q 'fuse-ld=mold' "$cfg" 2>/dev/null; then
+            rm -f "$cfg"
+            rmdir "$(dirname "$cfg")" 2>/dev/null || true
+        fi
+        echo "  [SKIP] 当前编译器不支持 -fuse-ld=mold (需 gcc≥12.1 或 clang≥12)，已跳过 mold 配置"
+        return
+    fi
     mkdir -p "$(dirname "$cfg")"
     cat > "$cfg" <<'CARGOEOF'
 # mold 快速链接器 (由 install.sh --mold 自动配置)
