@@ -5,6 +5,7 @@ import Markdown from "./Markdown";
 import { createRenderedExportArtifact, type ExportFormat } from "../export";
 import { formatToolInput } from "../format";
 import { changeTotals, collectFileChanges, type FileChangeSummary } from "../changeSummary";
+import { thinkingTail } from "../thinkingStream";
 
 /** F3 Message Fork: branch the session before this user message via the
  * REST fork endpoint, then switch to the new session. */
@@ -43,7 +44,13 @@ export default function ChatView({ toolsHidden, send }: Props) {
   // streaming hot path entirely (one re-rendering subtree per frame).
   const messages = useStore((s) => s.messages);
   const projectRoot = useStore((s) => s.fileTreeRoot);
-  const summariesAfterIndex = useMemo(() => buildTurnSummaries(messages, projectRoot), [messages, projectRoot]);
+  // Rebuild only when the structure the summaries depend on changes; the
+  // fingerprint stays stable while streaming deltas append content.
+  const fingerprint = useMemo(() => summaryFingerprint(messages), [messages]);
+  const summariesAfterIndex = useMemo(
+    () => buildTurnSummaries(messages, projectRoot),
+    [fingerprint, projectRoot, messages],
+  );
 
   if (!toolsHidden) {
     return (
@@ -127,6 +134,24 @@ function buildTurnSummaries(messages: ChatMessage[], projectRoot: string): Map<n
   }
   flush(messages.length - 1);
   return result;
+}
+
+/**
+ * Structural fingerprint of everything buildTurnSummaries/collectFileChanges
+ * can possibly look at: message count, message ids, and per-tool completion
+ * state. Streaming deltas mutate only content/thinking of the streaming
+ * message (same id, same tool state), so the fingerprint — and the memoized
+ * summary map — is stable across the per-frame hot path. */
+function summaryFingerprint(messages: ChatMessage[]): string {
+  let fp = String(messages.length);
+  for (const msg of messages) {
+    if (msg.role === "tool") {
+      fp += `|${msg.id}:${msg.toolOk === true ? 1 : 0}:${msg.content.length}`;
+    } else {
+      fp += `|${msg.id}`;
+    }
+  }
+  return fp;
 }
 
 function WelcomeMessage() {
@@ -429,21 +454,29 @@ function StreamingText({ text }: { text: string }) {
   );
 }
 
-/** Collapsible extended-thinking panel above assistant content. */
+/** Collapsible extended-thinking panel above assistant content.
+ * While streaming, only the bounded tail of the accumulated text is in
+ * the DOM (constant per-frame reconcile cost regardless of thinking
+ * length); the full text renders once, as Markdown, when the stream
+ * finishes. */
 function ThinkingPanel({ text, streaming }: { text: string; streaming: boolean }) {
   const [open, setOpen] = useState(false);
   // Auto-collapse when the stream finishes (unless the user is reading it).
   useEffect(() => {
     if (!streaming) setOpen(false);
   }, [streaming]);
+  const tail = streaming ? thinkingTail(text) : null;
   return (
     <details className="thinking" open={open || streaming} onToggle={(e) => setOpen((e.target as HTMLDetailsElement).open)}>
       <summary className="thinking__summary">
         {streaming ? "thinking…" : "thinking"}
         <span className="thinking__len">{text.length.toLocaleString()} chars</span>
       </summary>
-      {streaming
-        ? <pre className="thinking__body">{text}</pre>
+      {streaming && tail
+        ? <pre className="thinking__body">
+            {tail.clipped > 0 && <span className="thinking__clipped">… 已省略前 {tail.clipped.toLocaleString()} 字符（流式显示尾部）</span>}
+            {tail.text}
+          </pre>
         : <div className="thinking__body"><Markdown content={text} /></div>}
     </details>
   );

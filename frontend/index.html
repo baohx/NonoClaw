@@ -1673,6 +1673,11 @@
       .thinking__summary::before { content: "▸"; transition: transform 0.15s; font-size: 9px; }
       .thinking[open] .thinking__summary::before { transform: rotate(90deg); }
       .thinking__len { font-family: var(--font-mono); font-size: 10px; opacity: 0.7; }
+      /* Tail-window note shown while streaming clips long thinking. */
+      .thinking__clipped {
+        display: block; margin: 0 0 6px; font-family: var(--font-sans);
+        font-size: 10.5px; color: var(--muted); opacity: 0.85;
+      }
       .thinking__body {
         margin: 0; padding: 8px 10px; font-family: var(--font-mono); font-size: 11.5px;
         white-space: pre-wrap; word-break: break-word; color: var(--muted);
