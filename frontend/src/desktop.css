@@ -208,6 +208,17 @@
 .stage .msg .markdown-body { font: 15px/1.78 var(--font-sans); }
 .stage .tool-hidden-placeholder { border: 0; background: none; padding: 2px 0; font: 12px var(--font-sans); }
 .tool-hidden-placeholder button:hover { color: var(--text); }
+.thinking { margin: 0 0 10px; color: var(--muted); font-size: 12px; }
+.thinking__summary { display: flex; align-items: center; gap: 7px; width: fit-content; min-height: 24px; cursor: pointer; list-style: none; user-select: none; }
+.thinking__summary::-webkit-details-marker { display: none; }
+.thinking__summary:hover { color: var(--text); }
+.thinking__dot { width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--amber); }
+.thinking--streaming .thinking__dot { animation: thinking-pulse 1.15s ease-in-out infinite; }
+.thinking__len { color: var(--faint); font-size: 11px; }
+.thinking__toggle { color: var(--faint); font-size: 11px; }
+.thinking__body { margin: 3px 0 0 14px; max-height: 280px; overflow: auto; color: var(--muted); font-size: 12px; line-height: 1.55; }
+.thinking__body pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+@keyframes thinking-pulse { 0%, 100% { opacity: .35; transform: scale(.85); } 50% { opacity: 1; transform: scale(1.15); } }
 
 /* Per-turn file change review, modeled after the compact Codex change card. */
 .change-summary {
